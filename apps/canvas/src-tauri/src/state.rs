@@ -478,12 +478,17 @@ impl AppState {
                     ops.push(BatchOp::UpdateEdgePresentation {
                         diagram_id: diagram_id.to_string(),
                         edge_id: after_edge.id.clone(),
+                        kind: None,
+                        source_node_id: None,
+                        target_node_id: None,
                         label: None,
                         style: None,
                         waypoints: Some(after_edge.waypoints.clone()),
                         y_offset: Some(after_edge.y_offset),
                         source_label: None,
                         target_label: None,
+                        source_handle: None,
+                        target_handle: None,
                     });
                 }
             }

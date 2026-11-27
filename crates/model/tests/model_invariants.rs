@@ -261,6 +261,86 @@ fn parse_member_dsl_handles_attributes_operations_and_errors() {
     assert!(parse_member_dsl("-age: Int[").is_err());
 }
 
+#[test]
+fn validation_allows_self_loop_relations_and_edges() {
+    let mut doc = ProjectDocument::new("proj-self", "SelfLoopValidation", "");
+    doc.elements.insert(
+        "s1".into(),
+        SemanticElement::minimal("s1", SemanticKind::State, "Idle"),
+    );
+    doc.elements.insert(
+        "c1".into(),
+        SemanticElement::minimal("c1", SemanticKind::Class, "Worker"),
+    );
+
+    let allowed_kinds = [
+        RelationKind::Transition,
+        RelationKind::SyncMessage,
+        RelationKind::AsyncMessage,
+        RelationKind::ReturnMessage,
+        RelationKind::Association,
+        RelationKind::Dependency,
+        RelationKind::ControlFlow,
+        RelationKind::DataFlow,
+    ];
+
+    let mut diag =
+        DiagramDocument::empty("d_sm", DiagramKind::StateMachine, "SelfLoops", DiagramLevel::L2);
+    diag.nodes.push(NodePresentation::for_element(
+        "ns1", "s1", "state", 40.0, 40.0,
+    ));
+    diag.nodes.push(NodePresentation::for_element(
+        "nc1", "c1", "class", 260.0, 40.0,
+    ));
+
+    for (idx, kind) in allowed_kinds.iter().enumerate() {
+        let rid = format!("rel_self_{idx}");
+        let target_el = if matches!(kind, RelationKind::Transition) {
+            "s1"
+        } else {
+            "c1"
+        };
+        let target_node = if matches!(kind, RelationKind::Transition) {
+            "ns1"
+        } else {
+            "nc1"
+        };
+        doc.relations.insert(
+            rid.clone(),
+            SemanticRelation {
+                id: rid.clone(),
+                kind: *kind,
+                name: format!("self_{idx}"),
+                source_id: target_el.into(),
+                target_id: target_el.into(),
+                stereotype: None,
+                guard: None,
+                effect: None,
+                source_end: RelationEnd::default(),
+                target_end: RelationEnd::default(),
+            },
+        );
+        diag.edges.push(EdgePresentation {
+            id: format!("edge_self_{idx}"),
+            relation_id: Some(rid),
+            kind: *kind,
+            source_node_id: target_node.into(),
+            target_node_id: target_node.into(),
+            label: format!("self_{idx}"),
+            style: EdgeRouteStyle::Orthogonal,
+            waypoints: vec![],
+            y_offset: None,
+            source_label: None,
+            target_label: None,
+            source_handle: Some("top-3".into()),
+            target_handle: Some("right-1".into()),
+        });
+    }
+
+    doc.diagrams.insert("d_sm".into(), diag);
+    assert!(doc.validate_invariants().is_ok());
+}
+
 fn build_sample_project() -> ProjectDocument {
     let mut doc = ProjectDocument::new("proj-1", "OrderSystem", "V2 Test");
     doc.packages.push(PackageNode {
@@ -385,6 +465,8 @@ fn build_sample_project() -> ProjectDocument {
         y_offset: None,
         source_label: None,
         target_label: None,
+        source_handle: None,
+        target_handle: None,
     });
 
     let mut d2 = DiagramDocument::empty("d2", DiagramKind::StateMachine, "OrderState", DiagramLevel::L2);

@@ -27,6 +27,8 @@ fn make_edge(
         y_offset: None,
         source_label: None,
         target_label: None,
+        source_handle: None,
+        target_handle: None,
     }
 }
 
@@ -479,4 +481,76 @@ fn er_and_state_machine_size_layout_and_exports() {
     assert!(sm_mmd.starts_with("stateDiagram-v2\n"));
     assert!(sm_mmd.contains("[*] --> nsp"));
     assert!(sm_mmd.contains("nsp --> [*]"));
+}
+
+#[test]
+fn self_loop_layout_and_svg_export_with_handles() {
+    let mut doc = ProjectDocument::new("p_self", "SelfLoopExport", "");
+    doc.elements.insert(
+        "s1".into(),
+        SemanticElement::minimal("s1", SemanticKind::State, "Processing"),
+    );
+    doc.elements.insert(
+        "s2".into(),
+        SemanticElement::minimal("s2", SemanticKind::State, "Done"),
+    );
+
+    let mut diag =
+        DiagramDocument::empty("d_self", DiagramKind::StateMachine, "SelfLoop", DiagramLevel::L2);
+    let mut n1 = NodePresentation::for_element("n1", "s1", "state", 100.0, 120.0);
+    n1.w = 160.0;
+    n1.h = 80.0;
+    let mut n2 = NodePresentation::for_element("n2", "s2", "state", 360.0, 120.0);
+    n2.w = 160.0;
+    n2.h = 80.0;
+    diag.nodes = vec![n1, n2];
+
+    // 1. 无显式句柄的默认右上角自环
+    let e_self_default = make_edge("e_self_1", RelationKind::Transition, "n1", "n1", "retry");
+    // 2. 即使显式传了同一句柄，也不退化为零长度线条
+    let mut e_self_same_handle =
+        make_edge("e_self_2", RelationKind::Transition, "n1", "n1", "heartbeat");
+    e_self_same_handle.source_handle = Some("right-1".into());
+    e_self_same_handle.target_handle = Some("right-1".into());
+    // 3. 普通跨节点边指定精确锚点句柄 top-1 -> bottom-3
+    let mut e_cross_handles = make_edge("e_cross", RelationKind::Transition, "n1", "n2", "finish");
+    e_cross_handles.style = EdgeRouteStyle::Straight;
+    e_cross_handles.source_handle = Some("right-2".into());
+    e_cross_handles.target_handle = Some("left-2".into());
+
+    diag.edges = vec![e_self_default, e_self_same_handle, e_cross_handles];
+    doc.diagrams.insert("d_self".into(), diag);
+
+    // 自动布局不应崩溃，且应保持分层正确（n1 在 n2 上游）与自环 waypoints 清空
+    auto_layout_diagram(&mut doc, "d_self", false).unwrap();
+    let d = &doc.diagrams["d_self"];
+    assert_no_node_overlap(&d.nodes);
+    assert!(d.nodes[1].y > d.nodes[0].y + d.nodes[0].h);
+    assert!(d.edges[0].waypoints.is_empty());
+    assert!(d.edges[1].waypoints.is_empty());
+
+    let svg = export_svg(&doc, "d_self").unwrap();
+    // 自环边必须输出合法 <path d="M ... Q ..."> 并带箭头标记与标签
+    assert!(svg.contains(r#"data-edge-id="e_self_1""#));
+    assert!(svg.contains(r#"data-edge-id="e_self_2""#));
+    assert!(svg.contains("<path d=\"M "));
+    assert!(svg.contains(" Q "));
+    assert!(svg.contains("marker-end=\"url(#arrow-open)\""));
+    assert!(svg.contains("retry"));
+    assert!(svg.contains("heartbeat"));
+
+    // 验证跨节点边的精确锚点坐标（right-2 -> left-2 位于各自垂直中点 y + h * 0.5）
+    let n1_after = &d.nodes[0];
+    let n2_after = &d.nodes[1];
+    let expected_sx = n1_after.x + n1_after.w;
+    let expected_sy = n1_after.y + n1_after.h * 0.5;
+    let expected_tx = n2_after.x;
+    let expected_ty = n2_after.y + n2_after.h * 0.5;
+    let expected_pts = format!(
+        "points=\"{expected_sx:.1},{expected_sy:.1} {expected_tx:.1},{expected_ty:.1}\""
+    );
+    assert!(
+        svg.contains(&expected_pts),
+        "SVG 中应包含精确句柄锚点连线 {expected_pts}，实际 SVG:\n{svg}"
+    );
 }

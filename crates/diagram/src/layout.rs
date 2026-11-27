@@ -1355,6 +1355,8 @@ fn route_orthogonal_edges(diag: &mut DiagramDocument) {
             continue;
         }
         if edge.source_node_id == edge.target_node_id {
+            // 自环边跳过正交多边通道分配并清理残留路径，由 SVG 导出器按节点新位置与锚点绘制自环
+            edge.waypoints.clear();
             continue;
         }
         let (Some(&src_r), Some(&tgt_r)) = (

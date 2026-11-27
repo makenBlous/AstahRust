@@ -24,6 +24,16 @@ use crate::store::{
 /// 变更日志最大保留条数（防止历史快照无限膨胀）。
 const MAX_JOURNAL_ENTRIES: usize = 30;
 
+/// 反序列化双重 `Option<Option<T>>`：字段缺失走 `#[serde(default)]` 得 `None`，
+/// 显式传入 `null` 得 `Some(None)` 以清空字段，传入具体值 `v` 得 `Some(Some(v))`。
+fn deserialize_some<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    serde::Deserialize::deserialize(deserializer).map(Some)
+}
+
 /// 强类型批量原子事务操作指令。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -308,10 +318,20 @@ pub enum BatchOp {
         source_label: Option<String>,
         #[serde(default)]
         target_label: Option<String>,
+        #[serde(default)]
+        source_handle: Option<String>,
+        #[serde(default)]
+        target_handle: Option<String>,
     },
     UpdateEdgePresentation {
         diagram_id: String,
         edge_id: String,
+        #[serde(default)]
+        kind: Option<RelationKind>,
+        #[serde(default)]
+        source_node_id: Option<String>,
+        #[serde(default)]
+        target_node_id: Option<String>,
         #[serde(default)]
         label: Option<String>,
         #[serde(default)]
@@ -324,6 +344,18 @@ pub enum BatchOp {
         source_label: Option<Option<String>>,
         #[serde(default)]
         target_label: Option<Option<String>>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_some"
+        )]
+        source_handle: Option<Option<String>>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_some"
+        )]
+        target_handle: Option<Option<String>>,
     },
     RemoveEdgePresentation {
         diagram_id: String,
@@ -1073,6 +1105,8 @@ fn execute_single_op(
             y_offset,
             source_label,
             target_label,
+            source_handle,
+            target_handle,
         } => {
             let diag_id = resolve_str(&diagram_id, ref_map)?;
             let edge_id = resolve_or_alloc_id(doc, id, "edge", ref_id, ref_map, created_ids)?;
@@ -1094,46 +1128,114 @@ fn execute_single_op(
                 y_offset,
                 source_label,
                 target_label,
+                source_handle,
+                target_handle,
             });
             affected_diagrams.insert(diag_id);
         }
         BatchOp::UpdateEdgePresentation {
             diagram_id,
             edge_id,
+            kind,
+            source_node_id,
+            target_node_id,
             label,
             style,
             waypoints,
             y_offset,
             source_label,
             target_label,
+            source_handle,
+            target_handle,
         } => {
             let diag_id = resolve_str(&diagram_id, ref_map)?;
             let eid = resolve_str(&edge_id, ref_map)?;
-            let diag = doc.diagrams.get_mut(&diag_id).ok_or_else(|| {
-                ProjectError::NotFound(format!("图表 `{diag_id}` 不存在"))
-            })?;
-            let edge = diag
-                .edges
-                .iter_mut()
-                .find(|e| e.id == eid)
-                .ok_or_else(|| ProjectError::NotFound(format!("边投影 `{eid}` 不存在")))?;
-            if let Some(v) = label {
-                edge.label = v;
-            }
-            if let Some(v) = style {
-                edge.style = v;
-            }
-            if let Some(v) = waypoints {
-                edge.waypoints = v;
-            }
-            if let Some(v) = y_offset {
-                edge.y_offset = v;
-            }
-            if let Some(v) = source_label {
-                edge.source_label = v;
-            }
-            if let Some(v) = target_label {
-                edge.target_label = v;
+            let resolved_src_nid = source_node_id
+                .map(|s| resolve_str(&s, ref_map))
+                .transpose()?;
+            let resolved_tgt_nid = target_node_id
+                .map(|s| resolve_str(&s, ref_map))
+                .transpose()?;
+
+            let (rel_id_to_sync, src_el_id, tgt_el_id) = {
+                let diag = doc.diagrams.get_mut(&diag_id).ok_or_else(|| {
+                    ProjectError::NotFound(format!("图表 `{diag_id}` 不存在"))
+                })?;
+                // 先检索新源/目标图元对应的语义元素 ID，供后续同步更新 SemanticRelation
+                let new_src_el = resolved_src_nid.as_ref().and_then(|nid| {
+                    diag.nodes
+                        .iter()
+                        .find(|n| &n.id == nid)
+                        .and_then(|n| n.element_id.clone())
+                });
+                let new_tgt_el = resolved_tgt_nid.as_ref().and_then(|nid| {
+                    diag.nodes
+                        .iter()
+                        .find(|n| &n.id == nid)
+                        .and_then(|n| n.element_id.clone())
+                });
+
+                let edge = diag
+                    .edges
+                    .iter_mut()
+                    .find(|e| e.id == eid)
+                    .ok_or_else(|| ProjectError::NotFound(format!("边投影 `{eid}` 不存在")))?;
+                if let Some(v) = kind {
+                    edge.kind = v;
+                }
+                if let Some(v) = resolved_src_nid.clone() {
+                    edge.source_node_id = v;
+                }
+                if let Some(v) = resolved_tgt_nid.clone() {
+                    edge.target_node_id = v;
+                }
+                if let Some(v) = label {
+                    edge.label = v;
+                }
+                if let Some(v) = style {
+                    edge.style = v;
+                }
+                if let Some(v) = waypoints {
+                    edge.waypoints = v;
+                }
+                if let Some(v) = y_offset {
+                    edge.y_offset = v;
+                }
+                if let Some(v) = source_label {
+                    edge.source_label = v;
+                }
+                if let Some(v) = target_label {
+                    edge.target_label = v;
+                }
+                if let Some(v) = source_handle {
+                    edge.source_handle = v;
+                }
+                if let Some(v) = target_handle {
+                    edge.target_handle = v;
+                }
+
+                (edge.relation_id.clone(), new_src_el, new_tgt_el)
+            };
+
+            // 若边绑定了语义关系且变更了 kind / 源节点 / 目标节点，则同步更新 SemanticRelation
+            if let Some(rid) = rel_id_to_sync {
+                if kind.is_some() || resolved_src_nid.is_some() || resolved_tgt_nid.is_some() {
+                    if let Some(rel) = doc.relations.get_mut(&rid) {
+                        if let Some(k) = kind {
+                            rel.kind = k;
+                        }
+                        if resolved_src_nid.is_some() {
+                            if let Some(el_id) = src_el_id {
+                                rel.source_id = el_id;
+                            }
+                        }
+                        if resolved_tgt_nid.is_some() {
+                            if let Some(el_id) = tgt_el_id {
+                                rel.target_id = el_id;
+                            }
+                        }
+                    }
+                }
             }
             affected_diagrams.insert(diag_id);
         }

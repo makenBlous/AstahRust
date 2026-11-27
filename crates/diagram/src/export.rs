@@ -127,6 +127,14 @@ fn compute_svg_viewbox(diag: &DiagramDocument) -> (f64, f64, f64, f64) {
             min_y = min_y.min(y);
             max_y = max_y.max(y + 24.0);
         }
+        if e.source_node_id == e.target_node_id {
+            if let Some(node) = diag.nodes.iter().find(|n| n.id == e.source_node_id) {
+                min_x = min_x.min(node.x - 42.0);
+                min_y = min_y.min(node.y - 42.0);
+                max_x = max_x.max(node.x + node.w + 48.0);
+                max_y = max_y.max(node.y + node.h + 42.0);
+            }
+        }
     }
 
     let pad = 48.0;
@@ -910,6 +918,352 @@ fn render_class_like_svg(
     }
 }
 
+/// 节点四边锚点朝向。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HandleSide {
+    Top,
+    Right,
+    Bottom,
+    Left,
+}
+
+impl HandleSide {
+    fn normal(self) -> (f64, f64) {
+        match self {
+            Self::Top => (0.0, -1.0),
+            Self::Right => (1.0, 0.0),
+            Self::Bottom => (0.0, 1.0),
+            Self::Left => (-1.0, 0.0),
+        }
+    }
+
+    fn is_vertical_normal(self) -> bool {
+        matches!(self, Self::Top | Self::Bottom)
+    }
+}
+
+/// 根据 `source_handle` / `target_handle` 字符串解析节点边界精确锚点坐标及法线方向。
+///
+/// 支持 `top-1..3`、`right-1..3`、`bottom-1..3`、`left-1..3`、`t-top`、`s-bottom`、
+/// 裸方向名（`top`/`right`/`bottom`/`left`）以及生命线锚点（`lifeline*`）。
+fn resolve_handle_anchor(node: &NodePresentation, handle: &str) -> Option<(Point2D, HandleSide)> {
+    let raw = handle.trim().to_ascii_lowercase();
+    if raw.is_empty() {
+        return None;
+    }
+    let trimmed = raw
+        .strip_prefix("source-")
+        .or_else(|| raw.strip_prefix("target-"))
+        .or_else(|| raw.strip_prefix("s-"))
+        .or_else(|| raw.strip_prefix("t-"))
+        .unwrap_or(&raw);
+
+    if trimmed == "lifeline" || trimmed.starts_with("lifeline-") {
+        return Some((
+            Point2D {
+                x: node.x + node.w / 2.0,
+                y: node.y + node.h / 2.0,
+            },
+            HandleSide::Right,
+        ));
+    }
+
+    let (side_str, ratio) = match trimmed.split_once('-') {
+        Some((s, idx_str)) => {
+            let idx: usize = idx_str.parse().ok()?;
+            let r = match idx {
+                0 => 0.15,
+                1 => 0.25,
+                2 => 0.50,
+                3 => 0.75,
+                n => (n as f64 / (n as f64 + 1.0)).clamp(0.15, 0.85),
+            };
+            (s, r)
+        }
+        None => (trimmed, 0.5),
+    };
+
+    let (pt, side) = match side_str {
+        "top" => (
+            Point2D {
+                x: node.x + node.w * ratio,
+                y: node.y,
+            },
+            HandleSide::Top,
+        ),
+        "bottom" => (
+            Point2D {
+                x: node.x + node.w * ratio,
+                y: node.y + node.h,
+            },
+            HandleSide::Bottom,
+        ),
+        "left" => (
+            Point2D {
+                x: node.x,
+                y: node.y + node.h * ratio,
+            },
+            HandleSide::Left,
+        ),
+        "right" => (
+            Point2D {
+                x: node.x + node.w,
+                y: node.y + node.h * ratio,
+            },
+            HandleSide::Right,
+        ),
+        _ => return None,
+    };
+    Some((pt, side))
+}
+
+/// 将折线顶点数列转换为带平滑圆角的 SVG `<path d="...">` 指令。
+fn build_rounded_polyline_path(pts: &[Point2D], radius: f64) -> String {
+    if pts.is_empty() {
+        return String::new();
+    }
+    if pts.len() == 1 {
+        return format!("M {:.1} {:.1}", pts[0].x, pts[0].y);
+    }
+
+    let mut d = format!("M {:.1} {:.1}", pts[0].x, pts[0].y);
+    for i in 1..(pts.len() - 1) {
+        let prev = pts[i - 1];
+        let curr = pts[i];
+        let next = pts[i + 1];
+
+        let dx1 = curr.x - prev.x;
+        let dy1 = curr.y - prev.y;
+        let len1 = (dx1 * dx1 + dy1 * dy1).sqrt();
+
+        let dx2 = next.x - curr.x;
+        let dy2 = next.y - curr.y;
+        let len2 = (dx2 * dx2 + dy2 * dy2).sqrt();
+
+        let r = radius.min(len1 * 0.45).min(len2 * 0.45);
+        if r < 0.5 || len1 < 1e-6 || len2 < 1e-6 {
+            let _ = write!(d, " L {:.1} {:.1}", curr.x, curr.y);
+            continue;
+        }
+
+        let in_x = curr.x - (dx1 / len1) * r;
+        let in_y = curr.y - (dy1 / len1) * r;
+        let out_x = curr.x + (dx2 / len2) * r;
+        let out_y = curr.y + (dy2 / len2) * r;
+        let _ = write!(
+            d,
+            " L {in_x:.1} {in_y:.1} Q {:.1} {:.1} {out_x:.1} {out_y:.1}",
+            curr.x, curr.y
+        );
+    }
+
+    let last = pts[pts.len() - 1];
+    let _ = write!(d, " L {:.1} {:.1}", last.x, last.y);
+    d
+}
+
+/// 为自环边（`source_node_id == target_node_id`）生成清晰的圆角矩形拐点与标签中心坐标。
+fn build_self_loop_geometry(
+    diag_kind: DiagramKind,
+    src: &NodePresentation,
+    edge: &EdgePresentation,
+) -> (Vec<Point2D>, Point2D) {
+    if diag_kind == DiagramKind::Sequence {
+        let y = edge.y_offset.unwrap_or(120.0);
+        let sx = src.x + src.w / 2.0;
+        let pts = vec![
+            Point2D { x: sx, y },
+            Point2D { x: sx + 44.0, y },
+            Point2D {
+                x: sx + 44.0,
+                y: y + 26.0,
+            },
+            Point2D { x: sx, y: y + 26.0 },
+        ];
+        return (
+            pts,
+            Point2D {
+                x: sx + 22.0,
+                y: y - 6.0,
+            },
+        );
+    }
+
+    let src_anchor = edge
+        .source_handle
+        .as_deref()
+        .and_then(|h| resolve_handle_anchor(src, h));
+    let tgt_anchor = edge
+        .target_handle
+        .as_deref()
+        .and_then(|h| resolve_handle_anchor(src, h));
+
+    let (start, sside, mut end, eside) = match (src_anchor, tgt_anchor) {
+        (Some((sp, ss)), Some((ep, es))) => (sp, ss, ep, es),
+        (Some((sp, ss)), None) => {
+            let (ep, es) = match ss {
+                HandleSide::Top => (
+                    Point2D {
+                        x: src.x + src.w,
+                        y: src.y + src.h * 0.25,
+                    },
+                    HandleSide::Right,
+                ),
+                HandleSide::Right => (
+                    Point2D {
+                        x: src.x + src.w * 0.75,
+                        y: src.y,
+                    },
+                    HandleSide::Top,
+                ),
+                HandleSide::Bottom => (
+                    Point2D {
+                        x: src.x + src.w,
+                        y: src.y + src.h * 0.75,
+                    },
+                    HandleSide::Right,
+                ),
+                HandleSide::Left => (
+                    Point2D {
+                        x: src.x + src.w * 0.25,
+                        y: src.y,
+                    },
+                    HandleSide::Top,
+                ),
+            };
+            (sp, ss, ep, es)
+        }
+        (None, Some((ep, es))) => {
+            let (sp, ss) = match es {
+                HandleSide::Right => (
+                    Point2D {
+                        x: src.x + src.w * 0.75,
+                        y: src.y,
+                    },
+                    HandleSide::Top,
+                ),
+                HandleSide::Top => (
+                    Point2D {
+                        x: src.x + src.w,
+                        y: src.y + src.h * 0.25,
+                    },
+                    HandleSide::Right,
+                ),
+                HandleSide::Bottom => (
+                    Point2D {
+                        x: src.x + src.w,
+                        y: src.y + src.h * 0.75,
+                    },
+                    HandleSide::Right,
+                ),
+                HandleSide::Left => (
+                    Point2D {
+                        x: src.x + src.w * 0.25,
+                        y: src.y,
+                    },
+                    HandleSide::Top,
+                ),
+            };
+            (sp, ss, ep, es)
+        }
+        // 默认在节点右上角绘制清晰的矩形/圆角自环
+        (None, None) => (
+            Point2D {
+                x: src.x + src.w * 0.75,
+                y: src.y,
+            },
+            HandleSide::Top,
+            Point2D {
+                x: src.x + src.w,
+                y: src.y + src.h * 0.25,
+            },
+            HandleSide::Right,
+        ),
+    };
+
+    // 防止同一点句柄造成零长度退化线条
+    if ((start.x - end.x).powi(2) + (start.y - end.y).powi(2)).sqrt() < 4.0 {
+        match eside {
+            HandleSide::Top | HandleSide::Bottom => {
+                let candidate = start.x + 20.0;
+                end.x = if candidate <= src.x + src.w - 4.0 {
+                    candidate
+                } else {
+                    (start.x - 20.0).max(src.x + 4.0)
+                };
+            }
+            HandleSide::Left | HandleSide::Right => {
+                let candidate = start.y + 20.0;
+                end.y = if candidate <= src.y + src.h - 4.0 {
+                    candidate
+                } else {
+                    (start.y - 20.0).max(src.y + 4.0)
+                };
+            }
+        }
+    }
+
+    let loop_out = 34.0;
+    let (snx, sny) = sside.normal();
+    let (enx, eny) = eside.normal();
+    let p1 = Point2D {
+        x: start.x + snx * loop_out,
+        y: start.y + sny * loop_out,
+    };
+    let p2 = Point2D {
+        x: end.x + enx * loop_out,
+        y: end.y + eny * loop_out,
+    };
+
+    let pts = if sside == eside {
+        vec![start, p1, p2, end]
+    } else if sside.is_vertical_normal() != eside.is_vertical_normal() {
+        let corner = if sside.is_vertical_normal() {
+            Point2D { x: p2.x, y: p1.y }
+        } else {
+            Point2D { x: p1.x, y: p2.y }
+        };
+        vec![start, p1, corner, p2, end]
+    } else {
+        // 相对两边（如 Top <-> Bottom 或 Left <-> Right）沿外侧绕行
+        if sside.is_vertical_normal() {
+            let out_x = src.x + src.w + loop_out;
+            vec![
+                start,
+                p1,
+                Point2D { x: out_x, y: p1.y },
+                Point2D { x: out_x, y: p2.y },
+                p2,
+                end,
+            ]
+        } else {
+            let out_y = src.y - loop_out;
+            vec![
+                start,
+                p1,
+                Point2D { x: p1.x, y: out_y },
+                Point2D { x: p2.x, y: out_y },
+                p2,
+                end,
+            ]
+        }
+    };
+
+    let label_pt = if pts.len() >= 5 {
+        Point2D {
+            x: (pts[1].x + pts[2].x) / 2.0,
+            y: pts[1].y.min(pts[2].y) - 6.0,
+        }
+    } else {
+        let mid = polyline_midpoint(&pts);
+        Point2D {
+            x: mid.x,
+            y: mid.y - 6.0,
+        }
+    };
+    (pts, label_pt)
+}
+
 fn render_edge_svg(
     svg: &mut String,
     diag: &DiagramDocument,
@@ -924,56 +1278,74 @@ fn render_edge_svg(
         return;
     };
 
-    let points: Vec<Point2D> = if edge.waypoints.len() >= 2 {
-        edge.waypoints.clone()
+    let is_self_loop = src.id == tgt.id;
+    let (points, custom_label_pt) = if is_self_loop {
+        let (pts, lbl_pt) = build_self_loop_geometry(diag.kind, src, edge);
+        (pts, Some(lbl_pt))
+    } else if edge.waypoints.len() >= 2 {
+        let mut pts = edge.waypoints.clone();
+        if let Some((sp, _)) = edge
+            .source_handle
+            .as_deref()
+            .and_then(|h| resolve_handle_anchor(src, h))
+        {
+            pts[0] = sp;
+        }
+        if let Some((ep, _)) = edge
+            .target_handle
+            .as_deref()
+            .and_then(|h| resolve_handle_anchor(tgt, h))
+        {
+            if let Some(last) = pts.last_mut() {
+                *last = ep;
+            }
+        }
+        (pts, None)
     } else if diag.kind == DiagramKind::Sequence {
         let y = edge.y_offset.unwrap_or(120.0);
-        let sx = src.x + src.w / 2.0;
-        let tx = tgt.x + tgt.w / 2.0;
-        if src.id == tgt.id {
-            vec![
-                Point2D { x: sx, y },
-                Point2D { x: sx + 44.0, y },
-                Point2D {
-                    x: sx + 44.0,
-                    y: y + 26.0,
-                },
-                Point2D { x: sx, y: y + 26.0 },
-            ]
-        } else {
-            vec![Point2D { x: sx, y }, Point2D { x: tx, y }]
-        }
-    } else if src.id == tgt.id {
-        let rx = src.x + src.w;
-        let cy = src.y + src.h / 2.0;
-        vec![
-            Point2D { x: rx, y: cy - 12.0 },
-            Point2D {
-                x: rx + 36.0,
-                y: cy - 12.0,
-            },
-            Point2D {
-                x: rx + 36.0,
-                y: cy + 14.0,
-            },
-            Point2D { x: rx, y: cy + 14.0 },
-        ]
+        let sx = edge
+            .source_handle
+            .as_deref()
+            .and_then(|h| resolve_handle_anchor(src, h))
+            .map(|(p, _)| p.x)
+            .unwrap_or(src.x + src.w / 2.0);
+        let tx = edge
+            .target_handle
+            .as_deref()
+            .and_then(|h| resolve_handle_anchor(tgt, h))
+            .map(|(p, _)| p.x)
+            .unwrap_or(tgt.x + tgt.w / 2.0);
+        (
+            vec![Point2D { x: sx, y }, Point2D { x: tx, y }],
+            None,
+        )
     } else {
         let scx = src.x + src.w / 2.0;
         let scy = src.y + src.h / 2.0;
         let tcx = tgt.x + tgt.w / 2.0;
         let tcy = tgt.y + tgt.h / 2.0;
-        vec![
-            clip_ray_to_rect(scx, scy, tcx, tcy, src),
-            clip_ray_to_rect(tcx, tcy, scx, scy, tgt),
-        ]
+        let src_anchor = edge
+            .source_handle
+            .as_deref()
+            .and_then(|h| resolve_handle_anchor(src, h));
+        let tgt_anchor = edge
+            .target_handle
+            .as_deref()
+            .and_then(|h| resolve_handle_anchor(tgt, h));
+        let p_tgt_hint = tgt_anchor
+            .map(|(p, _)| p)
+            .unwrap_or(Point2D { x: tcx, y: tcy });
+        let p_src_hint = src_anchor
+            .map(|(p, _)| p)
+            .unwrap_or(Point2D { x: scx, y: scy });
+        let start = src_anchor
+            .map(|(p, _)| p)
+            .unwrap_or_else(|| clip_ray_to_rect(scx, scy, p_tgt_hint.x, p_tgt_hint.y, src));
+        let end = tgt_anchor
+            .map(|(p, _)| p)
+            .unwrap_or_else(|| clip_ray_to_rect(tcx, tcy, p_src_hint.x, p_src_hint.y, tgt));
+        (vec![start, end], None)
     };
-
-    let pts_attr = points
-        .iter()
-        .map(|p| format!("{:.1},{:.1}", p.x, p.y))
-        .collect::<Vec<_>>()
-        .join(" ");
 
     let is_dashed = matches!(
         edge.kind,
@@ -1004,23 +1376,40 @@ fn render_edge_svg(
         .unwrap_or_default();
 
     let _ = writeln!(svg, r#"  <g data-edge-id="{}">"#, escape_xml(&edge.id));
-    let _ = writeln!(
-        svg,
-        r##"    <polyline points="{pts_attr}" fill="none" stroke="#334155" stroke-width="1.5"{dash_attr}{ms_attr}{me_attr}/>"##
-    );
+    if is_self_loop {
+        let d_attr = build_rounded_polyline_path(&points, 8.0);
+        let _ = writeln!(
+            svg,
+            r##"    <path d="{d_attr}" fill="none" stroke="#334155" stroke-width="1.5"{dash_attr}{ms_attr}{me_attr}/>"##
+        );
+    } else {
+        let pts_attr = points
+            .iter()
+            .map(|p| format!("{:.1},{:.1}", p.x, p.y))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let _ = writeln!(
+            svg,
+            r##"    <polyline points="{pts_attr}" fill="none" stroke="#334155" stroke-width="1.5"{dash_attr}{ms_attr}{me_attr}/>"##
+        );
+    }
 
     let full_label = compose_edge_label(edge, rel);
     if !full_label.is_empty() {
-        let mid = polyline_midpoint(&points);
-        let label_y = if diag.kind == DiagramKind::Sequence {
-            mid.y - 8.0
+        let (label_x, label_y) = if let Some(lp) = custom_label_pt {
+            (lp.x, lp.y)
         } else {
-            mid.y - 6.0
+            let mid = polyline_midpoint(&points);
+            let ly = if diag.kind == DiagramKind::Sequence {
+                mid.y - 8.0
+            } else {
+                mid.y - 6.0
+            };
+            (mid.x, ly)
         };
         let _ = writeln!(
             svg,
-            r##"    <text x="{:.1}" y="{label_y:.1}" text-anchor="middle" font-size="11" fill="#1E293B" paint-order="stroke" stroke="#FAFBFD" stroke-width="3">{}</text>"##,
-            mid.x,
+            r##"    <text x="{label_x:.1}" y="{label_y:.1}" text-anchor="middle" font-size="11" fill="#1E293B" paint-order="stroke" stroke="#FAFBFD" stroke-width="3">{}</text>"##,
             escape_xml(&full_label)
         );
     }

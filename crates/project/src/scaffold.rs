@@ -300,6 +300,8 @@ pub fn apply_three_stage_scaffold(
                 y_offset: None,
                 source_label: None,
                 target_label: None,
+                source_handle: None,
+                target_handle: None,
             });
         } else {
             for (idx, req) in target_reqs.iter().enumerate() {
@@ -380,6 +382,8 @@ pub fn apply_three_stage_scaffold(
                             y_offset: None,
                             source_label: None,
                             target_label: None,
+                            source_handle: None,
+                            target_handle: None,
                         });
                     }
                 }
@@ -655,6 +659,8 @@ pub fn apply_three_stage_scaffold(
                         y_offset: Some(140.0),
                         source_label: None,
                         target_label: None,
+                        source_handle: None,
+                        target_handle: None,
                     });
                 }
             }

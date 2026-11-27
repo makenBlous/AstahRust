@@ -1,10 +1,10 @@
 use std::io::Write;
 
 use astahrust_model::{
-    AcceptanceCriterion, ColumnDef, DiagramKind, DiagramLevel, JournalActor, OoadExtraction,
-    OoadMemberKind, OoadMemberRef, OoadObjectRef, PosKind, ProjectDocument, RequirementCategory,
-    RequirementPriority, RequirementStatus, SemanticElement, SemanticKind, SourceFormat,
-    TraceabilityConclusion,
+    AcceptanceCriterion, ColumnDef, DiagramKind, DiagramLevel, EdgeRouteStyle, JournalActor,
+    OoadExtraction, OoadMemberKind, OoadMemberRef, OoadObjectRef, PosKind, ProjectDocument,
+    RelationEnd, RelationKind, RequirementCategory, RequirementPriority, RequirementStatus,
+    SemanticElement, SemanticKind, SourceFormat, TraceabilityConclusion,
 };
 use astahrust_project::{
     apply_batch, apply_batch_in_memory, apply_three_stage_scaffold, compute_traceability,
@@ -574,4 +574,239 @@ fn traceability_rules_provision_ooad_and_three_stage_scaffold() {
     apply_three_stage_scaffold(&mut blank, &sel, JournalActor::Agent).unwrap();
     assert!(!blank.diagrams.is_empty());
     blank.validate_invariants().unwrap();
+}
+
+#[test]
+fn edge_handles_persistence_reconnect_null_clear_and_relation_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let proj_path = dir.path().join("edge_edit.json");
+    create_project(&proj_path, "EdgeEdit", "").unwrap();
+
+    // 1. 创建元素、关系、图与节点，并使用 AddEdgePresentation 持久化 source_handle/target_handle
+    let seed_ops = vec![
+        BatchOp::UpsertElement {
+            ref_id: Some("$el_a".into()),
+            id: None,
+            kind: SemanticKind::Class,
+            name: "Alpha".into(),
+            logical_name: None,
+            package_id: None,
+            code: None,
+            stereotypes: vec![],
+            description: String::new(),
+            attributes: vec![],
+            operations: vec![],
+            columns: vec![],
+            enum_literals: vec![],
+            state_behaviors: None,
+            requirement_ids: vec![],
+            agent_added: true,
+        },
+        BatchOp::UpsertElement {
+            ref_id: Some("$el_b".into()),
+            id: None,
+            kind: SemanticKind::Class,
+            name: "Beta".into(),
+            logical_name: None,
+            package_id: None,
+            code: None,
+            stereotypes: vec![],
+            description: String::new(),
+            attributes: vec![],
+            operations: vec![],
+            columns: vec![],
+            enum_literals: vec![],
+            state_behaviors: None,
+            requirement_ids: vec![],
+            agent_added: true,
+        },
+        BatchOp::UpsertElement {
+            ref_id: Some("$el_c".into()),
+            id: None,
+            kind: SemanticKind::Class,
+            name: "Gamma".into(),
+            logical_name: None,
+            package_id: None,
+            code: None,
+            stereotypes: vec![],
+            description: String::new(),
+            attributes: vec![],
+            operations: vec![],
+            columns: vec![],
+            enum_literals: vec![],
+            state_behaviors: None,
+            requirement_ids: vec![],
+            agent_added: true,
+        },
+        BatchOp::UpsertRelation {
+            ref_id: Some("$rel".into()),
+            id: None,
+            kind: RelationKind::Association,
+            name: "links".into(),
+            source_id: "$el_a".into(),
+            target_id: "$el_b".into(),
+            stereotype: None,
+            guard: None,
+            effect: None,
+            source_end: RelationEnd::default(),
+            target_end: RelationEnd::default(),
+        },
+        BatchOp::CreateDiagram {
+            ref_id: Some("$diag".into()),
+            id: None,
+            kind: DiagramKind::Class,
+            name: "Main".into(),
+            level: DiagramLevel::L1,
+            owner_package_id: None,
+            owner_element_id: None,
+            parent_diagram_id: None,
+            agent_added: true,
+        },
+        BatchOp::AddNodePresentation {
+            ref_id: Some("$na".into()),
+            id: None,
+            diagram_id: "$diag".into(),
+            element_id: Some("$el_a".into()),
+            custom_title: None,
+            custom_guard: None,
+            custom_else: None,
+            node_type: "class".into(),
+            x: 40.0,
+            y: 40.0,
+            w: None,
+            h: None,
+            pinned: false,
+            parent_node_id: None,
+            view: None,
+        },
+        BatchOp::AddNodePresentation {
+            ref_id: Some("$nb".into()),
+            id: None,
+            diagram_id: "$diag".into(),
+            element_id: Some("$el_b".into()),
+            custom_title: None,
+            custom_guard: None,
+            custom_else: None,
+            node_type: "class".into(),
+            x: 300.0,
+            y: 40.0,
+            w: None,
+            h: None,
+            pinned: false,
+            parent_node_id: None,
+            view: None,
+        },
+        BatchOp::AddNodePresentation {
+            ref_id: Some("$nc".into()),
+            id: None,
+            diagram_id: "$diag".into(),
+            element_id: Some("$el_c".into()),
+            custom_title: None,
+            custom_guard: None,
+            custom_else: None,
+            node_type: "class".into(),
+            x: 300.0,
+            y: 220.0,
+            w: None,
+            h: None,
+            pinned: false,
+            parent_node_id: None,
+            view: None,
+        },
+        BatchOp::AddEdgePresentation {
+            ref_id: Some("$edge".into()),
+            id: None,
+            diagram_id: "$diag".into(),
+            relation_id: Some("$rel".into()),
+            kind: RelationKind::Association,
+            source_node_id: "$na".into(),
+            target_node_id: "$nb".into(),
+            label: "links".into(),
+            style: EdgeRouteStyle::Orthogonal,
+            waypoints: vec![],
+            y_offset: None,
+            source_label: None,
+            target_label: None,
+            source_handle: Some("right-1".into()),
+            target_handle: Some("left-2".into()),
+        },
+    ];
+    let res1 = apply_batch(&proj_path, JournalActor::Human, "add edge with handles", seed_ops)
+        .unwrap();
+    let diag_id = res1.created_ids["$diag"].clone();
+    let edge_id = res1.created_ids["$edge"].clone();
+    let rel_id = res1.created_ids["$rel"].clone();
+    let el_a_id = res1.created_ids["$el_a"].clone();
+    let el_c_id = res1.created_ids["$el_c"].clone();
+    let na_id = res1.created_ids["$na"].clone();
+    let nc_id = res1.created_ids["$nc"].clone();
+
+    let loaded1 = load_project(&proj_path).unwrap();
+    let e1 = &loaded1.diagrams[&diag_id].edges[0];
+    assert_eq!(e1.source_handle.as_deref(), Some("right-1"));
+    assert_eq!(e1.target_handle.as_deref(), Some("left-2"));
+
+    // 2. 通过 JSON 反序列化校验 double-option：
+    //    - 未传 target_handle 时保留 "left-2"
+    //    - 显式传入 "source_handle": null 清空为 None
+    //    - 同时重连 target_node_id -> nc_id 并切换 kind -> Dependency
+    let op_clear_and_reconnect: BatchOp = serde_json::from_value(serde_json::json!({
+        "op": "update_edge_presentation",
+        "diagram_id": diag_id,
+        "edge_id": edge_id,
+        "kind": "dependency",
+        "target_node_id": nc_id,
+        "source_handle": null
+    }))
+    .unwrap();
+    apply_batch(
+        &proj_path,
+        JournalActor::Human,
+        "clear source handle & reconnect target",
+        vec![op_clear_and_reconnect],
+    )
+    .unwrap();
+
+    let loaded2 = load_project(&proj_path).unwrap();
+    loaded2.validate_invariants().unwrap();
+    let e2 = &loaded2.diagrams[&diag_id].edges[0];
+    assert_eq!(e2.kind, RelationKind::Dependency);
+    assert_eq!(e2.source_node_id, na_id);
+    assert_eq!(e2.target_node_id, nc_id);
+    assert_eq!(e2.source_handle, None);
+    assert_eq!(e2.target_handle.as_deref(), Some("left-2"));
+    // 关联的 SemanticRelation 同步更新
+    let rel2 = &loaded2.relations[&rel_id];
+    assert_eq!(rel2.kind, RelationKind::Dependency);
+    assert_eq!(rel2.source_id, el_a_id);
+    assert_eq!(rel2.target_id, el_c_id);
+
+    // 3. 再次重连为自环（source_node_id = nc_id）并重新绑定两个句柄
+    let op_self_loop: BatchOp = serde_json::from_value(serde_json::json!({
+        "op": "update_edge_presentation",
+        "diagram_id": diag_id,
+        "edge_id": edge_id,
+        "source_node_id": nc_id,
+        "source_handle": "top-3",
+        "target_handle": "right-1"
+    }))
+    .unwrap();
+    apply_batch(
+        &proj_path,
+        JournalActor::Human,
+        "reconnect edge as self-loop with handles",
+        vec![op_self_loop],
+    )
+    .unwrap();
+
+    let loaded3 = load_project(&proj_path).unwrap();
+    loaded3.validate_invariants().unwrap();
+    let e3 = &loaded3.diagrams[&diag_id].edges[0];
+    assert_eq!(e3.source_node_id, nc_id);
+    assert_eq!(e3.target_node_id, nc_id);
+    assert_eq!(e3.source_handle.as_deref(), Some("top-3"));
+    assert_eq!(e3.target_handle.as_deref(), Some("right-1"));
+    let rel3 = &loaded3.relations[&rel_id];
+    assert_eq!(rel3.source_id, el_c_id);
+    assert_eq!(rel3.target_id, el_c_id);
 }

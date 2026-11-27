@@ -112,6 +112,8 @@ fn make_edge(
         y_offset: None,
         source_label: None,
         target_label: None,
+        source_handle: None,
+        target_handle: None,
     }
 }
 

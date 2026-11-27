@@ -857,6 +857,12 @@ pub struct EdgePresentation {
     pub source_label: Option<String>,
     #[serde(default)]
     pub target_label: Option<String>,
+    /// 源端锚点句柄 ID（如 `top-1`、`right-2`、`s-bottom`、`t-top` 等）。
+    #[serde(default)]
+    pub source_handle: Option<String>,
+    /// 目标端锚点句柄 ID（如 `left-1`、`bottom-2`、`t-top` 等）。
+    #[serde(default)]
+    pub target_handle: Option<String>,
 }
 
 // ============================================================================
