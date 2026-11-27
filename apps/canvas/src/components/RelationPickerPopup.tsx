@@ -2,6 +2,7 @@
  * 连线松手上下文选线器浮层组件：
  * 在画布拖拽连线松手时于光标位置弹出，展示当前节点对允许建立的合法关系类型，
  * 支持数字键 `1-9` 秒选、`ArrowUp`/`ArrowDown` 移动高亮、`Enter` 确认、`Escape` 取消。
+ * 当两个图元间无合法连线时给出 Astah 规范提示并支持点击或按键优雅关闭。
  */
 
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -64,7 +65,7 @@ export function RelationPickerPopup({
     );
   }, [x, y, options.length]);
 
-  // 键盘导航与数字快捷键 1-9 秒选
+  // 键盘导航与数字快捷键 1-9 秒选；空选项时按 Esc/Enter/Space 优雅关闭
   useEffect(() => {
     const handleKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === "Escape") {
@@ -73,7 +74,14 @@ export function RelationPickerPopup({
         onCancel();
         return;
       }
-      if (options.length === 0) return;
+      if (options.length === 0) {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          onCancel();
+        }
+        return;
+      }
 
       if (ev.key === "ArrowDown") {
         ev.preventDefault();
@@ -122,6 +130,7 @@ export function RelationPickerPopup({
         background: "transparent",
       }}
       onMouseDown={() => onCancel()}
+      onClick={() => onCancel()}
       onContextMenu={(ev) => {
         ev.preventDefault();
         onCancel();
@@ -147,7 +156,12 @@ export function RelationPickerPopup({
           overflow: "hidden",
         }}
         onMouseDown={(ev) => ev.stopPropagation()}
-        onClick={(ev) => ev.stopPropagation()}
+        onClick={(ev) => {
+          ev.stopPropagation();
+          if (options.length === 0) {
+            onCancel();
+          }
+        }}
       >
         {/* 头部：源节点 → 目标节点 与按键提示 */}
         <div
@@ -194,7 +208,9 @@ export function RelationPickerPopup({
               color: "var(--text-muted)",
             }}
           >
-            选择连线类型（数字键 1-9 / 回车 / Esc）
+            {options.length === 0
+              ? "不可直接连线（点击此处或按 Esc 关闭）"
+              : "选择连线类型（数字键 1-9 / 回车 / Esc）"}
           </div>
         </div>
 
@@ -209,16 +225,23 @@ export function RelationPickerPopup({
           }}
         >
           {options.length === 0 ? (
-            <div
+            <button
+              type="button"
+              onClick={onCancel}
               style={{
+                width: "100%",
+                border: "none",
+                background: "transparent",
                 padding: "12px 10px",
                 textAlign: "center",
                 fontSize: 11,
+                lineHeight: 1.5,
                 color: "var(--text-muted)",
+                cursor: "pointer",
               }}
             >
-              当前节点组合暂无可用的连线类型
-            </div>
+              当前两个图元之间在 Astah 规范下不可直接建立连线
+            </button>
           ) : (
             options.map((opt, idx) => {
               const isSelected = idx === activeIndex;

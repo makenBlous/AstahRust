@@ -97,6 +97,7 @@ export function RightInspector({
 
   const [elName, setElName] = useState("");
   const [elLogicalName, setElLogicalName] = useState("");
+  const [elCode, setElCode] = useState("");
   const [elStereo, setElStereo] = useState("");
   const [elDesc, setElDesc] = useState("");
   const [memberDslInput, setMemberDslInput] = useState("");
@@ -107,6 +108,7 @@ export function RightInspector({
   const [edgeSrcMult, setEdgeSrcMult] = useState("");
   const [edgeTgtRole, setEdgeTgtRole] = useState("");
   const [edgeTgtMult, setEdgeTgtMult] = useState("");
+  const [seqYOffsetInput, setSeqYOffsetInput] = useState("140");
 
   const elemDiagIndex = buildElementDiagramIndex(project);
   const traceRowMap = new Map(
@@ -159,7 +161,8 @@ export function RightInspector({
       e.kind === "class" ||
       e.kind === "service" ||
       e.kind === "interface" ||
-      e.kind === "table"
+      e.kind === "table" ||
+      e.kind === "er_entity"
   );
 
   useEffect(() => {
@@ -175,10 +178,12 @@ export function RightInspector({
     }
   }, [targetableElements, ooadTargetElId]);
 
+  const elStereoJoined = selectedElement?.stereotypes.join(", ") ?? "";
   useEffect(() => {
     if (selectedElement) {
       setElName(selectedElement.name);
       setElLogicalName(selectedElement.logical_name ?? "");
+      setElCode(selectedElement.code ?? "");
       setElStereo(selectedElement.stereotypes.join(", "));
       setElDesc(selectedElement.description);
       setMemberDslInput("");
@@ -187,6 +192,8 @@ export function RightInspector({
     selectedElement?.id,
     selectedElement?.name,
     selectedElement?.logical_name,
+    selectedElement?.code,
+    elStereoJoined,
     selectedElement?.description,
   ]);
 
@@ -198,10 +205,12 @@ export function RightInspector({
       setEdgeSrcMult(selectedRelation?.source_end.multiplicity ?? "");
       setEdgeTgtRole(selectedRelation?.target_end.role ?? "");
       setEdgeTgtMult(selectedRelation?.target_end.multiplicity ?? "");
+      setSeqYOffsetInput(String(selectedEdge.y_offset ?? 140));
     }
   }, [
     selectedEdge?.id,
     selectedEdge?.label,
+    selectedEdge?.y_offset,
     selectedRelation?.id,
     selectedRelation?.stereotype,
     selectedRelation?.source_end.role,
@@ -862,12 +871,20 @@ export function RightInspector({
       if (selectedEdge && activeDiagram) {
         const relKinds: RelationKind[] =
           activeDiagram.kind === "entity-relationship"
-            ? ["er-identifying", "er-non-identifying"]
+            ? [
+                "er-link",
+                "er-identifying",
+                "er-non-identifying",
+                "er-many-to-many",
+                "er-subtype",
+                "note-link",
+              ]
             : activeDiagram.kind === "state-machine"
               ? ["transition", "note-link"]
               : activeDiagram.kind === "data-flow"
                 ? ["data-flow", "control-flow", "note-link"]
-                : activeDiagram.kind === "activity"
+                : activeDiagram.kind === "activity" ||
+                    activeDiagram.kind === "flowchart"
                   ? ["control-flow", "data-flow", "note-link"]
                   : activeDiagram.kind === "requirement"
                     ? ["derive", "satisfy", "verify", "trace", "dependency", "note-link"]
@@ -1151,8 +1168,299 @@ export function RightInspector({
               </>
             )}
 
+            {activeDiagram.kind === "sequence" &&
+              selectedEdge.kind !== "note-link" && (() => {
+                const curY = selectedEdge.y_offset ?? 140;
+                const stereoLower = (
+                  selectedRelation?.stereotype ?? ""
+                ).toLowerCase();
+                const isCreate =
+                  stereoLower === "create" ||
+                  stereoLower === "«create»" ||
+                  selectedEdge.label.includes("«create»");
+                const isDestroy =
+                  stereoLower === "destroy" ||
+                  stereoLower === "«destroy»" ||
+                  selectedEdge.label.includes("«destroy»");
+                const activeSeqMode = isCreate
+                  ? "create"
+                  : isDestroy
+                    ? "destroy"
+                    : selectedEdge.kind;
+
+                const commitSeqY = (nextVal: number) => {
+                  const clamped = Math.max(60, Math.round(nextVal));
+                  setSeqYOffsetInput(String(clamped));
+                  const ops: BatchOp[] = [
+                    {
+                      op: "update_edge_presentation",
+                      diagram_id: activeDiagram.id,
+                      edge_id: selectedEdge.id,
+                      y_offset: clamped,
+                    },
+                  ];
+                  for (const nid of [
+                    selectedEdge.source_node_id,
+                    selectedEdge.target_node_id,
+                  ]) {
+                    const node = activeDiagram.nodes.find((n) => n.id === nid);
+                    if (node && clamped + 72 > node.y + node.h) {
+                      ops.push({
+                        op: "update_node_presentation",
+                        diagram_id: activeDiagram.id,
+                        node_id: node.id,
+                        h: Math.round(clamped + 72 - node.y),
+                      });
+                    }
+                  }
+                  void onCommitBatch("微调时序消息垂直位置", ops);
+                };
+
+                const switchSeqMsgMode = (
+                  mode:
+                    | "sync-message"
+                    | "async-message"
+                    | "return-message"
+                    | "create"
+                    | "destroy"
+                ) => {
+                  const targetKind: RelationKind =
+                    mode === "async-message"
+                      ? "async-message"
+                      : mode === "return-message"
+                        ? "return-message"
+                        : "sync-message";
+                  const targetStereo =
+                    mode === "create"
+                      ? "create"
+                      : mode === "destroy"
+                        ? "destroy"
+                        : null;
+                  const defaultLbl =
+                    mode === "create"
+                      ? "«create»"
+                      : mode === "destroy"
+                        ? "«destroy»"
+                        : mode === "return-message"
+                          ? "result"
+                          : mode === "async-message"
+                            ? "emitEvent()"
+                            : "call()";
+                  const isDefaultOrEmpty =
+                    !selectedEdge.label ||
+                    selectedEdge.label === "call()" ||
+                    selectedEdge.label === "emitEvent()" ||
+                    selectedEdge.label === "result" ||
+                    selectedEdge.label === "«create»" ||
+                    selectedEdge.label === "«destroy»";
+                  const nextLabel = isDefaultOrEmpty
+                    ? defaultLbl
+                    : selectedEdge.label;
+
+                  const ops: BatchOp[] = [
+                    {
+                      op: "update_edge_presentation",
+                      diagram_id: activeDiagram.id,
+                      edge_id: selectedEdge.id,
+                      kind: targetKind,
+                      label: nextLabel,
+                    },
+                  ];
+                  if (selectedRelation) {
+                    ops.push({
+                      op: "upsert_relation",
+                      id: selectedRelation.id,
+                      kind: targetKind,
+                      name: nextLabel,
+                      source_id: selectedRelation.source_id,
+                      target_id: selectedRelation.target_id,
+                      stereotype: targetStereo,
+                      guard: selectedRelation.guard ?? null,
+                      effect: selectedRelation.effect ?? null,
+                      source_end: selectedRelation.source_end,
+                      target_end: selectedRelation.target_end,
+                    });
+                  }
+                  if (
+                    mode === "create" &&
+                    selectedEdge.source_node_id !== selectedEdge.target_node_id
+                  ) {
+                    ops.push({
+                      op: "update_node_presentation",
+                      diagram_id: activeDiagram.id,
+                      node_id: selectedEdge.target_node_id,
+                      y: Math.max(30, curY - 20),
+                    });
+                  }
+                  setEdgeLabel(nextLabel);
+                  setEdgeStereotype(targetStereo ?? "");
+                  void onCommitBatch(`切换时序消息为 ${mode}`, ops);
+                };
+
+                return (
+                  <div className="er-panel-section">
+                    <div className="er-panel-banner">时序消息编排</div>
+                    <div className="field-group">
+                      <label className="field-label">
+                        垂直高度 y_offset (px)
+                      </label>
+                      <div style={{ display: "flex", gap: 4 }}>
+                        <input
+                          type="number"
+                          min={60}
+                          step={4}
+                          className="field-input"
+                          value={seqYOffsetInput}
+                          onChange={(e) => setSeqYOffsetInput(e.target.value)}
+                          onBlur={() => {
+                            const parsed = Number(seqYOffsetInput);
+                            if (Number.isFinite(parsed) && parsed !== curY) {
+                              commitSeqY(parsed);
+                            }
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              const parsed = Number(seqYOffsetInput);
+                              if (Number.isFinite(parsed)) {
+                                commitSeqY(parsed);
+                              }
+                            }
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="qe-btn"
+                          onClick={() => commitSeqY(curY - 12)}
+                          title="上移 12px"
+                        >
+                          ↑12
+                        </button>
+                        <button
+                          type="button"
+                          className="qe-btn"
+                          onClick={() => commitSeqY(curY + 12)}
+                          title="下移 12px"
+                        >
+                          ↓12
+                        </button>
+                      </div>
+                    </div>
+                    <div className="field-group" style={{ marginBottom: 4 }}>
+                      <label className="field-label">消息类型快捷切换</label>
+                      <div className="inspector-pill-group">
+                        {(
+                          [
+                            ["sync-message", "同步"],
+                            ["async-message", "异步"],
+                            ["return-message", "返回"],
+                            ["create", "«create»"],
+                            ["destroy", "«destroy»"],
+                          ] as const
+                        ).map(([mode, text]) => (
+                          <button
+                            key={mode}
+                            type="button"
+                            className={`inspector-pill-btn${
+                              activeSeqMode === mode ? " active" : ""
+                            }`}
+                            onClick={() => switchSeqMsgMode(mode)}
+                          >
+                            {text}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
+
             {activeDiagram.kind === "entity-relationship" &&
-              selectedRelation && (
+              selectedEdge.kind === "er-link" && (() => {
+                const curCard = (selectedEdge.label || "").trim();
+                const isTotal =
+                  (selectedRelation?.stereotype ?? "").toLowerCase() ===
+                  "total";
+
+                const applyLinkCard = (card: string) => {
+                  const nextVal = curCard === card ? "" : card;
+                  setEdgeLabel(nextVal);
+                  const ops: BatchOp[] = [
+                    {
+                      op: "update_edge_presentation",
+                      diagram_id: activeDiagram.id,
+                      edge_id: selectedEdge.id,
+                      label: nextVal,
+                    },
+                  ];
+                  if (selectedRelation) {
+                    ops.push({
+                      op: "upsert_relation",
+                      id: selectedRelation.id,
+                      kind: selectedRelation.kind,
+                      name: nextVal,
+                      source_id: selectedRelation.source_id,
+                      target_id: selectedRelation.target_id,
+                      stereotype: selectedRelation.stereotype ?? null,
+                      guard: selectedRelation.guard ?? null,
+                      effect: selectedRelation.effect ?? null,
+                      source_end: selectedRelation.source_end,
+                      target_end: selectedRelation.target_end,
+                    });
+                  }
+                  void onCommitBatch(
+                    nextVal ? `设置 ER 基数标签 ${nextVal}` : "清除 ER 基数标签",
+                    ops
+                  );
+                };
+
+                return (
+                  <div className="er-panel-section">
+                    <div className="er-panel-banner">ER 概念联系连线</div>
+                    <div className="field-group">
+                      <label className="field-label">基数标签快捷切换</label>
+                      <div className="inspector-pill-group">
+                        {["1", "N", "M", "1..N", "0..N"].map((tag) => (
+                          <button
+                            key={tag}
+                            type="button"
+                            className={`inspector-pill-btn${
+                              curCard === tag ? " active" : ""
+                            }`}
+                            onClick={() => applyLinkCard(tag)}
+                          >
+                            {tag}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="toggle-row" style={{ borderBottom: "none", paddingBottom: 2 }}>
+                      <span>全参与（双线 total）</span>
+                      <button
+                        type="button"
+                        disabled={!selectedRelation}
+                        title={
+                          selectedRelation
+                            ? "切换全参与双线约束"
+                            : "无关联语义关系，暂不可切换"
+                        }
+                        className={`switch-pill${isTotal ? " on" : ""}`}
+                        onClick={() => {
+                          if (!selectedRelation) return;
+                          const nextStereo = isTotal ? null : "total";
+                          setEdgeStereotype(nextStereo ?? "");
+                          commitRelationPatch("切换 ER 全参与 (total)", {
+                            stereotype: nextStereo,
+                          });
+                        }}
+                      />
+                    </div>
+                  </div>
+                );
+              })()}
+
+            {activeDiagram.kind === "entity-relationship" &&
+              selectedRelation &&
+              selectedEdge.kind !== "er-link" && (
                 <div className="field-row-2">
                   <div>
                     <label className="field-label">源端基数</label>
@@ -1314,27 +1622,193 @@ export function RightInspector({
         );
       }
 
+      const isErEntity =
+        selectedElement.kind === "er_entity" ||
+        (activeDiagram?.kind === "entity-relationship" &&
+          selectedElement.kind === "table");
+      const isErAttribute = selectedElement.kind === "er_attribute";
+      const isErRelationship = selectedElement.kind === "er_relationship";
+      const isTableOrErEntity =
+        selectedElement.kind === "table" || selectedElement.kind === "er_entity";
+
+      const hasStereo = (key: string) =>
+        selectedElement.stereotypes.some(
+          (s) => s.toLowerCase() === key || s.toLowerCase() === `«${key}»`
+        );
+
+      const toggleElementStereo = (key: string, label: string) => {
+        const exists = hasStereo(key);
+        const nextStereos = exists
+          ? selectedElement.stereotypes.filter(
+              (s) =>
+                s.toLowerCase() !== key && s.toLowerCase() !== `«${key}»`
+            )
+          : [...selectedElement.stereotypes, key];
+        void onCommitBatch(`${exists ? "取消" : "设为"}${label}`, [
+          buildUpsertElementOp(selectedElement, { stereotypes: nextStereos }),
+        ]);
+      };
+
       const supportsMembers =
         selectedElement.kind === "class" ||
         selectedElement.kind === "interface" ||
         selectedElement.kind === "abstract_class" ||
         selectedElement.kind === "service" ||
         selectedElement.kind === "value_object" ||
-        selectedElement.kind === "table";
+        selectedElement.kind === "table" ||
+        selectedElement.kind === "er_entity";
 
       return (
         <>
+          {isErEntity && (
+            <div className="er-panel-section">
+              <div className="er-panel-banner">
+                <span>ER 实体</span>
+                {hasStereo("weak") && (
+                  <span className="er-badge er-nn">弱实体</span>
+                )}
+              </div>
+              <div className="toggle-row">
+                <span>弱实体（双线矩形）</span>
+                <button
+                  type="button"
+                  className={`switch-pill${hasStereo("weak") ? " on" : ""}`}
+                  onClick={() => toggleElementStereo("weak", "弱实体")}
+                />
+              </div>
+              {activeDiagram?.kind === "entity-relationship" && (
+                <div className="field-group" style={{ marginTop: 8, marginBottom: 2 }}>
+                  <label className="field-label">当前图显示模式</label>
+                  <div className="seg-4">
+                    {(
+                      [
+                        ["conceptual", "概念"],
+                        ["logical", "逻辑"],
+                        ["physical", "物理"],
+                        ["both", "双名"],
+                      ] as Array<[ErDisplayMode, string]>
+                    ).map(([mode, lbl]) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        className={`qe-btn${
+                          activeDiagram.er_display_mode === mode ? " primary" : ""
+                        }`}
+                        onClick={() =>
+                          void onCommitBatch(`切换 ER 显示模式为 ${lbl}`, [
+                            {
+                              op: "update_diagram",
+                              id: activeDiagram.id,
+                              er_display_mode: mode,
+                            },
+                          ])
+                        }
+                      >
+                        {lbl}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {isErAttribute && (
+            <div className="er-panel-section">
+              <div className="er-panel-banner">
+                <span>ER 概念属性</span>
+              </div>
+              <div className="toggle-row">
+                <span>主码 pk（下划线）</span>
+                <button
+                  type="button"
+                  className={`switch-pill${hasStereo("pk") ? " on" : ""}`}
+                  onClick={() => toggleElementStereo("pk", "主码 pk")}
+                />
+              </div>
+              <div className="toggle-row">
+                <span>多值 multivalued（双线椭圆）</span>
+                <button
+                  type="button"
+                  className={`switch-pill${hasStereo("multivalued") ? " on" : ""}`}
+                  onClick={() =>
+                    toggleElementStereo("multivalued", "多值属性")
+                  }
+                />
+              </div>
+              <div className="toggle-row" style={{ borderBottom: "none" }}>
+                <span>派生 derived（虚线椭圆）</span>
+                <button
+                  type="button"
+                  className={`switch-pill${hasStereo("derived") ? " on" : ""}`}
+                  onClick={() => toggleElementStereo("derived", "派生属性")}
+                />
+              </div>
+              <div className="field-group" style={{ marginTop: 6, marginBottom: 2 }}>
+                <label className="field-label">数据类型标注</label>
+                <input
+                  className="field-input"
+                  value={elCode}
+                  onChange={(e) => setElCode(e.target.value)}
+                  placeholder="如 VARCHAR(64) / BIGINT / DECIMAL"
+                  onBlur={() => {
+                    const nextCode = elCode.trim() || null;
+                    if (nextCode !== (selectedElement.code ?? null)) {
+                      void onCommitBatch("更新 ER 属性数据类型", [
+                        buildUpsertElementOp(selectedElement, {
+                          code: nextCode,
+                        }),
+                      ]);
+                    }
+                  }}
+                />
+              </div>
+            </div>
+          )}
+
+          {isErRelationship && (
+            <div className="er-panel-section">
+              <div className="er-panel-banner">
+                <span>ER 概念联系</span>
+                {hasStereo("identifying") && (
+                  <span className="er-badge er-pk">识别联系</span>
+                )}
+              </div>
+              <div className="toggle-row" style={{ borderBottom: "none" }}>
+                <span>弱实体识别联系（双线菱形）</span>
+                <button
+                  type="button"
+                  className={`switch-pill${hasStereo("identifying") ? " on" : ""}`}
+                  onClick={() =>
+                    toggleElementStereo("identifying", "弱实体识别联系")
+                  }
+                />
+              </div>
+            </div>
+          )}
+
           <div className="field-group">
-            <label className="field-label">元素名称（跨图同步）</label>
+            <label className="field-label">
+              {isTableOrErEntity
+                ? "物理名 (Name / 跨图同步)"
+                : isErRelationship
+                  ? "联系动词名称（跨图同步）"
+                  : "元素名称（跨图同步）"}
+            </label>
             <input
               className="field-input"
               value={elName}
               onChange={(e) => setElName(e.target.value)}
               onBlur={() => {
-                if (elName.trim() && elName.trim() !== selectedElement.name) {
+                const trimmed = elName.trim();
+                if (trimmed && trimmed !== selectedElement.name) {
                   void onCommitBatch(`重命名 ${selectedElement.name}`, [
                     buildUpsertElementOp(selectedElement, {
-                      name: elName.trim(),
+                      name: trimmed,
+                      ...((isErAttribute || isErRelationship) &&
+                      selectedElement.logical_name
+                        ? { logical_name: trimmed }
+                        : {}),
                     }),
                   ]);
                 }
@@ -1342,16 +1816,16 @@ export function RightInspector({
             />
           </div>
 
-          {selectedElement.kind === "table" ? (
+          {isTableOrErEntity ? (
             <div className="field-group">
-              <label className="field-label">表逻辑中文名</label>
+              <label className="field-label">逻辑中文名 (Logical Name)</label>
               <input
                 className="field-input"
                 value={elLogicalName}
                 onChange={(e) => setElLogicalName(e.target.value)}
                 onBlur={() => {
                   if (elLogicalName !== (selectedElement.logical_name ?? "")) {
-                    void onCommitBatch(`更新表逻辑名`, [
+                    void onCommitBatch(`更新实体逻辑名`, [
                       buildUpsertElementOp(selectedElement, {
                         logical_name: elLogicalName || null,
                       }),
@@ -1410,13 +1884,75 @@ export function RightInspector({
             <>
               <div className="struct-header">
                 <span className="field-label" style={{ margin: 0 }}>
-                  {selectedElement.kind === "table"
-                    ? `表字段 (${selectedElement.columns.length})`
+                  {isTableOrErEntity
+                    ? `主键与字段 (${selectedElement.columns.length})`
                     : `属性与方法 (${
                         selectedElement.attributes.length +
                         selectedElement.operations.length
                       })`}
                 </span>
+                {isTableOrErEntity && (
+                  <div style={{ display: "inline-flex", gap: 4 }}>
+                    <button
+                      type="button"
+                      className="mini-add-btn"
+                      disabled={busy}
+                      onClick={() => {
+                        const pkName = selectedElement.columns.some(
+                          (c) => c.name === "id"
+                        )
+                          ? `pk_${selectedElement.columns.length + 1}`
+                          : "id";
+                        void onCommitBatch(`添加主键 ${pkName}`, [
+                          buildUpsertElementOp(selectedElement, {
+                            columns: [
+                              ...selectedElement.columns,
+                              {
+                                name: pkName,
+                                logical_name: "主键",
+                                data_type: "BIGINT",
+                                pk: true,
+                                fk: false,
+                                not_null: true,
+                                unique: true,
+                                default_value: null,
+                              },
+                            ],
+                          }),
+                        ]);
+                      }}
+                    >
+                      + 主键
+                    </button>
+                    <button
+                      type="button"
+                      className="mini-add-btn"
+                      disabled={busy}
+                      onClick={() => {
+                        const colName = `col_${selectedElement.columns.length + 1}`;
+                        void onCommitBatch(`添加字段 ${colName}`, [
+                          buildUpsertElementOp(selectedElement, {
+                            columns: [
+                              ...selectedElement.columns,
+                              {
+                                name: colName,
+                                logical_name: "新字段",
+                                data_type: "VARCHAR(64)",
+                                pk: false,
+                                fk: false,
+                                not_null: false,
+                                unique: false,
+                                default_value: null,
+                              },
+                            ],
+                          }),
+                        ]);
+                      }}
+                    >
+                      + 列
+                    </button>
+                  </div>
+                )}
               </div>
 
               <div style={{ display: "flex", gap: 4, marginBottom: 6 }}>
@@ -1425,7 +1961,7 @@ export function RightInspector({
                   value={memberDslInput}
                   onChange={(e) => setMemberDslInput(e.target.value)}
                   placeholder={
-                    selectedElement.kind === "table"
+                    isTableOrErEntity
                       ? "字段: status: VARCHAR(16)"
                       : "+ fn(): void 或 - field: Type"
                   }
@@ -1436,9 +1972,29 @@ export function RightInspector({
                         const parsed = await parseMemberDsl(
                           memberDslInput.trim()
                         );
+                        const op =
+                          selectedElement.kind === "er_entity" &&
+                          "Attribute" in parsed
+                            ? buildUpsertElementOp(selectedElement, {
+                                columns: [
+                                  ...selectedElement.columns,
+                                  {
+                                    name: parsed.Attribute.name,
+                                    logical_name: null,
+                                    data_type: parsed.Attribute.data_type,
+                                    pk: false,
+                                    fk: false,
+                                    not_null: false,
+                                    unique: false,
+                                    default_value:
+                                      parsed.Attribute.default_value ?? null,
+                                  },
+                                ],
+                              })
+                            : buildQuickEditAddMemberOp(selectedElement, parsed);
                         await onCommitBatch(
                           `为 ${selectedElement.name} 添加成员`,
-                          [buildQuickEditAddMemberOp(selectedElement, parsed)]
+                          [op]
                         );
                         setMemberDslInput("");
                       } catch (err) {
@@ -1455,9 +2011,29 @@ export function RightInspector({
                       const parsed = await parseMemberDsl(
                         memberDslInput.trim()
                       );
+                      const op =
+                        selectedElement.kind === "er_entity" &&
+                        "Attribute" in parsed
+                          ? buildUpsertElementOp(selectedElement, {
+                              columns: [
+                                ...selectedElement.columns,
+                                {
+                                  name: parsed.Attribute.name,
+                                  logical_name: null,
+                                  data_type: parsed.Attribute.data_type,
+                                  pk: false,
+                                  fk: false,
+                                  not_null: false,
+                                  unique: false,
+                                  default_value:
+                                    parsed.Attribute.default_value ?? null,
+                                },
+                              ],
+                            })
+                          : buildQuickEditAddMemberOp(selectedElement, parsed);
                       await onCommitBatch(
                         `为 ${selectedElement.name} 添加成员`,
-                        [buildQuickEditAddMemberOp(selectedElement, parsed)]
+                        [op]
                       );
                       setMemberDslInput("");
                     } catch (err) {
@@ -1469,7 +2045,7 @@ export function RightInspector({
                 </button>
               </div>
 
-              {selectedElement.kind === "table" ? (
+              {isTableOrErEntity ? (
                 selectedElement.columns.map((col, idx) => (
                   <div key={`${col.name}-${idx}`} className="member-row-card">
                     <span
@@ -1477,26 +2053,60 @@ export function RightInspector({
                         overflow: "hidden",
                         textOverflow: "ellipsis",
                         whiteSpace: "nowrap",
+                        flex: 1,
+                        minWidth: 0,
                       }}
                     >
                       {col.pk ? "[PK] " : col.fk ? "[FK] " : ""}
                       {col.name}: {col.data_type}
                     </span>
-                    <button
-                      className="tab-close"
-                      title="删除字段"
-                      onClick={() =>
-                        void onCommitBatch(`删除字段 ${col.name}`, [
-                          buildUpsertElementOp(selectedElement, {
-                            columns: selectedElement.columns.filter(
-                              (_, i) => i !== idx
-                            ),
-                          }),
-                        ])
-                      }
+                    <div
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 3,
+                        flexShrink: 0,
+                      }}
                     >
-                      <Icon name="close" size={11} />
-                    </button>
+                      <button
+                        type="button"
+                        className={`er-badge ${col.pk ? "er-pk" : "er-nn"}`}
+                        style={{ border: "none", cursor: "pointer" }}
+                        title="切换主键 (PK)"
+                        onClick={() =>
+                          void onCommitBatch(`切换字段 ${col.name} 主键`, [
+                            buildUpsertElementOp(selectedElement, {
+                              columns: selectedElement.columns.map((c, i) =>
+                                i === idx
+                                  ? {
+                                      ...c,
+                                      pk: !c.pk,
+                                      not_null: !c.pk ? true : c.not_null,
+                                    }
+                                  : c
+                              ),
+                            }),
+                          ])
+                        }
+                      >
+                        PK
+                      </button>
+                      <button
+                        className="tab-close"
+                        title="删除字段"
+                        onClick={() =>
+                          void onCommitBatch(`删除字段 ${col.name}`, [
+                            buildUpsertElementOp(selectedElement, {
+                              columns: selectedElement.columns.filter(
+                                (_, i) => i !== idx
+                              ),
+                            }),
+                          ])
+                        }
+                      >
+                        <Icon name="close" size={11} />
+                      </button>
+                    </div>
                   </div>
                 ))
               ) : (
@@ -1579,12 +2189,13 @@ export function RightInspector({
           {activeDiagram?.kind === "entity-relationship" && (
             <div className="field-group" style={{ marginTop: 10 }}>
               <label className="field-label">ER 图显示模式</label>
-              <div className="seg-3">
+              <div className="seg-4">
                 {(
                   [
-                    ["logical", "逻辑名"],
-                    ["physical", "物理名"],
-                    ["both", "双名对照"],
+                    ["conceptual", "概念"],
+                    ["logical", "逻辑"],
+                    ["physical", "物理"],
+                    ["both", "双名"],
                   ] as Array<[ErDisplayMode, string]>
                 ).map(([mode, lbl]) => (
                   <button

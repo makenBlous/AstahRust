@@ -163,6 +163,23 @@ const DIAGRAM_CATEGORIES: Array<{
   { category: "requirement_mind", label: "需求、导图与矩阵" },
 ];
 
+function getErSemanticKindLabel(
+  el: SemanticElement,
+  diagIds: string[],
+  diagrams: Record<string, DiagramDocument>
+): string | null {
+  if (el.kind === "er_entity") return "实体";
+  if (el.kind === "er_attribute") return "属性";
+  if (el.kind === "er_relationship") return "联系";
+  if (
+    el.kind === "table" &&
+    diagIds.some((did) => diagrams[did]?.kind === "entity-relationship")
+  ) {
+    return "实体";
+  }
+  return null;
+}
+
 const QUICK_ELEMENT_TEMPLATES: Array<{
   kind: SemanticKind;
   label: string;
@@ -176,7 +193,10 @@ const QUICK_ELEMENT_TEMPLATES: Array<{
   { kind: "use_case", label: "用例 (UseCase)", defaultName: "新用例", icon: "usecase" },
   { kind: "component", label: "组件 (Component)", defaultName: "NewComponent", icon: "component" },
   { kind: "node", label: "部署节点 (Node)", defaultName: "AppServer", icon: "node" },
-  { kind: "table", label: "ER 数据表 (Table)", defaultName: "t_new_table", icon: "table" },
+  { kind: "er_entity", label: "实体 (概念 ER)", defaultName: "新实体", icon: "erEntity" },
+  { kind: "er_attribute", label: "属性 (ER)", defaultName: "新属性", icon: "erAttribute" },
+  { kind: "er_relationship", label: "联系 (ER)", defaultName: "新联系", icon: "erRelationship" },
+  { kind: "table", label: "实体 (逻辑/物理 ER)", defaultName: "t_entity", icon: "table" },
   { kind: "process", label: "DFD 加工 (Process)", defaultName: "新加工处理", icon: "process" },
   { kind: "external_entity", label: "外部实体", defaultName: "外部系统", icon: "entity" },
   { kind: "data_store", label: "数据存储", defaultName: "数据存储", icon: "store" },
@@ -469,7 +489,14 @@ export function LeftSidebar({
         ref_id: "$el_tree_new",
         kind: semanticKind,
         name: trimmed,
-        logical_name: semanticKind === "table" ? "新建数据表" : null,
+        logical_name:
+          semanticKind === "table"
+            ? "新建实体"
+            : semanticKind === "er_entity" ||
+                semanticKind === "er_attribute" ||
+                semanticKind === "er_relationship"
+              ? trimmed
+              : null,
         package_id: packageId,
         code:
           semanticKind === "process"
@@ -660,7 +687,7 @@ export function LeftSidebar({
             onContextMenu={(ev) =>
               openContextMenuAt(ev, { kind: "package", pkg })
             }
-            title={`${pkg.name}（右键可建子包、15 种图表或模型元素）`}
+            title={`${pkg.name}（右键可建子包、各类图表或模型元素）`}
           >
             <Icon name={collapsed ? "chevronRight" : "chevronDown"} size={12} />
             <Icon name="folder" size={13} />
@@ -674,6 +701,11 @@ export function LeftSidebar({
                 const refs = elemDiagIndex[el.id] ?? [];
                 const childDiags = getChildDiagramsOfElement(project, el.id);
                 const isActive = selectedElementId === el.id;
+                const erKindLabel = getErSemanticKindLabel(
+                  el,
+                  refs,
+                  project.diagrams
+                );
                 return (
                   <div key={el.id}>
                     <div
@@ -692,8 +724,8 @@ export function LeftSidebar({
                       }
                       title={
                         refs.length > 0
-                          ? `点击定位至图表（共 ${refs.length} 处投影，可拖入当前画布）`
-                          : "尚未投影到画布 (×0)，可拖入画布或右键投射"
+                          ? `${erKindLabel ? `[${erKindLabel}] ` : ""}点击定位至图表（共 ${refs.length} 处投影，可拖入当前画布）`
+                          : `${erKindLabel ? `[${erKindLabel}] ` : ""}尚未投影到画布 (×0)，可拖入画布或右键投射`
                       }
                     >
                       <span className="tree-item-left">
@@ -710,6 +742,11 @@ export function LeftSidebar({
                           gap: 3,
                         }}
                       >
+                        {erKindLabel && (
+                          <span className="ref-badge" title={`模型类型：${erKindLabel}`}>
+                            {erKindLabel}
+                          </span>
+                        )}
                         {childDiags.length > 0 && (
                           <span
                             className="ref-badge sub"
@@ -984,7 +1021,7 @@ export function LeftSidebar({
                   )
                 }
               >
-                <span>新建图表（15 种图）</span>
+                <span>新建图表（全图种）</span>
                 <span>▸</span>
               </button>
               {openSubmenu === "create-diagram" &&
@@ -1534,6 +1571,11 @@ export function LeftSidebar({
                       .filter((el) => !el.package_id)
                       .map((el) => {
                         const refs = elemDiagIndex[el.id] ?? [];
+                        const erKindLabel = getErSemanticKindLabel(
+                          el,
+                          refs,
+                          project.diagrams
+                        );
                         return (
                           <div
                             key={el.id}
@@ -1562,9 +1604,25 @@ export function LeftSidebar({
                               <span className="tree-item-name">{el.name}</span>
                             </span>
                             <span
-                              className={`ref-badge${refs.length === 0 ? " zero" : ""}`}
+                              style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 3,
+                              }}
                             >
-                              ×{refs.length}
+                              {erKindLabel && (
+                                <span
+                                  className="ref-badge"
+                                  title={`模型类型：${erKindLabel}`}
+                                >
+                                  {erKindLabel}
+                                </span>
+                              )}
+                              <span
+                                className={`ref-badge${refs.length === 0 ? " zero" : ""}`}
+                              >
+                                ×{refs.length}
+                              </span>
                             </span>
                           </div>
                         );

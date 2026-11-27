@@ -494,29 +494,125 @@ button, input, select, textarea {
   height: auto !important;
 }
 .react-flow__handle {
-  width: 7px !important;
-  height: 7px !important;
+  opacity: 0 !important;
+  pointer-events: none !important;
+  width: 8px !important;
+  height: 8px !important;
   background: var(--bg-panel) !important;
   border: 1.5px solid var(--accent) !important;
   border-radius: 50% !important;
-  opacity: 0.14;
-  transition: opacity 0.14s ease, width 0.12s ease, height 0.12s ease, background-color 0.14s ease, box-shadow 0.14s ease;
+  transition: opacity 0.12s ease, transform 0.12s ease;
 }
-.react-flow__node:hover .react-flow__handle,
-.react-flow__node.selected .react-flow__handle,
-.canvas-viewport.mode-edge .react-flow__handle,
-.react-flow.connecting .react-flow__handle {
-  opacity: 0.9;
+/* 仅在正在连线拖放时移入目标节点，或显式选择了工具栏连线工具移入节点时，才显现可落点圆点 */
+.react-flow.connecting .react-flow__node:hover .react-flow__handle:not(.lifeline-stem-handle):not(.suggest-connect-handle),
+.canvas-viewport.mode-edge .react-flow__node:hover .react-flow__handle:not(.lifeline-stem-handle):not(.suggest-connect-handle) {
+  opacity: 0.92 !important;
+  pointer-events: all !important;
 }
-.react-flow__handle:hover,
-.react-flow__handle.connectingto,
-.react-flow__handle.valid {
-  width: 10px !important;
-  height: 10px !important;
+.react-flow__handle:not(.lifeline-stem-handle):not(.suggest-connect-handle):hover,
+.react-flow__handle:not(.lifeline-stem-handle):not(.suggest-connect-handle).connectingto,
+.react-flow__handle:not(.lifeline-stem-handle):not(.suggest-connect-handle).valid {
   opacity: 1 !important;
+  pointer-events: all !important;
   background: var(--accent) !important;
   border-color: var(--bg-panel) !important;
   box-shadow: 0 0 0 3px var(--accent-soft);
+}
+/* 透明时序生命线交互带 */
+.react-flow__handle.lifeline-stem-handle {
+  opacity: 0 !important;
+  pointer-events: all !important;
+  width: 16px !important;
+  left: 50% !important;
+  right: auto !important;
+  transform: translateX(-50%) !important;
+  top: 38px !important;
+  height: calc(100% - 42px) !important;
+  border: none !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  cursor: crosshair !important;
+}
+/* Astah Suggest 悬浮条（右侧外缘 + 8px 左向透明防抖桥接热区） */
+.node-suggest-bar {
+  position: absolute;
+  top: 4px;
+  left: calc(100% + 6px);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 6px;
+  background: var(--popover-bg);
+  border: 1px solid var(--border-default);
+  box-shadow: var(--popover-shadow);
+  z-index: 25;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.14s ease, transform 0.14s ease;
+}
+.node-suggest-bar::before {
+  content: "";
+  position: absolute;
+  top: -4px;
+  bottom: -4px;
+  left: -8px;
+  width: 8px;
+  background: transparent;
+}
+.diagram-node:hover > .node-suggest-bar,
+.node-suggest-bar:hover {
+  opacity: 1;
+  pointer-events: all;
+}
+.react-flow.connecting .node-suggest-bar {
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+.node-suggest-btn,
+.suggest-connect-btn,
+.suggest-action-btn {
+  position: relative;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 4px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 10px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.node-suggest-btn:hover,
+.suggest-connect-btn:hover,
+.suggest-action-btn:hover {
+  background: var(--bg-active);
+  border-color: var(--accent-soft);
+  color: var(--accent-text);
+}
+.react-flow__handle.suggest-connect-handle {
+  position: absolute !important;
+  inset: 0 !important;
+  top: 0 !important;
+  left: 0 !important;
+  right: 0 !important;
+  bottom: 0 !important;
+  width: 100% !important;
+  height: 100% !important;
+  transform: none !important;
+  border-radius: 4px !important;
+  border: none !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  opacity: 0 !important;
+  pointer-events: all !important;
+  cursor: crosshair !important;
 }
 .react-flow__resize-control.line {
   border-color: var(--accent) !important;
@@ -616,13 +712,22 @@ button, input, select, textarea {
   pointer-events: none;
 }
 
-/* 图元节点工业级造型 */
+/* 图元节点工业级造型（外层始终允许锚点/徽标外显溢出，裁剪由 .diagram-node-surface 承担） */
 .diagram-node {
   position: relative;
+  overflow: visible !important;
   border-radius: 2px;
   background: var(--node-bg);
   border: 1px solid var(--node-border);
   box-shadow: var(--node-shadow);
+}
+.diagram-node-surface {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  border-radius: inherit;
+  display: flex;
+  flex-direction: column;
 }
 .diagram-node:hover { border-color: var(--border-strong); }
 .diagram-node.selected {
@@ -718,7 +823,11 @@ button, input, select, textarea {
 .er-col-type { color: var(--text-muted); font-size: 9.5px; flex-shrink: 0; }
 
 /* DFD */
-.node-dfd-process { border-radius: 8px; overflow: hidden; display: flex; flex-direction: column; }
+.node-dfd-process { border-radius: 8px; display: flex; flex-direction: column; }
+.node-dfd-process .diagram-node-surface {
+  width: 100%; height: 100%; overflow: hidden; border-radius: inherit;
+  display: flex; flex-direction: column;
+}
 .dfd-proc-id {
   height: 20px; padding: 0 8px;
   background: var(--node-header); border-bottom: 1px solid var(--border-subtle);
@@ -755,7 +864,11 @@ button, input, select, textarea {
 }
 
 /* 状态机 */
-.node-state { border-radius: 10px; overflow: hidden; }
+.node-state { border-radius: 10px; }
+.node-state .diagram-node-surface {
+  width: 100%; height: 100%; overflow: hidden; border-radius: inherit;
+  display: flex; flex-direction: column;
+}
 .state-header {
   padding: 6px 10px; text-align: center; font-size: 12px; font-weight: 600;
   background: rgba(128, 128, 128, 0.04); border-bottom: 1px solid var(--border-subtle);
@@ -817,9 +930,46 @@ button, input, select, textarea {
 .lifeline-stem {
   flex: 1; width: 0; border-left: 1.5px dashed var(--border-strong); position: relative; pointer-events: none;
 }
+/* 时序图执行激活条（支持多级嵌套右移阶梯）与销毁 × */
+.lifeline-activation {
+  position: absolute;
+  left: 50%;
+  width: 11px;
+  transform: translateX(-50%);
+  background: var(--bg-panel);
+  border: 1.5px solid var(--accent);
+  border-radius: 1.5px;
+  box-shadow: var(--node-shadow);
+  pointer-events: none;
+  z-index: 4;
+}
+.lifeline-activation.nested {
+  background: var(--bg-panel-alt);
+  border-color: var(--accent-text);
+}
+.lifeline-destroy-mark {
+  position: absolute;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: 22px;
+  height: 22px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--status-danger);
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1;
+  pointer-events: none;
+  z-index: 6;
+}
 .node-fragment {
   background: var(--fragment-bg) !important;
-  border: 1px solid var(--border-strong); border-radius: 2px; box-shadow: none; overflow: hidden;
+  border: 1px solid var(--border-strong); border-radius: 2px; box-shadow: none;
+}
+.node-fragment .diagram-node-surface {
+  width: 100%; height: 100%; overflow: hidden; border-radius: inherit;
+  display: flex; flex-direction: column; position: relative;
 }
 .fragment-pentagon {
   display: inline-block; padding: 2px 12px 2px 8px;
@@ -847,13 +997,55 @@ button, input, select, textarea {
 .coverage-pill.warn { background: var(--status-warn); color: #FFFFFF; }
 .coverage-pill.orphan { background: var(--bg-panel); color: var(--text-secondary); border: 1px dashed var(--border-strong); }
 
-/* 放置提示条 & QuickEdit */
+/* 放置提示条、ER 视图模式胶囊 & QuickEdit */
 .place-banner {
   position: absolute; top: 10px; left: 50%; transform: translateX(-50%);
   padding: 5px 12px; border-radius: 999px;
   background: var(--popover-bg); border: 1px solid var(--accent);
   box-shadow: var(--popover-shadow);
   font-size: 11.5px; display: flex; align-items: center; gap: 8px; z-index: 30;
+}
+.place-banner.brief-notice {
+  border-color: var(--status-warn);
+  background: var(--tint-amber-bg);
+  color: var(--text-primary);
+  font-weight: 500;
+  z-index: 36;
+}
+.er-mode-capsule {
+  position: absolute;
+  top: 10px;
+  right: 12px;
+  z-index: 25;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 999px;
+  background: var(--popover-bg);
+  border: 1px solid var(--border-default);
+  box-shadow: var(--node-shadow);
+}
+.er-mode-btn {
+  height: 22px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+.er-mode-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.er-mode-btn.active {
+  background: var(--accent);
+  color: #FFFFFF;
+  font-weight: 600;
 }
 .quick-edit-bar {
   position: absolute; z-index: 35;
@@ -1014,6 +1206,48 @@ button, input, select, textarea {
 .switch-pill.on::after { transform: translateX(14px); }
 
 .seg-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }
+.seg-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
+.er-panel-section {
+  padding: 7px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  background: var(--bg-panel-alt);
+  margin-bottom: 9px;
+}
+.er-panel-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--accent-text);
+  margin-bottom: 4px;
+}
+.inspector-pill-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.inspector-pill-btn {
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 4px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+.inspector-pill-btn:hover {
+  border-color: var(--accent);
+  color: var(--text-primary);
+}
+.inspector-pill-btn.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #FFFFFF;
+  font-weight: 600;
+}
 .tint-swatches { display: flex; align-items: center; gap: 8px; margin-top: 5px; }
 .swatch-btn { width: 19px; height: 19px; border-radius: 50%; border: 2px solid transparent; cursor: pointer; }
 .swatch-btn.active { border-color: var(--accent); transform: scale(1.1); }
@@ -1750,6 +1984,14 @@ html[data-theme="dark"] .pos-mark.pos-con { background: rgba(6, 182, 212, 0.18);
   border: 1.3px solid var(--node-border);
   background: var(--node-bg);
   position: relative;
+}
+.node-artifact .diagram-node-surface {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  border-radius: inherit;
+  display: flex;
+  flex-direction: column;
   padding: 8px 12px;
   clip-path: polygon(0 0, calc(100% - 14px) 0, 100% 14px, 100% 100%, 0 100%);
 }
@@ -1844,13 +2086,20 @@ html[data-theme="dark"] .pos-mark.pos-con { background: rgba(6, 182, 212, 0.18);
   border-radius: 3px;
   border: 1.4px solid var(--tint-amber-border);
   background: var(--node-bg);
+}
+.node-requirement .diagram-node-surface,
+.node-testcase .diagram-node-surface {
+  width: 100%;
+  height: 100%;
   overflow: hidden;
+  border-radius: inherit;
+  display: flex;
+  flex-direction: column;
 }
 .node-testcase {
   border-radius: 3px;
   border: 1.4px solid var(--tint-emerald-border);
   background: var(--node-bg);
-  overflow: hidden;
 }
 .node-object {
   border-radius: 3px;
@@ -1872,6 +2121,113 @@ html[data-theme="dark"] .pos-mark.pos-con { background: rgba(6, 182, 212, 0.18);
 .node-text.selected {
   border-color: var(--border-strong);
   background: var(--bg-panel-alt) !important;
+}
+
+/* ============================================================================
+   概念 ER 图元造型（实体 / 弱实体双线矩形 / 属性椭圆 / 多值与派生 / 菱形联系）
+   ============================================================================ */
+.node-er-entity {
+  border-radius: 2px;
+  border: 1.6px solid var(--node-border);
+  background: var(--node-bg);
+}
+.node-er-entity.er-entity-weak,
+.node-er-entity[data-weak="true"] {
+  box-shadow: inset 0 0 0 2.5px var(--node-bg), inset 0 0 0 4px var(--node-border), var(--node-shadow);
+}
+.node-er-entity.selected.er-entity-weak,
+.node-er-entity.selected[data-weak="true"] {
+  box-shadow: inset 0 0 0 2.5px var(--node-bg), inset 0 0 0 4px var(--accent), var(--node-shadow-sel);
+}
+
+.node-er-attribute {
+  border-radius: 999px;
+  border: 1.5px solid var(--node-border);
+  background: var(--node-bg);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 4px 12px;
+}
+.node-er-attribute .diagram-node-surface {
+  align-items: center;
+  justify-content: center;
+  padding: 2px 6px;
+}
+.node-er-attribute.er-attr-pk,
+.node-er-attribute[data-pk="true"] {
+  border-color: var(--accent);
+}
+.node-er-attribute.er-attr-pk .er-attr-name,
+.node-er-attribute[data-pk="true"] .er-attr-name {
+  text-decoration: underline;
+  font-weight: 600;
+}
+.node-er-attribute.er-attr-multivalued,
+.node-er-attribute[data-multivalued="true"] {
+  box-shadow: inset 0 0 0 2.5px var(--node-bg), inset 0 0 0 4px var(--node-border), var(--node-shadow);
+}
+.node-er-attribute.er-attr-derived,
+.node-er-attribute[data-derived="true"] {
+  border-style: dashed !important;
+}
+.er-attr-name {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-primary);
+  line-height: 1.25;
+}
+.er-attr-type {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: var(--text-muted);
+  margin-top: 1px;
+}
+
+.node-er-relationship {
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+}
+.er-relationship-diamond {
+  width: 68%;
+  height: 68%;
+  transform: rotate(45deg);
+  background: var(--node-bg);
+  border: 1.6px solid var(--node-border);
+  box-shadow: var(--node-shadow);
+}
+.node-er-relationship.er-rel-identifying .er-relationship-diamond,
+.node-er-relationship[data-identifying="true"] .er-relationship-diamond {
+  box-shadow: inset 0 0 0 2.5px var(--node-bg), inset 0 0 0 4px var(--node-border), var(--node-shadow);
+}
+.node-er-relationship.selected .er-relationship-diamond {
+  border-color: var(--accent);
+  box-shadow: var(--node-shadow-sel);
+}
+.er-relationship-label {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-primary);
+  text-align: center;
+  padding: 0 12px;
+  pointer-events: none;
+}
+
+/* 时序图 Y 拖拽手把 */
+.seq-edge-drag-handle {
+  cursor: ns-resize;
 }
 
 /* ============================================================================

@@ -1,21 +1,24 @@
 /**
- * `@xyflow/react` 工程建模定制连线组件（UML / DFD / ER Crow's Foot / 时序消息 / 自环）。
+ * `@xyflow/react` 工程建模定制连线组件（UML / DFD / ER Crow's Foot & 概念 ER / 时序水平消息 / 平行避让 / 自环）。
  *
  * 复用挂载在画布容器的全局 SVG `<defs>` 端点标记：
  * `#mk-arrow`, `#mk-filled-arrow`, `#mk-gen`, `#mk-comp`, `#mk-agg`,
  * `#mk-er-one`, `#mk-er-zero-one`, `#mk-er-one-many`, `#mk-er-zero-many`。
  */
 
+import { useState, type MouseEvent as ReactMouseEvent } from "react";
 import {
   BaseEdge,
   EdgeLabelRenderer,
   Position,
   getSmoothStepPath,
   getStraightPath,
+  useReactFlow,
   type Edge,
   type EdgeProps,
 } from "@xyflow/react";
 import type {
+  DiagramKind,
   EdgePresentation,
   ErCardinality,
   RelationKind,
@@ -25,6 +28,12 @@ import type {
 export interface ModelingEdgeData extends Record<string, unknown> {
   presentation: EdgePresentation;
   relation: SemanticRelation | null;
+  diagramKind?: DiagramKind;
+  parallelIndex?: number;
+  parallelCount?: number;
+  sourceNodeRect?: { x: number; y: number; w: number; h: number };
+  targetNodeRect?: { x: number; y: number; w: number; h: number };
+  onDragSequenceMessageY?: (edgeId: string, newYOffset: number) => void;
 }
 
 export type ModelingFlowEdge = Edge<ModelingEdgeData, "modeling">;
@@ -61,7 +70,8 @@ function cardinalityToMarker(card: ErCardinality | null | undefined): string {
 /**
  * 解析语义关系在两端展示的 UML / ER SVG Marker：
  * - `association` 默认无箭头，仅当某端显式开启 `navigable === true` 时显示导航箭头；
- * - `aggregation` / `composition` 默认只在源端展示空/实心菱形，若目标端可导航则附加箭头。
+ * - `aggregation` / `composition` 默认只在源端展示空/实心菱形，若目标端可导航则附加箭头；
+ * - `er-link` 无箭头实线；`er-many-to-many` 双端鸟足；`er-subtype` 空心三角继承箭头。
  */
 function resolveMarkers(
   kind: RelationKind,
@@ -88,6 +98,7 @@ function resolveMarkers(
         : { markerStart: "url(#mk-agg)" };
     case "generalization":
     case "realization":
+    case "er-subtype":
       return { markerEnd: "url(#mk-gen)" };
     case "dependency":
     case "include":
@@ -105,7 +116,13 @@ function resolveMarkers(
     case "data-flow":
       return { markerEnd: "url(#mk-filled-arrow)" };
     case "note-link":
+    case "er-link":
       return {};
+    case "er-many-to-many":
+      return {
+        markerStart: "url(#mk-er-one-many)",
+        markerEnd: "url(#mk-er-one-many)",
+      };
     case "er-identifying":
     case "er-non-identifying":
       return {
@@ -245,8 +262,12 @@ function buildSelfLoopGeometry(
 
   const loopW = extend;
   const loopH = extend;
-  const farX = (goLeft ? Math.min(sourceX, targetX) : Math.max(sourceX, targetX)) + dirX * loopW;
-  const farY = (goDown ? Math.max(sourceY, targetY) : Math.min(sourceY, targetY)) + dirY * loopH;
+  const farX =
+    (goLeft ? Math.min(sourceX, targetX) : Math.max(sourceX, targetX)) +
+    dirX * loopW;
+  const farY =
+    (goDown ? Math.max(sourceY, targetY) : Math.min(sourceY, targetY)) +
+    dirY * loopH;
   const returnX = targetX + dirX * 14;
 
   // 保证端点靠近时起止臂不重叠，最后水平折回 targetX, targetY
@@ -291,11 +312,22 @@ export function ModelingEdge({
   data,
   selected,
 }: EdgeProps<ModelingFlowEdge>) {
+  const { getZoom } = useReactFlow();
+  const [dragPreviewY, setDragPreviewY] = useState<number | null>(null);
+
   const presentation = data?.presentation;
   const relation = data?.relation ?? null;
   const kind: RelationKind = presentation?.kind ?? "association";
+  const diagramKind = data?.diagramKind;
   const isStraight = presentation?.style === "straight";
   const isSelfLoop = source === target;
+
+  const sourceNodeRect = data?.sourceNodeRect;
+  const targetNodeRect = data?.targetNodeRect;
+  const isSequenceHorizontal =
+    diagramKind === "sequence" &&
+    Boolean(sourceNodeRect) &&
+    Boolean(targetNodeRect);
 
   let edgePath: string;
   let labelX: number;
@@ -304,8 +336,72 @@ export function ModelingEdge({
   let srcTagY: number;
   let tgtTagX: number;
   let tgtTagY: number;
+  let seqMinY = 46;
+  let seqEffectiveY = sourceY;
+  let seqPreviewBounds: { minX: number; maxX: number } | null = null;
 
-  if (isSelfLoop) {
+  if (isSequenceHorizontal && sourceNodeRect && targetNodeRect) {
+    const srcCenterX = sourceNodeRect.x + sourceNodeRect.w / 2;
+    const tgtCenterX = targetNodeRect.x + targetNodeRect.w / 2;
+    seqMinY = Math.max(sourceNodeRect.y, targetNodeRect.y) + 46;
+    const baseMsgY = Math.max(
+      presentation?.y_offset ?? sourceY ?? 136,
+      seqMinY
+    );
+    const msgY = dragPreviewY ?? baseMsgY;
+    seqEffectiveY = msgY;
+
+    const isCreateMsg =
+      (relation?.stereotype ?? "").toLowerCase().includes("create") ||
+      (presentation?.label ?? "").toLowerCase().includes("«create»");
+
+    if (isSelfLoop) {
+      edgePath = `M ${srcCenterX + 5} ${msgY} L ${srcCenterX + 64} ${msgY} L ${
+        srcCenterX + 64
+      } ${msgY + 26} L ${srcCenterX + 12} ${msgY + 26}`;
+      labelX = srcCenterX + 74;
+      labelY = msgY + 13;
+      srcTagX = srcCenterX + 26;
+      srcTagY = msgY - 10;
+      tgtTagX = srcCenterX + 28;
+      tgtTagY = msgY + 38;
+      seqPreviewBounds = { minX: srcCenterX - 8, maxX: srcCenterX + 72 };
+    } else if (isCreateMsg) {
+      const goingRight = tgtCenterX >= srcCenterX;
+      const startX = srcCenterX + (goingRight ? 5 : -5);
+      const tgtXEdge = goingRight
+        ? targetNodeRect.x
+        : targetNodeRect.x + targetNodeRect.w;
+      const createY = dragPreviewY ?? targetNodeRect.y + 20;
+      seqEffectiveY = createY;
+      edgePath = `M ${startX} ${createY} L ${tgtXEdge} ${createY}`;
+      labelX = (startX + tgtXEdge) / 2;
+      labelY = createY - 12;
+      srcTagX = startX + (tgtXEdge - startX) * 0.14;
+      srcTagY = createY - 10;
+      tgtTagX = tgtXEdge - (tgtXEdge - startX) * 0.14;
+      tgtTagY = createY - 10;
+      seqPreviewBounds = {
+        minX: Math.min(startX, tgtXEdge) - 12,
+        maxX: Math.max(startX, tgtXEdge) + 12,
+      };
+    } else {
+      const goingRight = tgtCenterX >= srcCenterX;
+      const startX = srcCenterX + (goingRight ? 5 : -5);
+      const endX = tgtCenterX + (goingRight ? -5 : 5);
+      edgePath = `M ${startX} ${msgY} L ${endX} ${msgY}`;
+      labelX = (startX + endX) / 2;
+      labelY = msgY - 12;
+      srcTagX = startX + (endX - startX) * 0.14;
+      srcTagY = msgY - 10;
+      tgtTagX = endX - (endX - startX) * 0.14;
+      tgtTagY = msgY - 10;
+      seqPreviewBounds = {
+        minX: Math.min(startX, endX) - 12,
+        maxX: Math.max(startX, endX) + 12,
+      };
+    }
+  } else if (isSelfLoop) {
     const loop = buildSelfLoopGeometry(
       sourceX,
       sourceY,
@@ -322,28 +418,85 @@ export function ModelingEdge({
     tgtTagX = loop.tgtTagX;
     tgtTagY = loop.tgtTagY;
   } else {
+    // 非时序图平行多边自动法向避让，避免往返双线及标签相互重叠
+    let effSourceX = sourceX;
+    let effSourceY = sourceY;
+    let effTargetX = targetX;
+    let effTargetY = targetY;
+
+    const parallelCount = data?.parallelCount ?? 1;
+    if (diagramKind !== "sequence" && parallelCount > 1) {
+      const canonicalFlip = source <= target ? 1 : -1;
+      const dx = (targetX - sourceX) * canonicalFlip;
+      const dy = (targetY - sourceY) * canonicalFlip;
+      const len = Math.hypot(dx, dy) || 1;
+      const nx = -dy / len;
+      const ny = dx / len;
+      const offset =
+        ((data?.parallelIndex ?? 0) - (parallelCount - 1) / 2) * 26;
+      effSourceX += nx * offset;
+      effSourceY += ny * offset;
+      effTargetX += nx * offset;
+      effTargetY += ny * offset;
+    }
+
     const [path, lx, ly] = isStraight
-      ? getStraightPath({ sourceX, sourceY, targetX, targetY })
+      ? getStraightPath({
+          sourceX: effSourceX,
+          sourceY: effSourceY,
+          targetX: effTargetX,
+          targetY: effTargetY,
+        })
       : getSmoothStepPath({
-          sourceX,
-          sourceY,
+          sourceX: effSourceX,
+          sourceY: effSourceY,
           sourcePosition,
-          targetX,
-          targetY,
+          targetX: effTargetX,
+          targetY: effTargetY,
           targetPosition,
           borderRadius: 6,
         });
     edgePath = path;
     labelX = lx;
     labelY = ly;
-    srcTagX = sourceX + (targetX - sourceX) * 0.14;
-    srcTagY = sourceY + (targetY - sourceY) * 0.14;
-    tgtTagX = targetX - (targetX - sourceX) * 0.14;
-    tgtTagY = targetY - (targetY - sourceY) * 0.14;
+    srcTagX = effSourceX + (effTargetX - effSourceX) * 0.14;
+    srcTagY = effSourceY + (effTargetY - effSourceY) * 0.14;
+    tgtTagX = effTargetX - (effTargetX - effSourceX) * 0.14;
+    tgtTagY = effTargetY - (effTargetY - effSourceY) * 0.14;
   }
+
+  const handleSeqDragMouseDown = (ev: ReactMouseEvent<SVGPathElement>) => {
+    if (!isSequenceHorizontal || !data?.onDragSequenceMessageY) return;
+    ev.stopPropagation();
+    ev.preventDefault();
+    const startClientY = ev.clientY;
+    const startMsgY = seqEffectiveY;
+    const zoom = getZoom() || 1;
+    const minY = seqMinY;
+
+    const handleMove = (moveEv: MouseEvent) => {
+      const deltaY = (moveEv.clientY - startClientY) / zoom;
+      setDragPreviewY(Math.max(minY, startMsgY + deltaY));
+    };
+
+    const handleUp = (upEv: MouseEvent) => {
+      window.removeEventListener("mousemove", handleMove);
+      window.removeEventListener("mouseup", handleUp);
+      const deltaY = (upEv.clientY - startClientY) / zoom;
+      const finalY = Math.max(minY, startMsgY + deltaY);
+      setDragPreviewY(null);
+      data.onDragSequenceMessageY?.(id, Math.round(finalY));
+    };
+
+    window.addEventListener("mousemove", handleMove);
+    window.addEventListener("mouseup", handleUp);
+  };
 
   const dashed = isDashedRelation(kind);
   const { markerStart, markerEnd } = resolveMarkers(kind, relation);
+  const isTotalParticipation =
+    kind === "er-link" &&
+    (relation?.stereotype ?? "").toLowerCase().includes("total");
 
   const mainLabel = [
     relation?.stereotype ?? "",
@@ -376,10 +529,54 @@ export function ModelingEdge({
         }`}
         style={{
           stroke: selected ? "var(--accent)" : "var(--edge-stroke)",
-          strokeWidth: selected ? 2.2 : 1.5,
+          strokeWidth: isTotalParticipation
+            ? selected
+              ? 5.2
+              : 4.5
+            : selected
+              ? 2.2
+              : 1.5,
           strokeDasharray: dashed ? "5 4" : undefined,
         }}
       />
+
+      {/* 概念 ER 全参与双实线内芯遮罩 */}
+      {isTotalParticipation && (
+        <path
+          d={edgePath}
+          fill="none"
+          stroke="var(--bg-canvas)"
+          strokeWidth={1.8}
+          style={{ pointerEvents: "none" }}
+        />
+      )}
+
+      {/* 时序图水平消息上下拖拽热区与实时水平偏移预览线 */}
+      {isSequenceHorizontal && (
+        <>
+          <path
+            d={edgePath}
+            fill="none"
+            stroke="transparent"
+            strokeWidth={14}
+            className="nodrag nopan"
+            style={{ cursor: "ns-resize", pointerEvents: "stroke" }}
+            onMouseDown={handleSeqDragMouseDown}
+          />
+          {dragPreviewY !== null && seqPreviewBounds && (
+            <line
+              x1={seqPreviewBounds.minX}
+              y1={dragPreviewY}
+              x2={seqPreviewBounds.maxX}
+              y2={dragPreviewY}
+              stroke="var(--accent)"
+              strokeWidth={1.2}
+              strokeDasharray="4 3"
+              style={{ pointerEvents: "none" }}
+            />
+          )}
+        </>
+      )}
 
       <EdgeLabelRenderer>
         {mainLabel && (

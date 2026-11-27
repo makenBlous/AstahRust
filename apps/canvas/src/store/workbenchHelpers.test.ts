@@ -128,12 +128,23 @@ describe("workbenchHelpers", () => {
     assert.ok(clsTools.advanced.some((t) => t.id === "enum"));
 
     const erTools = getToolboxGroups("entity-relationship");
-    assert.ok(erTools.common.some((t) => t.nodeType === "table"));
-    assert.ok(erTools.common.some((t) => t.edgeKind === "er-identifying"));
+    assert.ok(erTools.common.some((t) => t.nodeType === "er-entity"));
+    assert.ok(erTools.common.some((t) => t.nodeType === "er-attribute"));
+    assert.ok(erTools.common.some((t) => t.nodeType === "er-relationship"));
+    assert.ok(erTools.common.some((t) => t.edgeKind === "er-link"));
+    assert.ok(erTools.advanced.some((t) => t.nodeType === "er-table-entity"));
+    assert.ok(erTools.advanced.some((t) => t.edgeKind === "er-identifying"));
 
     const dfdTools = getToolboxGroups("data-flow");
     assert.ok(dfdTools.common.some((t) => t.nodeType === "process"));
     assert.ok(dfdTools.common.some((t) => t.nodeType === "data-store"));
+    assert.ok(dfdTools.common.some((t) => t.nodeType === "dfd-anchor"));
+
+    const flowTools = getToolboxGroups("flowchart");
+    assert.ok(flowTools.common.some((t) => t.nodeType === "action"));
+    assert.ok(flowTools.common.some((t) => t.nodeType === "decision"));
+    assert.ok(flowTools.common.some((t) => t.nodeType === "object-node" && t.stereotype === "io"));
+    assert.ok(flowTools.advanced.some((t) => t.nodeType === "swimlane"));
   });
 
   it("searchCommandPaletteItems 支持检索指令、图表、需求、元素与包", () => {
@@ -293,8 +304,12 @@ describe("workbenchHelpers", () => {
     }
   });
 
-  it("ALL_DIAGRAM_KINDS 与 getToolboxGroups 完整覆盖全部 15 种图表且互不回退丢失", () => {
-    assert.equal(ALL_DIAGRAM_KINDS.length, 15);
+  it("ALL_DIAGRAM_KINDS 与 getToolboxGroups 完整覆盖全部 16 种图表且互不回退丢失", () => {
+    assert.equal(ALL_DIAGRAM_KINDS.length, 16);
+    const flowchartMeta = getDiagramKindMeta("flowchart");
+    assert.equal(flowchartMeta.label, "业务流程图");
+    assert.equal(flowchartMeta.shortBadge, "FLOW");
+    assert.equal(flowchartMeta.category, "data_flow");
     const seenToolSets = new Map<string, string>();
 
     for (const meta of ALL_DIAGRAM_KINDS) {
@@ -479,5 +494,241 @@ describe("workbenchHelpers", () => {
       assert.equal(ucProjOps[0].w, 360);
       assert.equal(ucProjOps[0].h, 240);
     }
+
+    // ER 概念实体 vs 含 columns 逻辑实体 & DFD 跨图锚点投影
+    const erDiag = makeDiagram("diag-er", "entity-relationship", "ER 模型", "L2");
+    const erEntityNoCols: SemanticElement = {
+      ...orderEl,
+      id: "el-er-ent",
+      kind: "er_entity",
+      name: "客户",
+      columns: [],
+    };
+    const erEntityWithCols: SemanticElement = {
+      ...erEntityNoCols,
+      id: "el-er-tbl",
+      columns: [
+        {
+          name: "id",
+          data_type: "BIGINT",
+          pk: true,
+          fk: false,
+          not_null: true,
+          unique: true,
+        },
+      ],
+    };
+    const erAttrEl: SemanticElement = { ...orderEl, id: "el-er-attr", kind: "er_attribute", name: "姓名" };
+    const erRelEl: SemanticElement = { ...orderEl, id: "el-er-rel", kind: "er_relationship", name: "下单" };
+    const dfdAnchorEl: SemanticElement = { ...orderEl, id: "el-dfd-anchor", kind: "dfd_anchor", name: "A1" };
+
+    const p1 = buildProjectExistingElementToDiagramOps({ diagram: erDiag, element: erEntityNoCols, x: 10, y: 10 })[0];
+    const p2 = buildProjectExistingElementToDiagramOps({ diagram: erDiag, element: erEntityWithCols, x: 10, y: 10 })[0];
+    const p3 = buildProjectExistingElementToDiagramOps({ diagram: erDiag, element: erAttrEl, x: 10, y: 10 })[0];
+    const p4 = buildProjectExistingElementToDiagramOps({ diagram: erDiag, element: erRelEl, x: 10, y: 10 })[0];
+    const p5 = buildProjectExistingElementToDiagramOps({
+      diagram: makeDiagram("diag-dfd", "data-flow", "DFD", "L0"),
+      element: dfdAnchorEl,
+      x: 10,
+      y: 10,
+    })[0];
+
+    if (p1.op === "add_node_presentation") {
+      assert.equal(p1.node_type, "er-entity");
+      assert.equal(p1.w, 132);
+      assert.equal(p1.h, 52);
+    }
+    if (p2.op === "add_node_presentation") {
+      assert.equal(p2.node_type, "er-table-entity");
+      assert.equal(p2.w, 216);
+      assert.equal(p2.h, 132);
+    }
+    if (p3.op === "add_node_presentation") {
+      assert.equal(p3.node_type, "er-attribute");
+      assert.equal(p3.w, 112);
+      assert.equal(p3.h, 46);
+    }
+    if (p4.op === "add_node_presentation") {
+      assert.equal(p4.node_type, "er-relationship");
+      assert.equal(p4.w, 124);
+      assert.equal(p4.h, 66);
+    }
+    if (p5.op === "add_node_presentation") {
+      assert.equal(p5.node_type, "dfd-anchor");
+      assert.equal(p5.w, 42);
+      assert.equal(p5.h, 42);
+    }
+  });
+
+  it("getValidRelationsForConnection 严格执行 ER 双体系、容器拦截、时序图、用例图与 DFD/流程图连接矩阵", () => {
+    const base = makeOrderElement();
+    const erEntity1: SemanticElement = { ...base, id: "e1", kind: "er_entity", name: "客户" };
+    const erEntity2: SemanticElement = { ...base, id: "e2", kind: "er_entity", name: "订单" };
+    const erAttr: SemanticElement = { ...base, id: "a1", kind: "er_attribute", name: "手机号" };
+    const erRel: SemanticElement = { ...base, id: "r1", kind: "er_relationship", name: "购买" };
+
+    // ER: 属性连实体仅返回唯一 er-link；属性不能自连
+    const attrToEnt = getValidRelationsForConnection({
+      diagramKind: "entity-relationship",
+      sourceElement: erAttr,
+      targetElement: erEntity1,
+    });
+    assert.equal(attrToEnt.length, 1);
+    assert.equal(attrToEnt[0].kind, "er-link");
+    assert.deepEqual(
+      getValidRelationsForConnection({
+        diagramKind: "entity-relationship",
+        sourceElement: erAttr,
+        targetElement: erAttr,
+      }),
+      []
+    );
+
+    // ER: 联系 <-> 实体 返回 1/N/M/total/无标注
+    const relToEnt = getValidRelationsForConnection({
+      diagramKind: "entity-relationship",
+      sourceElement: erRel,
+      targetElement: erEntity1,
+    });
+    assert.equal(relToEnt[0].kind, "er-link");
+    assert.equal(relToEnt[0].defaultLabel, "1");
+    assert.ok(relToEnt.some((o) => o.defaultLabel === "N"));
+    assert.ok(relToEnt.some((o) => o.defaultLabel === "M"));
+    assert.ok(relToEnt.some((o) => o.stereotype === "total"));
+
+    // ER: 实体 <-> 实体 返回识别/非识别/M:N/ISA；自环屏蔽识别与 ISA
+    const entToEnt = getValidRelationsForConnection({
+      diagramKind: "entity-relationship",
+      sourceElement: erEntity1,
+      targetElement: erEntity2,
+    });
+    assert.deepEqual(
+      entToEnt.map((o) => o.kind),
+      ["er-identifying", "er-non-identifying", "er-many-to-many", "er-subtype"]
+    );
+    const entLoop = getValidRelationsForConnection({
+      diagramKind: "entity-relationship",
+      sourceElement: erEntity1,
+      targetElement: erEntity1,
+    });
+    assert.ok(!entLoop.some((o) => o.kind === "er-identifying"));
+    assert.ok(!entLoop.some((o) => o.kind === "er-subtype"));
+
+    // 非连接容器拦截 & 时序图禁止 combined_fragment 连消息
+    const lifeline1: SemanticElement = { ...base, id: "l1", kind: "lifeline", name: "Controller" };
+    const lifeline2: SemanticElement = { ...base, id: "l2", kind: "lifeline", name: "Service" };
+    const frag: SemanticElement = { ...base, id: "f1", kind: "combined_fragment", name: "alt" };
+    const note: SemanticElement = { ...base, id: "n1", kind: "note", name: "说明" };
+
+    assert.deepEqual(
+      getValidRelationsForConnection({
+        diagramKind: "sequence",
+        sourceElement: lifeline1,
+        targetElement: frag,
+      }),
+      []
+    );
+    assert.equal(
+      getValidRelationsForConnection({
+        diagramKind: "sequence",
+        sourceElement: frag,
+        targetElement: note,
+      })[0].kind,
+      "note-link"
+    );
+
+    const seqCross = getValidRelationsForConnection({
+      diagramKind: "sequence",
+      sourceElement: lifeline1,
+      targetElement: lifeline2,
+    });
+    assert.ok(seqCross.some((o) => o.stereotype === "create"));
+    assert.ok(seqCross.some((o) => o.stereotype === "destroy"));
+
+    const seqSelf = getValidRelationsForConnection({
+      diagramKind: "sequence",
+      sourceElement: lifeline1,
+      targetElement: lifeline1,
+    });
+    assert.equal(seqSelf.length, 3);
+    assert.ok(!seqSelf.some((o) => o.stereotype === "create" || o.stereotype === "destroy"));
+
+    // 用例图：actor -> use_case 严禁 include/extend/generalization
+    const actor: SemanticElement = { ...base, id: "ac1", kind: "actor", name: "买家" };
+    const actor2: SemanticElement = { ...base, id: "ac2", kind: "actor", name: "VIP买家" };
+    const uc: SemanticElement = { ...base, id: "uc1", kind: "use_case", name: "下单" };
+    const actorUc = getValidRelationsForConnection({
+      diagramKind: "use-case",
+      sourceElement: actor,
+      targetElement: uc,
+    });
+    assert.ok(!actorUc.some((o) => o.kind === "include" || o.kind === "extend" || o.kind === "generalization"));
+
+    const actorActor = getValidRelationsForConnection({
+      diagramKind: "use-case",
+      sourceElement: actor,
+      targetElement: actor2,
+    });
+    assert.ok(!actorActor.some((o) => o.kind === "include" || o.kind === "extend"));
+    assert.ok(actorActor.some((o) => o.kind === "generalization"));
+
+    // DFD：严禁自环，非 process 之间禁止数据流
+    const proc: SemanticElement = { ...base, id: "p1", kind: "process", name: "核价" };
+    const store: SemanticElement = { ...base, id: "s1", kind: "data_store", name: "订单库" };
+    const ext: SemanticElement = { ...base, id: "ext1", kind: "external_entity", name: "用户" };
+    assert.deepEqual(
+      getValidRelationsForConnection({
+        diagramKind: "data-flow",
+        sourceElement: proc,
+        targetElement: proc,
+      }),
+      []
+    );
+    assert.deepEqual(
+      getValidRelationsForConnection({
+        diagramKind: "data-flow",
+        sourceElement: ext,
+        targetElement: store,
+      }),
+      []
+    );
+    assert.equal(
+      getValidRelationsForConnection({
+        diagramKind: "data-flow",
+        sourceElement: ext,
+        targetElement: proc,
+      }).length,
+      3
+    );
+
+    // 流程图 / 活动图 / 状态机：终止节点不可为起点、初始节点不可为终点、判断节点禁自环
+    const initNode: SemanticElement = { ...base, id: "i1", kind: "initial_node", name: "开始" };
+    const finalNode: SemanticElement = { ...base, id: "fn1", kind: "final_node", name: "结束" };
+    const decNode: SemanticElement = { ...base, id: "d1", kind: "decision", name: "判断" };
+    const actNode: SemanticElement = { ...base, id: "act1", kind: "action", name: "处理" };
+    assert.deepEqual(
+      getValidRelationsForConnection({
+        diagramKind: "flowchart",
+        sourceElement: finalNode,
+        targetElement: actNode,
+      }),
+      []
+    );
+    assert.deepEqual(
+      getValidRelationsForConnection({
+        diagramKind: "flowchart",
+        sourceElement: actNode,
+        targetElement: initNode,
+      }),
+      []
+    );
+    assert.deepEqual(
+      getValidRelationsForConnection({
+        diagramKind: "flowchart",
+        sourceElement: decNode,
+        targetElement: decNode,
+      }),
+      []
+    );
   });
 });

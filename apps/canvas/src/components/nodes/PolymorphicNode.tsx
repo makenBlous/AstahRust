@@ -1,14 +1,17 @@
 /**
  * `@xyflow/react` 多态工程图元节点组件。
  *
- * 支持：
- * - `<NodeResizer>` 交互式四角/四边尺寸缩放（非锁定且选中时显示）；
- * - 12 锚点全向双向自由连线系统（配合 `ConnectionMode.Loose`，全部可见锚点设为 `type="source"`）
- *   以及时序图生命线竖直 6 锚点 + 4 个零尺寸隐身兼容 Handle；
- * - UML 类/接口/抽象类/服务/值对象/枚举、组件/部署节点/制品/端口/包容器；
- * - 活动图/状态机（动作、判断菱形、同步条、泳道、对象流、起止伪状态）；
- * - SysML 需求/测试用例、思维导图主题、纯文本注释、IE ER 实体表、DFD、用例与时序生命线；
- * - 右下角 `⊞` 子图下钻角标与右上角 `Coverage Lens` 需求覆盖透视角标。
+ * 特性：
+ * - 纯净外框壳（`overflow: visible`）+ 内部 `.diagram-node-surface` 圆角裁剪容器，
+ *   确保 `<NodeResizer>`、隐身/高亮锚点、`subdiag-badge` 与 `.node-suggest-bar` 绝不被切边；
+ * - Astah 无常驻连接点设计：平时仅保留 4 个透明居中边锚点 + 4 个零尺寸兼容锚点，
+ *   并在节点右侧悬浮 `.node-suggest-bar` 提供按住拖拽连线手柄与成员快捷 `+属`/`+方`/`+PK`；
+ * - 容器节点（`combined-fragment` / `swimlane` / `system-boundary` / `text`）不渲染任何 `<Handle>`；
+ * - 时序图 `lifeline`：固定头框 + 中心虚线干线 + `destroyedAtOffset` 销毁符 `×` +
+ *   `activations` 嵌套执行激活条 + 干线整条透明交互带 `#lifeline-stem`；
+ * - ER 概念模型与逻辑/物理双体系：`er-entity`（含弱实体双边框）、`er-table-entity`/`table`
+ *   （PK/非键上下双隔间）、`er-attribute`（主键下划线/多值双椭圆/派生虚线）、`er-relationship`（菱形/标识双菱形）；
+ * - 完整覆盖 UML、SysML 需求、活动图/状态机、DFD（含 `dfd-anchor`）、I/O 平行四边形、波浪底文档与思维导图。
  */
 
 import { useState, type CSSProperties, type DragEvent } from "react";
@@ -23,18 +26,31 @@ import type {
 } from "../../types/model";
 import { visibilitySymbol } from "../LeftSidebar";
 
+export interface LifelineActivationSlice {
+  id: string;
+  topOffset: number; // 距离生命线节点顶部的垂直像素偏移
+  height: number; // 激活条高度 (px)
+  level: number; // 嵌套层级（0 为主激活条，1+ 为自调用向右阶梯偏移）
+}
+
 export interface PolymorphicNodeData extends Record<string, unknown> {
   presentation: NodePresentation;
   element: SemanticElement | null;
-  diagramKind: DiagramKind;
-  erDisplayMode: ErDisplayMode;
+  diagramKind?: DiagramKind;
+  erDisplayMode?: ErDisplayMode;
   childDiagrams: DiagramDocument[];
   coverageLens: boolean;
   traceRowMap: Record<string, TraceabilityRow>;
   isLinkSource: boolean;
+  activations?: LifelineActivationSlice[];
+  destroyedAtOffset?: number | null;
   onDrillDown: (nodeId: string, childDiagrams: DiagramDocument[]) => void;
   onDropRequirement: (elementId: string, reqId: string) => void;
   onResizeNode?: (nodeId: string, w: number, h: number) => void;
+  onQuickAddMember?: (
+    elementId: string,
+    kind: "attribute" | "operation" | "pk_column" | "column"
+  ) => void;
 }
 
 export type ModelingFlowNode = Node<PolymorphicNodeData, "polymorphic">;
@@ -49,15 +65,39 @@ function normalizeNodeType(
     return "external-entity";
   if (nt === "dfd-store" || nt === "data-store" || nt === "datastore")
     return "data-store";
+  if (nt === "dfd-anchor" || nt === "dfd_anchor") return "dfd-anchor";
+  if (nt === "er-entity" || nt === "er_entity") return "er-entity";
+  if (nt === "er-table-entity" || nt === "er_table_entity")
+    return "er-table-entity";
+  if (nt === "er-attribute" || nt === "er_attribute") return "er-attribute";
+  if (nt === "er-relationship" || nt === "er_relationship")
+    return "er-relationship";
   if (nt === "usecase" || nt === "use-case") return "use-case";
   if (nt === "boundary" || nt === "system-boundary") return "system-boundary";
   if (nt === "fragment" || nt === "combined-fragment")
     return "combined-fragment";
-  if (nt === "state-init" || nt === "initial-state" || nt === "initial-node" || nt === "initial_node" || nt === "initial_state")
+  if (
+    nt === "state-init" ||
+    nt === "initial-state" ||
+    nt === "initial-node" ||
+    nt === "initial_node" ||
+    nt === "initial_state"
+  )
     return "initial-state";
-  if (nt === "state-final" || nt === "final-state" || nt === "final-node" || nt === "final_node" || nt === "final_state")
+  if (
+    nt === "state-final" ||
+    nt === "final-state" ||
+    nt === "final-node" ||
+    nt === "final_node" ||
+    nt === "final_state"
+  )
     return "final-state";
-  if (nt === "decision" || nt === "choice" || nt === "choice-state" || nt === "choice_state")
+  if (
+    nt === "decision" ||
+    nt === "choice" ||
+    nt === "choice-state" ||
+    nt === "choice_state"
+  )
     return "decision";
   if (nt === "fork" || nt === "join" || nt === "fork-join" || nt === "fork_join")
     return "fork-join";
@@ -68,6 +108,9 @@ function normalizeNodeType(
   if (nt === "mind-topic" || nt === "mind_topic" || nt === "topic")
     return "mind-topic";
   if (nt === "er-domain" || nt === "er_domain") return "er-domain";
+  if (nt === "abstract-class" || nt === "abstract_class")
+    return "abstract-class";
+  if (nt === "value-object" || nt === "value_object") return "value-object";
   if (
     nt === "component" ||
     nt === "node" ||
@@ -83,12 +126,22 @@ function normalizeNodeType(
     nt === "table" ||
     nt === "actor" ||
     nt === "lifeline" ||
-    nt === "state"
+    nt === "state" ||
+    nt === "class" ||
+    nt === "interface" ||
+    nt === "service" ||
+    nt === "enum"
   ) {
     return nt === "device" ? "node" : nt;
   }
 
   switch (element?.kind) {
+    case "er_entity":
+      return "er-entity";
+    case "er_attribute":
+      return "er-attribute";
+    case "er_relationship":
+      return "er-relationship";
     case "table":
       return "table";
     case "actor":
@@ -103,6 +156,8 @@ function normalizeNodeType(
       return "external-entity";
     case "data_store":
       return "data-store";
+    case "dfd_anchor":
+      return "dfd-anchor";
     case "state":
       return "state";
     case "initial_state":
@@ -157,6 +212,21 @@ const COMPACT_PSEUDO_KINDS = new Set([
   "decision",
   "port",
   "fork-join",
+  "dfd-anchor",
+]);
+
+const NON_CONNECTABLE_CONTAINER_KINDS = new Set([
+  "combined-fragment",
+  "swimlane",
+  "system-boundary",
+  "text",
+]);
+
+const CLASSIFIER_MEMBER_KINDS = new Set([
+  "class",
+  "interface",
+  "abstract-class",
+  "service",
 ]);
 
 const INVISIBLE_COMPAT_STYLE: CSSProperties = {
@@ -168,22 +238,24 @@ const INVISIBLE_COMPAT_STYLE: CSSProperties = {
   background: "transparent",
 };
 
-const LIFELINE_STEM_PERCENTS = ["22%", "35%", "48%", "61%", "74%", "87%"];
-
 export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>) {
   const {
     presentation,
     element,
-    erDisplayMode,
+    erDisplayMode: rawErDisplayMode,
     childDiagrams,
     coverageLens,
     traceRowMap,
     isLinkSource,
+    activations,
+    destroyedAtOffset,
     onDrillDown,
     onDropRequirement,
     onResizeNode,
+    onQuickAddMember,
   } = data;
 
+  const erDisplayMode: ErDisplayMode = rawErDisplayMode ?? "both";
   const [dragOverReq, setDragOverReq] = useState(false);
   const [resizingSize, setResizingSize] = useState<{ w: number; h: number } | null>(
     null
@@ -197,6 +269,25 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
   const nodeW = resizingSize?.w ?? presentation.w;
   const nodeH = resizingSize?.h ?? presentation.h;
   const isCompactPseudo = COMPACT_PSEUDO_KINDS.has(kind);
+  const isNonConnectableContainer = NON_CONNECTABLE_CONTAINER_KINDS.has(kind);
+
+  const isIoParallelogram =
+    kind === "object-node" && Boolean(element?.stereotypes.includes("io"));
+  const isDocumentShape =
+    kind === "artifact" && Boolean(element?.stereotypes.includes("document"));
+
+  const cols = element?.columns ?? [];
+  const isExplicitTableEntity =
+    presentation.node_type.toLowerCase() === "er-table-entity" ||
+    kind === "er-table-entity" ||
+    kind === "table";
+  const isConceptualEr =
+    (kind === "er-entity" || kind === "er-table-entity" || kind === "table") &&
+    (erDisplayMode === "conceptual" ||
+      (!isExplicitTableEntity && cols.length === 0));
+  const isErCompartmentEntity =
+    (kind === "er-entity" || kind === "er-table-entity" || kind === "table") &&
+    !isConceptualEr;
 
   const handleDragOver = (ev: DragEvent) => {
     if (!element) return;
@@ -242,36 +333,62 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
     kind === "enum" ||
     kind === "abstract-class" ||
     kind === "value-object" ||
-    kind === "table" ||
+    kind === "er-domain" ||
+    isErCompartmentEntity ||
     kind === "state" ||
     kind === "requirement" ||
     kind === "test-case";
 
-  const specialSurfaceStyle: CSSProperties = (() => {
+  const isTransparentShell =
+    kind === "decision" ||
+    kind === "fork-join" ||
+    kind === "package" ||
+    kind === "actor" ||
+    kind === "lifeline" ||
+    kind === "text" ||
+    kind === "node" ||
+    kind === "er-attribute" ||
+    kind === "er-relationship" ||
+    kind === "dfd-anchor" ||
+    isIoParallelogram ||
+    isDocumentShape;
+
+  const surfaceRadius = (() => {
+    switch (kind) {
+      case "process":
+        return 8;
+      case "state":
+        return 10;
+      case "use-case":
+      case "mind-topic":
+        return 999;
+      case "action":
+        return 12;
+      case "initial-state":
+      case "final-state":
+      case "dfd-anchor":
+        return 999;
+      case "data-store":
+        return 0;
+      default:
+        return 2;
+    }
+  })();
+
+  const surfaceLayoutStyle: CSSProperties = (() => {
     switch (kind) {
       case "decision":
-        return {
-          background: "transparent",
-          borderColor: "transparent",
-          boxShadow: "none",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-        };
       case "fork-join":
+      case "er-attribute":
+      case "er-relationship":
+      case "dfd-anchor":
         return {
-          background: "transparent",
-          borderColor: "transparent",
-          boxShadow: "none",
           display: "flex",
           alignItems: "center",
           justifyContent: "center",
         };
       case "package":
         return {
-          background: "transparent",
-          borderColor: "transparent",
-          boxShadow: "none",
           display: "flex",
           flexDirection: "column",
         };
@@ -281,22 +398,18 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
           borderStyle: "solid",
           borderWidth: 1.2,
           borderColor: "var(--border-strong)",
-          boxShadow: "none",
           display: "flex",
           flexDirection: "column",
         };
       case "text":
         return {
-          background: "transparent",
-          borderColor: selected ? "var(--accent)" : "transparent",
-          borderStyle: selected ? "dashed" : "solid",
-          boxShadow: "none",
           padding: "4px 6px",
         };
       case "mind-topic":
+      case "use-case":
         return {
-          borderRadius: 999,
           display: "flex",
+          flexDirection: "column",
           alignItems: "center",
           justifyContent: "center",
           padding: "6px 14px",
@@ -304,7 +417,6 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
         };
       case "action":
         return {
-          borderRadius: 12,
           display: "flex",
           alignItems: "center",
           justifyContent: "center",
@@ -313,22 +425,74 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
         };
       case "port":
         return {
-          borderRadius: 2,
           borderWidth: 1.5,
           display: "flex",
           alignItems: "center",
           justifyContent: "center",
           background: "var(--node-header)",
         };
+      case "actor":
+        return {
+          display: "flex",
+          flexDirection: "column",
+          alignItems: "center",
+          justifyContent: "center",
+          gap: 3,
+        };
+      case "lifeline":
+        return {
+          display: "flex",
+          flexDirection: "column",
+          alignItems: "center",
+        };
+      case "process":
+      case "external-entity":
+        return {
+          display: "flex",
+          flexDirection: "column",
+          ...(kind === "external-entity"
+            ? { alignItems: "center", justifyContent: "center", padding: "6px 10px", textAlign: "center" }
+            : {}),
+        };
+      case "data-store":
+        return {
+          display: "flex",
+          alignItems: "stretch",
+        };
+      case "final-state":
+        return {
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+        };
       default:
         return {};
     }
   })();
 
-  const boxStyle: React.CSSProperties = {
+  // 最外层壳保持 overflow: visible，防止外部把手/锚点/Suggest/角标被切边
+  const outerBoxStyle: CSSProperties = {
     width: nodeW,
     ...(isAutoHeight ? { minHeight: nodeH } : { height: nodeH }),
-    ...specialSurfaceStyle,
+    position: "relative",
+    overflow: "visible",
+    borderRadius: surfaceRadius,
+    ...(isTransparentShell
+      ? {
+          background: "transparent",
+          borderColor:
+            kind === "text" && selected ? "var(--accent)" : "transparent",
+          borderStyle: kind === "text" && selected ? "dashed" : "solid",
+          boxShadow: "none",
+        }
+      : {}),
+    ...(kind === "swimlane"
+      ? {
+          background: "transparent",
+          borderColor: "transparent",
+          boxShadow: "none",
+        }
+      : {}),
     ...(dragOverReq
       ? {
           outline: "2px solid var(--accent)",
@@ -337,8 +501,29 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
       : {}),
   };
 
-  /** 渲染 12 锚点（常规节点）、生命线锚点或伪状态 4 锚点 + 4 个零尺寸隐身兼容锚点 */
+  // 内部表面层负责圆角/形状与内容裁剪
+  const surfaceStyle: CSSProperties = {
+    width: "100%",
+    ...(isAutoHeight ? { minHeight: nodeH } : { height: "100%" }),
+    position: "relative",
+    borderRadius: surfaceRadius,
+    overflow:
+      kind === "node" ||
+      kind === "port" ||
+      kind === "decision" ||
+      kind === "actor" ||
+      kind === "lifeline"
+        ? "visible"
+        : "hidden",
+    ...surfaceLayoutStyle,
+  };
+
+  /** 渲染连接锚点：容器禁用；生命线仅保留头框居中锚点 + 整条透明干线交互带；常规节点保留 4 居中隐身锚点 + 4 兼容锚点 */
   const renderHandles = () => {
+    if (isNonConnectableContainer) {
+      return null;
+    }
+
     const compatHandles = (
       <>
         <Handle
@@ -377,125 +562,165 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
             type="source"
             position={Position.Right}
             id="right-2"
-            style={{ top: 20 }}
+            style={{ top: 19 }}
           />
           <Handle type="source" position={Position.Bottom} id="bottom-2" />
           <Handle
             type="source"
             position={Position.Left}
             id="left-2"
-            style={{ top: 20 }}
+            style={{ top: 19 }}
           />
-          {LIFELINE_STEM_PERCENTS.map((pct, idx) => (
-            <Handle
-              key={`life-${idx + 1}`}
-              type="source"
-              position={Position.Right}
-              id={`life-${idx + 1}`}
-              style={{
-                left: "50%",
-                right: "auto",
-                top: pct,
-                transform: "translate(-50%, -50%)",
-              }}
-            />
-          ))}
+          <Handle
+            type="source"
+            position={Position.Right}
+            id="lifeline-stem"
+            className="lifeline-stem-handle"
+            style={{
+              position: "absolute",
+              left: "50%",
+              right: "auto",
+              top: 38,
+              bottom: 0,
+              width: 16,
+              height: "calc(100% - 38px)",
+              transform: "translateX(-50%)",
+              opacity: 0,
+              background: "transparent",
+              border: "none",
+              borderRadius: 0,
+              cursor: "crosshair",
+            }}
+          />
         </>
       );
     }
 
-    if (isCompactPseudo) {
-      return (
-        <>
-          {compatHandles}
-          <Handle type="source" position={Position.Top} id="top-2" />
-          <Handle type="source" position={Position.Right} id="right-2" />
-          <Handle type="source" position={Position.Bottom} id="bottom-2" />
-          <Handle type="source" position={Position.Left} id="left-2" />
-        </>
-      );
-    }
-
-    // 常规节点四边各 3 个等分双向锚点（共 12 锚点）
+    // 普通可连接节点（含紧凑伪状态）：4 个轻量居中边锚点 + 4 个隐身兼容 Handle
     return (
       <>
         {compatHandles}
-        <Handle
-          type="source"
-          position={Position.Top}
-          id="top-1"
-          style={{ left: "25%" }}
-        />
-        <Handle
-          type="source"
-          position={Position.Top}
-          id="top-2"
-          style={{ left: "50%" }}
-        />
-        <Handle
-          type="source"
-          position={Position.Top}
-          id="top-3"
-          style={{ left: "75%" }}
-        />
-
-        <Handle
-          type="source"
-          position={Position.Right}
-          id="right-1"
-          style={{ top: "25%" }}
-        />
-        <Handle
-          type="source"
-          position={Position.Right}
-          id="right-2"
-          style={{ top: "50%" }}
-        />
-        <Handle
-          type="source"
-          position={Position.Right}
-          id="right-3"
-          style={{ top: "75%" }}
-        />
-
-        <Handle
-          type="source"
-          position={Position.Bottom}
-          id="bottom-1"
-          style={{ left: "25%" }}
-        />
-        <Handle
-          type="source"
-          position={Position.Bottom}
-          id="bottom-2"
-          style={{ left: "50%" }}
-        />
-        <Handle
-          type="source"
-          position={Position.Bottom}
-          id="bottom-3"
-          style={{ left: "75%" }}
-        />
-
-        <Handle
-          type="source"
-          position={Position.Left}
-          id="left-1"
-          style={{ top: "25%" }}
-        />
-        <Handle
-          type="source"
-          position={Position.Left}
-          id="left-2"
-          style={{ top: "50%" }}
-        />
-        <Handle
-          type="source"
-          position={Position.Left}
-          id="left-3"
-          style={{ top: "75%" }}
-        />
+        <Handle type="source" position={Position.Top} id="top-2" />
+        <Handle type="source" position={Position.Right} id="right-2" />
+        <Handle type="source" position={Position.Bottom} id="bottom-2" />
+        <Handle type="source" position={Position.Left} id="left-2" />
       </>
+    );
+  };
+
+  /** 渲染节点右侧 Astah Suggest 悬浮快捷栏 */
+  const renderSuggestBar = () => {
+    if (isNonConnectableContainer || kind === "lifeline") {
+      return null;
+    }
+
+    const showClassifierQuickAdd =
+      Boolean(element) &&
+      (CLASSIFIER_MEMBER_KINDS.has(kind) ||
+        element?.kind === "class" ||
+        element?.kind === "interface" ||
+        element?.kind === "abstract_class" ||
+        element?.kind === "service");
+
+    const showErColumnQuickAdd =
+      Boolean(element) && isErCompartmentEntity;
+
+    return (
+      <div className="node-suggest-bar nodrag nopan">
+        <div
+          className="suggest-connect-btn nodrag nopan"
+          title="按住向外拖拽连线"
+          style={{ position: "relative" }}
+        >
+          <svg
+            width="13"
+            height="13"
+            viewBox="0 0 16 16"
+            fill="none"
+            style={{ pointerEvents: "none", display: "block" }}
+          >
+            <path
+              d="M3 13L13 3M7 3h6v6"
+              stroke="currentColor"
+              strokeWidth="1.7"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
+          <Handle
+            type="source"
+            position={Position.Right}
+            id="suggest-right"
+            className="suggest-connect-handle nodrag"
+            style={{
+              position: "absolute",
+              inset: 0,
+              width: "100%",
+              height: "100%",
+              transform: "none",
+              borderRadius: "inherit",
+              opacity: 0,
+              border: "none",
+              background: "transparent",
+              cursor: "crosshair",
+            }}
+          />
+        </div>
+
+        {showClassifierQuickAdd && element && (
+          <>
+            <button
+              type="button"
+              className="suggest-action-btn nodrag nopan"
+              title="快速新增属性"
+              onClick={(ev) => {
+                ev.stopPropagation();
+                onQuickAddMember?.(element.id, "attribute");
+              }}
+            >
+              +属
+            </button>
+            <button
+              type="button"
+              className="suggest-action-btn nodrag nopan"
+              title="快速新增方法"
+              onClick={(ev) => {
+                ev.stopPropagation();
+                onQuickAddMember?.(element.id, "operation");
+              }}
+            >
+              +方
+            </button>
+          </>
+        )}
+
+        {showErColumnQuickAdd && element && (
+          <>
+            <button
+              type="button"
+              className="suggest-action-btn nodrag nopan"
+              title="快速新增主键列 (PK)"
+              onClick={(ev) => {
+                ev.stopPropagation();
+                onQuickAddMember?.(element.id, "pk_column");
+              }}
+            >
+              +PK
+            </button>
+            <button
+              type="button"
+              className="suggest-action-btn nodrag nopan"
+              title="快速新增普通属性列"
+              onClick={(ev) => {
+                ev.stopPropagation();
+                onQuickAddMember?.(element.id, "column");
+              }}
+            >
+              +属
+            </button>
+          </>
+        )}
+      </div>
     );
   };
 
@@ -551,6 +776,37 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
       >
         ✓ {reqIds.length} 项需求
       </span>
+    );
+  };
+
+  /** 渲染 ER 属性列单行（支持主键/外键/非空/唯一徽标与逻辑/物理/双名切换） */
+  const renderErColumnRow = (
+    c: NonNullable<SemanticElement["columns"]>[number],
+    idx: number
+  ) => {
+    const colDisplay =
+      erDisplayMode === "logical"
+        ? c.logical_name || c.name
+        : erDisplayMode === "physical"
+          ? c.name
+          : c.logical_name
+            ? `${c.logical_name} / ${c.name}`
+            : c.name;
+    return (
+      <div key={`${c.name}-${idx}`} className="er-row">
+        <span className="er-row-left">
+          <span className="er-badges">
+            {c.pk && <span className="er-badge er-pk">PK</span>}
+            {c.fk && <span className="er-badge er-fk">FK</span>}
+            {c.not_null && <span className="er-badge er-nn">NN</span>}
+            {c.unique && <span className="er-badge er-uq">UQ</span>}
+          </span>
+          <span className="er-col-name" title={colDisplay}>
+            {colDisplay}
+          </span>
+        </span>
+        <span className="er-col-type">{c.data_type}</span>
+      </div>
     );
   };
 
@@ -644,6 +900,286 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
             background: selected ? "var(--accent)" : "var(--text-primary)",
           }}
         />
+      );
+    }
+    if (kind === "dfd-anchor") {
+      const code =
+        element?.code ||
+        presentation.custom_title ||
+        element?.name ||
+        "A1";
+      return (
+        <div
+          style={{
+            width: "100%",
+            height: "100%",
+            borderRadius: "50%",
+            background: "var(--node-bg)",
+            border: `1.8px solid ${selected ? "var(--accent)" : "var(--node-border)"}`,
+            boxShadow: selected ? "var(--node-shadow-sel)" : "var(--node-shadow)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            position: "relative",
+          }}
+          title={element?.name || code}
+        >
+          <div
+            style={{
+              position: "absolute",
+              inset: 3,
+              borderRadius: "50%",
+              border: `1px solid ${selected ? "var(--accent)" : "var(--border-strong)"}`,
+              pointerEvents: "none",
+            }}
+          />
+          <span
+            style={{
+              fontFamily: "var(--font-mono)",
+              fontSize: 10.5,
+              fontWeight: 700,
+              color: "var(--text-primary)",
+            }}
+          >
+            {code}
+          </span>
+        </div>
+      );
+    }
+    if (kind === "er-attribute") {
+      const title =
+        element?.logical_name ||
+        element?.name ||
+        presentation.custom_title ||
+        "属性";
+      const isPk = element?.stereotypes.includes("pk") ?? false;
+      const isMultivalued = element?.stereotypes.includes("multivalued") ?? false;
+      const isDerived = element?.stereotypes.includes("derived") ?? false;
+      const w = Math.max(40, nodeW);
+      const h = Math.max(24, nodeH);
+      const cx = w / 2;
+      const cy = h / 2;
+      const rx = Math.max(8, w / 2 - 2);
+      const ry = Math.max(6, h / 2 - 2);
+      const strokeColor = selected ? "var(--accent)" : "var(--node-border)";
+
+      return (
+        <div
+          style={{
+            width: "100%",
+            height: "100%",
+            position: "relative",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: "4px 12px",
+            textAlign: "center",
+          }}
+        >
+          <svg
+            viewBox={`0 0 ${w} ${h}`}
+            style={{
+              position: "absolute",
+              inset: 0,
+              width: "100%",
+              height: "100%",
+              pointerEvents: "none",
+            }}
+          >
+            <ellipse
+              cx={cx}
+              cy={cy}
+              rx={rx}
+              ry={ry}
+              fill="var(--node-bg)"
+              stroke={strokeColor}
+              strokeWidth="1.5"
+              strokeDasharray={isDerived ? "5 3" : undefined}
+            />
+            {isMultivalued && (
+              <ellipse
+                cx={cx}
+                cy={cy}
+                rx={Math.max(4, rx - 4)}
+                ry={Math.max(3, ry - 4)}
+                fill="none"
+                stroke={strokeColor}
+                strokeWidth="1.2"
+              />
+            )}
+          </svg>
+          <span
+            style={{
+              position: "relative",
+              zIndex: 1,
+              fontSize: 11.5,
+              fontWeight: isPk ? 700 : 500,
+              textDecoration: isPk ? "underline" : "none",
+              color: "var(--text-primary)",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+              maxWidth: "100%",
+            }}
+          >
+            {title}
+          </span>
+        </div>
+      );
+    }
+    if (kind === "er-relationship") {
+      const title =
+        element?.logical_name ||
+        element?.name ||
+        presentation.custom_title ||
+        "联系";
+      const isIdentifying = element?.stereotypes.includes("identifying") ?? false;
+      const w = Math.max(48, nodeW);
+      const h = Math.max(32, nodeH);
+      const cx = w / 2;
+      const cy = h / 2;
+      const strokeColor = selected ? "var(--accent)" : "var(--node-border)";
+
+      return (
+        <div
+          style={{
+            width: "100%",
+            height: "100%",
+            position: "relative",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: "4px 18px",
+            textAlign: "center",
+          }}
+        >
+          <svg
+            viewBox={`0 0 ${w} ${h}`}
+            style={{
+              position: "absolute",
+              inset: 0,
+              width: "100%",
+              height: "100%",
+              pointerEvents: "none",
+            }}
+          >
+            <polygon
+              points={`${cx},2 ${w - 2},${cy} ${cx},${h - 2} 2,${cy}`}
+              fill="var(--node-bg)"
+              stroke={strokeColor}
+              strokeWidth="1.5"
+            />
+            {isIdentifying && (
+              <polygon
+                points={`${cx},7 ${w - 9},${cy} ${cx},${h - 7} 9,${cy}`}
+                fill="none"
+                stroke={strokeColor}
+                strokeWidth="1.2"
+              />
+            )}
+          </svg>
+          <span
+            style={{
+              position: "relative",
+              zIndex: 1,
+              fontSize: 11.5,
+              fontWeight: 600,
+              color: "var(--text-primary)",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+              maxWidth: "100%",
+            }}
+          >
+            {title}
+          </span>
+        </div>
+      );
+    }
+    if (isConceptualEr) {
+      const title =
+        element?.logical_name ||
+        element?.name ||
+        presentation.custom_title ||
+        "实体";
+      const isWeak = element?.stereotypes.includes("weak") ?? false;
+      return (
+        <div
+          style={{
+            width: "100%",
+            height: "100%",
+            position: "relative",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: "8px 14px",
+            textAlign: "center",
+          }}
+        >
+          {isWeak && (
+            <div
+              style={{
+                position: "absolute",
+                inset: 3,
+                border: `1.3px solid ${selected ? "var(--accent)" : "var(--node-border)"}`,
+                borderRadius: 1,
+                pointerEvents: "none",
+              }}
+            />
+          )}
+          <span
+            style={{
+              position: "relative",
+              zIndex: 1,
+              fontSize: 12.5,
+              fontWeight: 600,
+              color: "var(--text-primary)",
+              wordBreak: "break-word",
+            }}
+          >
+            {title}
+          </span>
+        </div>
+      );
+    }
+    if (isErCompartmentEntity) {
+      const physName = element?.name ?? presentation.custom_title ?? "Entity";
+      const logName = element?.logical_name || physName;
+      const headerTitle = erDisplayMode === "logical" ? logName : physName;
+      const headerSub =
+        erDisplayMode === "both" && logName !== physName ? logName : "";
+      const stereo = element?.stereotypes.includes("view")
+        ? "«view»"
+        : "«entity»";
+      const pkCols = cols.filter((c) => c.pk);
+      const nonPkCols = cols.filter((c) => !c.pk);
+
+      return (
+        <>
+          <div className="uml-box-header">
+            <div className="uml-stereotype">{stereo}</div>
+            <div className="uml-name">{headerTitle}</div>
+            {headerSub && <div className="uml-sub-label">{headerSub}</div>}
+          </div>
+          {presentation.view.show_attributes && (
+            <>
+              <div className="uml-compartment">
+                {pkCols.length === 0 ? (
+                  <div className="uml-member-empty">(无主键)</div>
+                ) : (
+                  pkCols.map((c, idx) => renderErColumnRow(c, idx))
+                )}
+              </div>
+              <div className="uml-compartment">
+                {nonPkCols.length === 0 ? (
+                  <div className="uml-member-empty">(无普通属性)</div>
+                ) : (
+                  nonPkCols.map((c, idx) => renderErColumnRow(c, idx))
+                )}
+              </div>
+            </>
+          )}
+        </>
       );
     }
     if (kind === "package") {
@@ -794,6 +1330,8 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
             justifyContent: "center",
             padding: "12px 14px 8px 10px",
             textAlign: "center",
+            background: "var(--node-bg)",
+            border: `1px solid ${selected ? "var(--accent)" : "var(--node-border)"}`,
           }}
         >
           {/* 3D 立方体顶部与右侧斜棱边框 */}
@@ -822,6 +1360,51 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
           </svg>
           <div className="uml-stereotype">{stereo}</div>
           <div className="uml-name">{title}</div>
+        </div>
+      );
+    }
+    if (isDocumentShape) {
+      const title = element?.name ?? presentation.custom_title ?? "文档";
+      const w = Math.max(60, nodeW);
+      const h = Math.max(40, nodeH);
+      const wavePath = `M 1 1 H ${w - 1} V ${h - 10} Q ${w * 0.75} ${h - 19}, ${w * 0.5} ${h - 9} T 1 ${h - 7} Z`;
+      return (
+        <div
+          style={{
+            width: "100%",
+            height: "100%",
+            position: "relative",
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: "6px 12px 14px",
+            textAlign: "center",
+          }}
+        >
+          <svg
+            viewBox={`0 0 ${w} ${h}`}
+            style={{
+              position: "absolute",
+              inset: 0,
+              width: "100%",
+              height: "100%",
+              pointerEvents: "none",
+            }}
+          >
+            <path
+              d={wavePath}
+              fill="var(--node-bg)"
+              stroke={selected ? "var(--accent)" : "var(--node-border)"}
+              strokeWidth="1.4"
+            />
+          </svg>
+          <div className="uml-stereotype" style={{ position: "relative", zIndex: 1 }}>
+            «document»
+          </div>
+          <div className="uml-name" style={{ position: "relative", zIndex: 1 }}>
+            {title}
+          </div>
         </div>
       );
     }
@@ -869,6 +1452,56 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
           </svg>
           <div className="uml-stereotype">{stereo}</div>
           <div className="uml-name">{title}</div>
+        </div>
+      );
+    }
+    if (isIoParallelogram) {
+      const title = element?.name ?? presentation.custom_title ?? "输入 / 输出";
+      const w = Math.max(60, nodeW);
+      const h = Math.max(36, nodeH);
+      const skew = Math.min(18, Math.round(w * 0.14));
+      return (
+        <div
+          style={{
+            width: "100%",
+            height: "100%",
+            position: "relative",
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: `6px ${skew + 8}px`,
+            textAlign: "center",
+          }}
+        >
+          <svg
+            viewBox={`0 0 ${w} ${h}`}
+            style={{
+              position: "absolute",
+              inset: 0,
+              width: "100%",
+              height: "100%",
+              pointerEvents: "none",
+            }}
+          >
+            <polygon
+              points={`${skew},1 ${w - 1},1 ${w - 1 - skew},${h - 1} 1,${h - 1}`}
+              fill="var(--node-bg)"
+              stroke={selected ? "var(--accent)" : "var(--node-border)"}
+              strokeWidth="1.4"
+            />
+          </svg>
+          <div
+            style={{
+              position: "relative",
+              zIndex: 1,
+              fontSize: 12,
+              fontWeight: 600,
+              color: "var(--text-primary)",
+            }}
+          >
+            {title}
+          </div>
         </div>
       );
     }
@@ -1132,16 +1765,127 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
     }
     if (kind === "lifeline") {
       const stereo = element?.stereotypes[0] ?? "";
+      const isActorLifeline =
+        element?.stereotypes.includes("actor") ||
+        stereo.toLowerCase().includes("actor");
+      const lifelineName = element?.name ?? presentation.custom_title ?? "Object";
+      const stemHeight =
+        destroyedAtOffset != null ? Math.max(0, destroyedAtOffset - 38) : undefined;
+
       return (
-        <>
-          <div className="lifeline-head">
-            {stereo && <div className="uml-stereotype">{stereo}</div>}
-            <div className="uml-name">
-              :{element?.name ?? presentation.custom_title ?? "Object"}
-            </div>
+        <div
+          style={{
+            position: "relative",
+            width: "100%",
+            height: "100%",
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+          }}
+        >
+          <div
+            className="lifeline-head"
+            style={{
+              height: 38,
+              flexShrink: 0,
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              justifyContent: "center",
+              padding: "3px 8px",
+            }}
+          >
+            {isActorLifeline ? (
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 5,
+                }}
+              >
+                <svg
+                  className="svg-icon"
+                  style={{ width: 18, height: 22, color: "var(--text-primary)", flexShrink: 0 }}
+                  viewBox="0 0 24 30"
+                >
+                  <circle cx="12" cy="6" r="3.5" />
+                  <path d="M12 9.5v9M5 13h14M12 18.5l-5 8M12 18.5l5 8" />
+                </svg>
+                <div className="uml-name" style={{ marginTop: 0 }}>
+                  :{lifelineName}
+                </div>
+              </div>
+            ) : (
+              <>
+                {stereo && <div className="uml-stereotype">{stereo}</div>}
+                <div className="uml-name">:{lifelineName}</div>
+              </>
+            )}
           </div>
-          <div className="lifeline-stem" />
-        </>
+
+          <div
+            className="lifeline-stem"
+            style={{
+              position: "absolute",
+              left: "50%",
+              top: 38,
+              ...(stemHeight != null ? { height: stemHeight } : { bottom: 0 }),
+              transform: "translateX(-50%)",
+              width: 0,
+              borderLeft: "1.5px dashed var(--border-strong)",
+              pointerEvents: "none",
+            }}
+          />
+
+          {(activations ?? []).map((slice) => (
+            <div
+              key={slice.id}
+              className="lifeline-activation"
+              style={{
+                position: "absolute",
+                left: `calc(50% - 5px + ${slice.level * 7}px)`,
+                top: slice.topOffset,
+                width: 10,
+                height: slice.height,
+                background: "var(--node-bg)",
+                border: "1.3px solid var(--node-border)",
+                borderRadius: 1,
+                boxSizing: "border-box",
+                zIndex: 2 + slice.level,
+                pointerEvents: "none",
+              }}
+            />
+          ))}
+
+          {destroyedAtOffset != null && (
+            <div
+              className="lifeline-destroy-x"
+              title="对象销毁 (Destroy)"
+              style={{
+                position: "absolute",
+                left: "50%",
+                top: destroyedAtOffset,
+                transform: "translate(-50%, -50%)",
+                width: 16,
+                height: 16,
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                pointerEvents: "none",
+                zIndex: 5,
+              }}
+            >
+              <svg width="14" height="14" viewBox="0 0 14 14">
+                <path
+                  d="M2 2 L12 12 M12 2 L2 12"
+                  stroke="var(--text-primary)"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                />
+              </svg>
+            </div>
+          )}
+        </div>
       );
     }
     if (kind === "combined-fragment") {
@@ -1157,61 +1901,6 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
           </div>
           {presentation.custom_else && (
             <div className="fragment-divider">{presentation.custom_else}</div>
-          )}
-        </>
-      );
-    }
-    if (kind === "table") {
-      const physName = element?.name ?? presentation.custom_title ?? "table";
-      const logName = element?.logical_name || physName;
-      const headerTitle = erDisplayMode === "logical" ? logName : physName;
-      const headerSub =
-        erDisplayMode === "both" && logName !== physName ? logName : "";
-      const cols = element?.columns ?? [];
-      return (
-        <>
-          <div className="uml-box-header">
-            <div className="uml-stereotype">«table»</div>
-            <div className="uml-name">{headerTitle}</div>
-            {headerSub && <div className="uml-sub-label">{headerSub}</div>}
-          </div>
-          {presentation.view.show_attributes && (
-            <div className="uml-compartment">
-              {cols.length === 0 ? (
-                <div className="uml-member-empty">(无字段)</div>
-              ) : (
-                cols.map((c, idx) => {
-                  const colDisplay =
-                    erDisplayMode === "logical"
-                      ? c.logical_name || c.name
-                      : erDisplayMode === "physical"
-                        ? c.name
-                        : c.logical_name
-                          ? `${c.logical_name} / ${c.name}`
-                          : c.name;
-                  return (
-                    <div key={`${c.name}-${idx}`} className="er-row">
-                      <span className="er-row-left">
-                        <span className="er-badges">
-                          {c.pk && <span className="er-badge er-pk">PK</span>}
-                          {c.fk && <span className="er-badge er-fk">FK</span>}
-                          {c.not_null && (
-                            <span className="er-badge er-nn">NN</span>
-                          )}
-                          {c.unique && (
-                            <span className="er-badge er-uq">UQ</span>
-                          )}
-                        </span>
-                        <span className="er-col-name" title={colDisplay}>
-                          {colDisplay}
-                        </span>
-                      </span>
-                      <span className="er-col-type">{c.data_type}</span>
-                    </div>
-                  );
-                })
-              )}
-            </div>
           )}
         </>
       );
@@ -1324,7 +2013,7 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
         isLinkSource ? " link-source" : ""
       }${isOrphanWithLens ? " coverage-orphan" : ""}`}
       data-tint={tint}
-      style={boxStyle}
+      style={outerBoxStyle}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
@@ -1353,7 +2042,12 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
       />
 
       {renderHandles()}
-      {renderBody()}
+
+      <div className="diagram-node-surface" style={surfaceStyle}>
+        {renderBody()}
+      </div>
+
+      {renderSuggestBar()}
       {renderCoverageBadge()}
 
       {childDiagrams.length > 0 && (

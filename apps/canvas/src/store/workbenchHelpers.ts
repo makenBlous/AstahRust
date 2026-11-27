@@ -181,7 +181,7 @@ export function buildDiagramBreadcrumbs(
 
 /**
  * 根据 `DiagramKind` 返回动态图元工具箱分类分组（常用展开 / 高级折叠）。
- * 完整接入 astahMetamodel.ts 中的 15 种图表配置。
+ * 完整接入 astahMetamodel.ts 中的 16 种图表配置。
  */
 export function getToolboxGroups(kind: DiagramKind): ToolboxGroups {
   return getToolboxGroupsForDiagram(kind);
@@ -493,7 +493,7 @@ export function buildQuickEditAddMemberOp(
 ): BatchOp {
   if ("Attribute" in parsed) {
     const attr = parsed.Attribute;
-    if (element.kind === "table") {
+    if (element.kind === "table" || element.kind === "er_entity") {
       return buildUpsertElementOp(element, {
         columns: [
           ...element.columns,
@@ -620,7 +620,7 @@ export function buildProjectExistingElementToDiagramOps(params: {
   y: number;
 }): BatchOp[] {
   const { diagram, element, x, y } = params;
-  const spec = inferNodePresentationDefaults(diagram.kind, element.kind);
+  const spec = inferNodePresentationDefaults(diagram.kind, element.kind, element);
   return [
     {
       op: "add_node_presentation",

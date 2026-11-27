@@ -3,7 +3,7 @@
  *
  * 设计约束：
  * - 纯 TypeScript 模块，零 DOM / React / Tauri 依赖，支持 Node 原生单元测试；
- * - 完整覆盖全部 15 种 `DiagramKind` 与 36 种 `SemanticKind`，禁止不同图种间错误回退；
+ * - 完整覆盖全部 16 种 `DiagramKind` 与 40 种 `SemanticKind`，禁止不同图种间错误回退；
  * - 所有标签与说明使用规范简体中文。
  */
 
@@ -138,6 +138,15 @@ export const ALL_DIAGRAM_KINDS: DiagramKindMeta[] = [
     description: "外部实体、加工处理、数据存储与数据流向的结构化分析建模。",
   },
   {
+    kind: "flowchart",
+    label: "业务流程图",
+    shortBadge: "FLOW",
+    short: "FLOW",
+    category: "data_flow",
+    defaultLevel: "L1",
+    description: "流程步骤、判断菱形、输入输出、文档与跨部门泳道",
+  },
+  {
     kind: "requirement",
     label: "SysML 需求图",
     shortBadge: "Req",
@@ -172,7 +181,7 @@ const DIAGRAM_KIND_META_MAP: Record<DiagramKind, DiagramKindMeta> =
   ) as Record<DiagramKind, DiagramKindMeta>;
 
 /**
- * 获取指定图种的元信息（完整覆盖全部 15 种 DiagramKind）。
+ * 获取指定图种的元信息（完整覆盖全部 16 种 DiagramKind）。
  */
 export function getDiagramKindMeta(kind: DiagramKind): DiagramKindMeta {
   return (
@@ -335,7 +344,7 @@ function edgeTool(
 }
 
 // ============================================================================
-// 全 15 种 DiagramKind 专属工具箱配置（对标 Astah Professional 12.0.0）
+// 全 16 种 DiagramKind 专属工具箱配置（对标 Astah Professional 12.0.0）
 // ============================================================================
 
 const TOOLBOX_BY_DIAGRAM: Record<DiagramKind, ToolboxGroups> = {
@@ -548,17 +557,30 @@ const TOOLBOX_BY_DIAGRAM: Record<DiagramKind, ToolboxGroups> = {
 
   "entity-relationship": {
     common: [
-      nodeTool("table", "数据表 (Table)", "数据表", "table", "table", "table", "t_new_table", 250, 145, "«table»"),
-      edgeTool("er1n", "1 : 1..* 识别关系", "1:1..* 识别", "edge", "er-identifying", { defaultEdgeLabel: "contains" }),
-      edgeTool("er0n", "1 : 0..* 非识别", "1:0..* 非识别", "dashedEdge", "er-non-identifying", { defaultEdgeLabel: "ref" }),
+      nodeTool("er_entity", "实体 (Entity)", "实体", "erEntity", "er-entity", "er_entity", "实体", 132, 52),
+      nodeTool("er_weak_entity", "弱实体 (双线)", "弱实体", "erWeakEntity", "er-entity", "er_entity", "弱实体", 136, 56, "weak"),
+      nodeTool("er_attr", "属性 (椭圆)", "属性", "erAttribute", "er-attribute", "er_attribute", "属性", 112, 46),
+      nodeTool("er_pk_attr", "主码属性 (PK)", "主码(PK)", "erPkAttribute", "er-attribute", "er_attribute", "主码", 116, 46, "pk"),
+      nodeTool("er_rel", "联系 (菱形)", "联系", "erRelationship", "er-relationship", "er_relationship", "联系", 124, 66),
+      edgeTool("er_link", "ER 连接线", "连接线", "edge", "er-link"),
+      edgeTool("er_link_1", "1 端联系线", "1 端", "edge", "er-link", { defaultEdgeLabel: "1" }),
+      edgeTool("er_link_n", "N 端联系线", "N 端", "edge", "er-link", { defaultEdgeLabel: "N" }),
+      edgeTool("er_link_m", "M 端联系线", "M 端", "edge", "er-link", { defaultEdgeLabel: "M" }),
     ],
     advanced: [
+      nodeTool("er_multivalued_attr", "多值属性 (双椭圆)", "多值属性", "erAttribute", "er-attribute", "er_attribute", "多值属性", 120, 48, "multivalued"),
+      nodeTool("er_derived_attr", "派生属性 (虚线椭圆)", "派生属性", "erAttribute", "er-attribute", "er_attribute", "派生属性", 120, 48, "derived"),
+      nodeTool("er_id_rel", "识别联系 (双菱形)", "识别联系", "erRelationship", "er-relationship", "er_relationship", "识别联系", 132, 70, "identifying"),
+      edgeTool("er_total_link", "全参与双线", "全参与", "edge", "er-link", { stereotype: "total" }),
+      nodeTool("er_table_entity", "逻辑实体框 (PK分区)", "逻辑实体框", "table", "er-table-entity", "er_entity", "逻辑实体", 216, 132),
+      edgeTool("er1n", "识别关系 (1:N 实线)", "1:N 识别", "edge", "er-identifying", { defaultEdgeLabel: "1:N" }),
+      edgeTool("er0n", "非识别关系 (1:N 虚线)", "1:N 非识别", "dashedEdge", "er-non-identifying", { defaultEdgeLabel: "1:0..*" }),
+      edgeTool("er_mn", "多对多关系 (M:N)", "M:N 关系", "edge", "er-many-to-many", { defaultEdgeLabel: "M:N" }),
+      edgeTool("er_isa", "ISA 子类继承", "ISA 继承", "genEdge", "er-subtype", { defaultEdgeLabel: "ISA" }),
       nodeTool("er_domain", "数据域 (Domain)", "数据域", "enum", "er-domain", "er_domain", "DomainType", 170, 86, "«domain»"),
-      nodeTool("er_view", "视图表 (View)", "视图表", "table", "table", "table", "v_summary", 240, 130, "view"),
-      edgeTool("er_fk_dep", "外键依赖", "外键依赖", "dashedEdge", "dependency", { defaultEdgeLabel: "FK" }),
-      edgeTool("er_note_link", "注释连接", "注释线", "dashedEdge", "note-link"),
-      noteTool("er_note", "表注释", "表注释", "索引/分库说明"),
+      noteTool("er_note", "注释", "注释框", "ER 建模说明"),
       textTool("er_text"),
+      edgeTool("er_note_link", "注释连接", "注释线", "dashedEdge", "note-link"),
     ],
   },
 
@@ -567,14 +589,38 @@ const TOOLBOX_BY_DIAGRAM: Record<DiagramKind, ToolboxGroups> = {
       nodeTool("dfd_ent", "外部实体", "外部实体", "entity", "external-entity", "external_entity", "外部系统", 136, 60),
       nodeTool("dfd_proc", "处理过程 (Process)", "加工 (P)", "process", "process", "process", "新加工处理", 168, 82),
       nodeTool("dfd_store", "数据存储 (Store)", "数据存储", "store", "data-store", "data_store", "数据存储", 176, 52),
-      edgeTool("dfd_flow", "数据流 (Data Flow)", "数据流", "edge", "data-flow", { defaultEdgeLabel: "数据流" }),
+      nodeTool("dfd_anchor", "跨图锚点 (dfd_anchor)", "跨图锚点", "dfdAnchor", "dfd-anchor", "dfd_anchor", "跨图锚点", 42, 42),
+      edgeTool("dfd_flow", "单向数据流 (Data Flow)", "单向流", "navEdge", "data-flow", { defaultEdgeLabel: "数据流", navigableTarget: true }),
+      edgeTool("dfd_bidir_flow", "双向数据流", "双向流", "edge", "data-flow", { defaultEdgeLabel: "双向数据流", navigableTarget: false, stereotype: "bidirectional" }),
     ],
     advanced: [
       nodeTool("dfd_boundary", "系统边界", "系统边界", "boundary", "system-boundary", "system_boundary", "DFD 子系统边界", 360, 240),
+      edgeTool("dfd_ctrl_flow", "控制虚线流", "控制流", "dashedEdge", "control-flow", { defaultEdgeLabel: "控制流", stereotype: "control" }),
       edgeTool("dfd_trace", "追溯 (Trace)", "追溯", "dashedEdge", "trace", { defaultEdgeLabel: "«trace»" }),
       edgeTool("dfd_note_link", "注释连接", "注释线", "dashedEdge", "note-link"),
       noteTool("dfd_note", "DFD 说明框", "说明框", "说明备注"),
       textTool("dfd_text"),
+    ],
+  },
+
+  flowchart: {
+    common: [
+      nodeTool("fc_init", "初始开始 (●)", "开始", "init", "initial-node", "initial_node", "开始", 28, 28),
+      nodeTool("fc_action", "处理动作 (Process)", "处理动作", "process", "action", "action", "业务处理步骤", 172, 68),
+      nodeTool("fc_dec", "判断条件 (◇)", "判断", "decision", "decision", "decision", "条件判断?", 120, 68),
+      nodeTool("fc_io", "数据 I/O (平行四边形)", "数据 I/O", "entity", "object-node", "object_node", "输入/输出数据", 156, 62, "io"),
+      nodeTool("fc_final", "终止 (◉)", "终止", "final", "final-node", "final_node", "结束", 30, 30),
+      edgeTool("fc_flow", "实线流向 (Control Flow)", "实线流向", "edge", "control-flow"),
+    ],
+    advanced: [
+      nodeTool("fc_doc", "文档 (Document)", "文档", "artifact", "artifact", "artifact", "业务文档", 152, 76, "document"),
+      nodeTool("fc_db", "数据库 (Database)", "数据库", "store", "data-store", "data_store", "业务数据库", 164, 62),
+      nodeTool("fc_lane", "泳道 (Swimlane)", "泳道", "swimlane", "swimlane", "swimlane", "部门泳道", 280, 420),
+      nodeTool("fc_fork", "同步条 (Fork/Join)", "同步条", "fork", "fork-join", "fork_join", "并发同步", 140, 22),
+      edgeTool("fc_data_flow", "虚线流向 (Data Flow)", "虚线流向", "dashedEdge", "data-flow", { defaultEdgeLabel: "数据流" }),
+      edgeTool("fc_note_link", "注释连接", "注释线", "dashedEdge", "note-link"),
+      noteTool("fc_note", "注释", "注释框", "流程说明"),
+      textTool("fc_text"),
     ],
   },
 
@@ -644,7 +690,7 @@ const TOOLBOX_BY_DIAGRAM: Record<DiagramKind, ToolboxGroups> = {
 };
 
 /**
- * 返回指定图种的专属工具箱（常用展开 / 高级折叠），完整覆盖 15 种图表且禁止回退到类图。
+ * 返回指定图种的专属工具箱（常用展开 / 高级折叠），完整覆盖 16 种图表且禁止回退到类图。
  */
 export function getToolboxGroupsForDiagram(kind: DiagramKind): ToolboxGroups {
   return TOOLBOX_BY_DIAGRAM[kind] ?? TOOLBOX_BY_DIAGRAM["class"];
@@ -728,6 +774,15 @@ function inferSemanticKindFromNode(
     case "data-store":
     case "dfd-store":
       return "data_store";
+    case "dfd-anchor":
+      return "dfd_anchor";
+    case "er-entity":
+    case "er-table-entity":
+      return "er_entity";
+    case "er-attribute":
+      return "er_attribute";
+    case "er-relationship":
+      return "er_relationship";
     case "table":
       return "table";
     case "er-domain":
@@ -780,6 +835,21 @@ function assignShortcuts(options: RelationOption[]): RelationOption[] {
   }));
 }
 
+const NON_CONNECTABLE_CONTAINERS = new Set<SemanticKind>([
+  "combined_fragment",
+  "swimlane",
+  "system_boundary",
+  "text",
+]);
+
+function isErEntityLike(kind: SemanticKind | null): boolean {
+  return kind === "er_entity" || kind === "table";
+}
+
+function isSeqParticipant(kind: SemanticKind | null): boolean {
+  return kind === "lifeline" || kind === "actor";
+}
+
 /**
  * 基于图表类型、起止语义元素及自环上下文，返回按 Astah 元模型优先级排序的合法连线选项。
  */
@@ -805,25 +875,208 @@ export function getValidRelationsForConnection(params: {
       targetElement?.id != null &&
       sourceElement.id === targetElement.id);
 
-  // 1. 注释或纯文本节点连线优先推荐 note-link
-  if (
-    srcKind === "note" ||
-    tgtKind === "note" ||
-    srcKind === "text" ||
-    tgtKind === "text"
-  ) {
+  // 1. 非连接容器拦截与注释优先处理（combined_fragment / swimlane / system_boundary / text 仅允许连接 note）
+  const isContainerEndpoint =
+    (srcKind !== null && NON_CONNECTABLE_CONTAINERS.has(srcKind)) ||
+    (tgtKind !== null && NON_CONNECTABLE_CONTAINERS.has(tgtKind));
+  const hasNote = srcKind === "note" || tgtKind === "note";
+
+  if (isContainerEndpoint && !hasNote) {
+    return [];
+  }
+
+  if (hasNote) {
     return assignShortcuts([
       makeRelationOption("note-link", "注释连接", "note-link", "dashedEdge", {
         recommended: true,
       }),
-      makeRelationOption("trace", "追溯 (Trace)", "trace", "dashedEdge", {
-        defaultLabel: "«trace»",
-      }),
-      makeRelationOption("dependency", "依赖 (Dependency)", "dependency", "dashedEdge"),
+      ...(!isContainerEndpoint
+        ? [
+            makeRelationOption("trace", "追溯 (Trace)", "trace", "dashedEdge", {
+              defaultLabel: "«trace»",
+            }),
+            makeRelationOption("dependency", "依赖 (Dependency)", "dependency", "dashedEdge"),
+          ]
+        : []),
     ]);
   }
 
-  // 2. 自环场景优先推荐各图种合法自环连线
+  // 2. 图种严格前置规则（在自环/非自环分支之前拦截非法起点、终点与图元组合）
+  if (
+    diagramKind === "activity" ||
+    diagramKind === "flowchart" ||
+    diagramKind === "state-machine"
+  ) {
+    if (srcKind === "final_node" || srcKind === "final_state") {
+      return [];
+    }
+    if (tgtKind === "initial_node" || tgtKind === "initial_state") {
+      return [];
+    }
+    if (
+      isSelfLoop &&
+      (srcKind === "decision" || srcKind === "choice_state" || srcKind === "fork_join")
+    ) {
+      return [];
+    }
+  }
+
+  // 3. ER 实体关系图（Chen 概念 ER + IE/IDEF1X 逻辑物理 ER 双体系）
+  if (diagramKind === "entity-relationship") {
+    if (srcKind === "er_attribute" || tgtKind === "er_attribute") {
+      if (isSelfLoop) return [];
+      const otherKind = srcKind === "er_attribute" ? tgtKind : srcKind;
+      if (
+        otherKind === null ||
+        isErEntityLike(otherKind) ||
+        otherKind === "er_relationship" ||
+        otherKind === "er_attribute"
+      ) {
+        return assignShortcuts([
+          makeRelationOption("er-attr-link", "ER 属性连接", "er-link", "edge", {
+            recommended: true,
+          }),
+        ]);
+      }
+      return [];
+    }
+
+    if (srcKind === "er_relationship" || tgtKind === "er_relationship") {
+      if (isSelfLoop) return [];
+      const otherKind = srcKind === "er_relationship" ? tgtKind : srcKind;
+      if (otherKind === "er_relationship") return [];
+      if (otherKind === null || isErEntityLike(otherKind)) {
+        return assignShortcuts([
+          makeRelationOption("er-link-1", "1 端联系线", "er-link", "edge", {
+            defaultLabel: "1",
+            recommended: true,
+          }),
+          makeRelationOption("er-link-n", "N 端联系线", "er-link", "edge", {
+            defaultLabel: "N",
+            recommended: true,
+          }),
+          makeRelationOption("er-link-m", "M 端联系线", "er-link", "edge", {
+            defaultLabel: "M",
+          }),
+          makeRelationOption("er-link-total", "全参与联系线", "er-link", "edge", {
+            stereotype: "total",
+          }),
+          makeRelationOption("er-link-plain", "无标注连接", "er-link", "edge"),
+        ]);
+      }
+      return [];
+    }
+
+    if (srcKind === "er_domain" || tgtKind === "er_domain") {
+      if (isSelfLoop) return [];
+      return assignShortcuts([
+        makeRelationOption("dependency", "使用数据域", "dependency", "dashedEdge", {
+          defaultLabel: "domain",
+          recommended: true,
+        }),
+      ]);
+    }
+
+    if (isSelfLoop) {
+      return assignShortcuts([
+        makeRelationOption("self-er-non-id", "自引用非识别关系 (1:0..*)", "er-non-identifying", "selfLoop", {
+          defaultLabel: "parent_ref",
+          recommended: true,
+        }),
+        makeRelationOption("self-er-mn", "自引用多对多关系 (M:N)", "er-many-to-many", "selfLoop", {
+          defaultLabel: "M:N",
+        }),
+      ]);
+    }
+
+    return assignShortcuts([
+      makeRelationOption("er-identifying", "识别关系 (1:N 实线)", "er-identifying", "edge", {
+        defaultLabel: "1:N",
+        recommended: true,
+      }),
+      makeRelationOption("er-non-identifying", "非识别关系 (1:N 虚线)", "er-non-identifying", "dashedEdge", {
+        defaultLabel: "1:0..*",
+        recommended: true,
+      }),
+      makeRelationOption("er-many-to-many", "多对多关系 (M:N)", "er-many-to-many", "edge", {
+        defaultLabel: "M:N",
+      }),
+      makeRelationOption("er-subtype", "ISA 子类型继承", "er-subtype", "genEdge", {
+        defaultLabel: "ISA",
+      }),
+    ]);
+  }
+
+  // 4. 时序图（严格仅允许 lifeline / actor 参与消息连线）
+  if (diagramKind === "sequence") {
+    if (!isSeqParticipant(srcKind) || !isSeqParticipant(tgtKind)) {
+      return [];
+    }
+    if (isSelfLoop) {
+      return assignShortcuts([
+        makeRelationOption("self-sync", "自调用同步消息", "sync-message", "selfLoop", {
+          defaultLabel: "selfCall()",
+          recommended: true,
+        }),
+        makeRelationOption("self-async", "自调用异步消息", "async-message", "selfLoop", {
+          defaultLabel: "selfAsync()",
+          recommended: true,
+        }),
+        makeRelationOption("return-message", "自调用返回消息", "return-message", "dashedEdge", {
+          defaultLabel: "result",
+        }),
+      ]);
+    }
+    return assignShortcuts([
+      makeRelationOption("sync-message", "同步调用", "sync-message", "edge", {
+        defaultLabel: "call()",
+        recommended: true,
+      }),
+      makeRelationOption("async-message", "异步消息", "async-message", "navEdge", {
+        defaultLabel: "emitEvent()",
+        recommended: true,
+      }),
+      makeRelationOption("return-message", "返回消息", "return-message", "dashedEdge", {
+        defaultLabel: "result",
+      }),
+      makeRelationOption("create-message", "«create» 创建消息", "sync-message", "dashedEdge", {
+        defaultLabel: "«create»",
+        stereotype: "create",
+      }),
+      makeRelationOption("destroy-message", "«destroy» 销毁消息", "sync-message", "dashedEdge", {
+        defaultLabel: "«destroy»",
+        stereotype: "destroy",
+      }),
+    ]);
+  }
+
+  // 5. DFD 数据流图（严禁自环，标准模式下至少一端必须为 process）
+  if (diagramKind === "data-flow") {
+    if (isSelfLoop) {
+      return [];
+    }
+    if (srcKind !== "process" && tgtKind !== "process") {
+      return [];
+    }
+    return assignShortcuts([
+      makeRelationOption("data-flow", "单向数据流", "data-flow", "navEdge", {
+        defaultLabel: "数据流",
+        navigableTarget: true,
+        recommended: true,
+      }),
+      makeRelationOption("bidir-data-flow", "双向数据流", "data-flow", "edge", {
+        defaultLabel: "双向数据流",
+        navigableTarget: false,
+        stereotype: "bidirectional",
+      }),
+      makeRelationOption("dashed-data-flow", "虚线数据/控制流", "control-flow", "dashedEdge", {
+        defaultLabel: "控制流",
+        stereotype: "control",
+      }),
+    ]);
+  }
+
+  // 6. 自环场景优先推荐各图种合法自环连线
   if (isSelfLoop) {
     switch (diagramKind) {
       case "state-machine":
@@ -834,9 +1087,7 @@ export function getValidRelationsForConnection(params: {
             recommended: true,
           }),
           makeRelationOption("dependency", "依赖", "dependency", "dashedEdge"),
-          makeRelationOption("note-link", "注释连接", "note-link", "dashedEdge"),
         ]);
-      case "sequence":
       case "communication":
         return assignShortcuts([
           makeRelationOption("self-sync", "自调用同步消息", "sync-message", "selfLoop", {
@@ -852,29 +1103,13 @@ export function getValidRelationsForConnection(params: {
           }),
         ]);
       case "activity":
+      case "flowchart":
         return assignShortcuts([
           makeRelationOption("self-control", "循环控制流", "control-flow", "selfLoop", {
             defaultLabel: "[retry]",
             recommended: true,
           }),
-          makeRelationOption("data-flow", "数据流", "data-flow", "navEdge"),
-        ]);
-      case "entity-relationship":
-        return assignShortcuts([
-          makeRelationOption("self-er-non-id", "自引用非识别关系 (1:0..*)", "er-non-identifying", "selfLoop", {
-            defaultLabel: "parent_ref",
-            recommended: true,
-          }),
-          makeRelationOption("er-identifying", "识别关系", "er-identifying", "edge"),
-          makeRelationOption("dependency", "外键依赖", "dependency", "dashedEdge"),
-        ]);
-      case "data-flow":
-        return assignShortcuts([
-          makeRelationOption("self-data-flow", "反馈数据流", "data-flow", "selfLoop", {
-            defaultLabel: "反馈流",
-            recommended: true,
-          }),
-          makeRelationOption("trace", "追溯", "trace", "dashedEdge"),
+          makeRelationOption("data-flow", "虚线数据流", "data-flow", "dashedEdge"),
         ]);
       case "requirement":
         return assignShortcuts([
@@ -894,14 +1129,6 @@ export function getValidRelationsForConnection(params: {
             navigableTarget: false,
             recommended: true,
           }),
-          makeRelationOption("include", "包含 «include»", "include", "dashedEdge", {
-            defaultLabel: "«include»",
-            stereotype: "include",
-          }),
-          makeRelationOption("extend", "扩展 «extend»", "extend", "dashedEdge", {
-            defaultLabel: "«extend»",
-            stereotype: "extend",
-          }),
           makeRelationOption("dependency", "依赖", "dependency", "dashedEdge"),
         ]);
       default:
@@ -920,7 +1147,7 @@ export function getValidRelationsForConnection(params: {
     }
   }
 
-  // 3. 非自环：按图表类型与起止图元精细化推荐
+  // 7. 非自环：按图表类型与起止图元精细化推荐
   switch (diagramKind) {
     case "use-case": {
       const actorAndUseCase =
@@ -937,7 +1164,6 @@ export function getValidRelationsForConnection(params: {
             recommended: true,
           }),
           makeRelationOption("uc-dep", "依赖", "dependency", "dashedEdge"),
-          makeRelationOption("note-link", "注释连接", "note-link", "dashedEdge"),
         ]);
       }
       if (srcKind === "use_case" && tgtKind === "use_case") {
@@ -969,13 +1195,13 @@ export function getValidRelationsForConnection(params: {
           makeRelationOption("generalization", "泛化继承", "generalization", "genEdge", {
             recommended: true,
           }),
+          makeRelationOption("uc-assoc", "普通关联（无箭头）", "association", "edge", {
+            navigableTarget: false,
+          }),
           makeRelationOption("uc-nav-assoc", "单向关联（带箭头）", "association", "navEdge", {
             navigableTarget: true,
           }),
           makeRelationOption("uc-dep", "依赖", "dependency", "dashedEdge"),
-          makeRelationOption("uc-assoc", "普通关联（无箭头）", "association", "edge", {
-            navigableTarget: false,
-          }),
         ]);
       }
       return assignShortcuts([
@@ -986,17 +1212,7 @@ export function getValidRelationsForConnection(params: {
         makeRelationOption("uc-nav-assoc", "单向关联（带箭头）", "association", "navEdge", {
           navigableTarget: true,
         }),
-        makeRelationOption("include", "包含 «include»", "include", "dashedEdge", {
-          defaultLabel: "«include»",
-          stereotype: "include",
-        }),
-        makeRelationOption("extend", "扩展 «extend»", "extend", "dashedEdge", {
-          defaultLabel: "«extend»",
-          stereotype: "extend",
-        }),
-        makeRelationOption("generalization", "泛化继承", "generalization", "genEdge"),
         makeRelationOption("uc-dep", "依赖", "dependency", "dashedEdge"),
-        makeRelationOption("note-link", "注释连接", "note-link", "dashedEdge"),
       ]);
     }
 
@@ -1124,22 +1340,31 @@ export function getValidRelationsForConnection(params: {
         makeRelationOption("dependency", "依赖", "dependency", "dashedEdge"),
       ]);
 
-    case "activity": {
-      if (srcKind === "object_node" || tgtKind === "object_node") {
+    case "activity":
+    case "flowchart": {
+      if (
+        srcKind === "object_node" ||
+        tgtKind === "object_node" ||
+        (diagramKind === "flowchart" &&
+          (srcKind === "data_store" ||
+            tgtKind === "data_store" ||
+            srcKind === "artifact" ||
+            tgtKind === "artifact"))
+      ) {
         return assignShortcuts([
-          makeRelationOption("data-flow", "对象 / 数据流", "data-flow", "navEdge", {
+          makeRelationOption("data-flow", "对象 / 数据流", "data-flow", "dashedEdge", {
             defaultLabel: "数据对象",
             recommended: true,
           }),
-          makeRelationOption("control-flow", "控制流", "control-flow", "edge"),
+          makeRelationOption("control-flow", "实线流向", "control-flow", "edge"),
           makeRelationOption("dependency", "依赖", "dependency", "dashedEdge"),
         ]);
       }
       return assignShortcuts([
-        makeRelationOption("control-flow", "控制流", "control-flow", "edge", {
+        makeRelationOption("control-flow", "实线流向", "control-flow", "edge", {
           recommended: true,
         }),
-        makeRelationOption("data-flow", "对象 / 数据流", "data-flow", "navEdge", {
+        makeRelationOption("data-flow", "虚线数据流", "data-flow", "dashedEdge", {
           defaultLabel: "数据流",
         }),
         makeRelationOption("dependency", "依赖", "dependency", "dashedEdge"),
@@ -1154,25 +1379,6 @@ export function getValidRelationsForConnection(params: {
         }),
         makeRelationOption("dependency", "依赖", "dependency", "dashedEdge"),
         makeRelationOption("note-link", "注释连接", "note-link", "dashedEdge"),
-      ]);
-
-    case "sequence":
-      return assignShortcuts([
-        makeRelationOption("sync-message", "同步消息", "sync-message", "edge", {
-          defaultLabel: "call()",
-          recommended: true,
-        }),
-        makeRelationOption("async-message", "异步消息", "async-message", "navEdge", {
-          defaultLabel: "emitEvent()",
-          recommended: true,
-        }),
-        makeRelationOption("return-message", "返回消息", "return-message", "dashedEdge", {
-          defaultLabel: "result",
-        }),
-        makeRelationOption("create-message", "创建消息 «create»", "sync-message", "dashedEdge", {
-          defaultLabel: "«create»",
-          stereotype: "create",
-        }),
       ]);
 
     case "communication":
@@ -1206,33 +1412,6 @@ export function getValidRelationsForConnection(params: {
           defaultLabel: "signal()",
         }),
         makeRelationOption("dependency", "时间依赖", "dependency", "dashedEdge"),
-      ]);
-
-    case "entity-relationship":
-      return assignShortcuts([
-        makeRelationOption("er-identifying", "1 : 1..* 识别关系", "er-identifying", "edge", {
-          defaultLabel: "contains",
-          recommended: true,
-        }),
-        makeRelationOption("er-non-identifying", "1 : 0..* 非识别关系", "er-non-identifying", "dashedEdge", {
-          defaultLabel: "ref",
-          recommended: true,
-        }),
-        makeRelationOption("dependency", "外键依赖", "dependency", "dashedEdge", {
-          defaultLabel: "FK",
-        }),
-      ]);
-
-    case "data-flow":
-      return assignShortcuts([
-        makeRelationOption("data-flow", "数据流 (Data Flow)", "data-flow", "edge", {
-          defaultLabel: "数据流",
-          recommended: true,
-        }),
-        makeRelationOption("trace", "追溯 (Trace)", "trace", "dashedEdge", {
-          defaultLabel: "«trace»",
-        }),
-        makeRelationOption("note-link", "注释连接", "note-link", "dashedEdge"),
       ]);
 
     case "requirement": {
@@ -1374,6 +1553,10 @@ const DEFAULT_SIZE_BY_SEMANTIC_KIND: Record<SemanticKind, NodePresentationDefaul
   process: { nodeType: "process", w: 168, h: 82 },
   external_entity: { nodeType: "external-entity", w: 136, h: 60 },
   data_store: { nodeType: "data-store", w: 176, h: 52 },
+  dfd_anchor: { nodeType: "dfd-anchor", w: 42, h: 42 },
+  er_entity: { nodeType: "er-entity", w: 132, h: 52 },
+  er_attribute: { nodeType: "er-attribute", w: 112, h: 46 },
+  er_relationship: { nodeType: "er-relationship", w: 124, h: 66 },
   table: { nodeType: "table", w: 250, h: 145 },
   er_domain: { nodeType: "er-domain", w: 170, h: 86 },
   requirement: { nodeType: "requirement", w: 220, h: 118 },
@@ -1384,11 +1567,12 @@ const DEFAULT_SIZE_BY_SEMANTIC_KIND: Record<SemanticKind, NodePresentationDefaul
 };
 
 /**
- * 根据目标图表类型与语义元素种类推断投影节点的 `node_type` 与合理初始尺寸。
+ * 根据目标图表类型、语义元素种类及实体列定义推断投影节点的 `node_type` 与合理初始尺寸。
  */
 export function inferNodePresentationDefaults(
   diagramKind: DiagramKind,
-  elementKind: SemanticKind
+  elementKind: SemanticKind,
+  element?: Pick<SemanticElement, "columns" | "stereotypes"> | null
 ): NodePresentationDefaults {
   if (
     (diagramKind === "sequence" || diagramKind === "timing") &&
@@ -1407,6 +1591,9 @@ export function inferNodePresentationDefaults(
   }
   if (diagramKind === "communication" && elementKind === "lifeline") {
     return { nodeType: "lifeline", w: 150, h: 76 };
+  }
+  if (elementKind === "er_entity" && (element?.columns?.length ?? 0) > 0) {
+    return { nodeType: "er-table-entity", w: 216, h: 132 };
   }
   return DEFAULT_SIZE_BY_SEMANTIC_KIND[elementKind] ?? { nodeType: "class", w: 200, h: 120 };
 }

@@ -24,11 +24,15 @@ import {
   ReactFlow,
   ReactFlowProvider,
   applyNodeChanges,
+  getSmoothStepPath,
+  getStraightPath,
   useReactFlow,
   type Connection,
+  type ConnectionLineComponentProps,
   type EdgeTypes,
   type NodeChange,
   type NodeTypes,
+  type OnConnectStart,
   type OnNodeDrag,
   type OnReconnect,
   type Viewport,
@@ -51,6 +55,7 @@ import {
   buildProjectExistingElementToDiagramOps,
   buildRemoveNodePresentationOp,
   buildToggleRequirementBindingOp,
+  buildUpsertElementOp,
   getChildDiagramsOfElement,
 } from "../store/workbenchHelpers";
 import type {
@@ -58,10 +63,12 @@ import type {
   DiagramDocument,
   DiagramKind,
   DiagramLevel,
+  ErDisplayMode,
   NodeMoveUpdate,
   NodePresentation,
   ProjectDocument,
   RelationKind,
+  SemanticRelation,
   TraceabilityReport,
   WorkbenchSelection,
 } from "../types/model";
@@ -120,6 +127,289 @@ interface PendingConnectionPicker {
   sourceTitle: string;
   targetTitle: string;
   options: RelationOption[];
+  sequenceY?: number | null;
+}
+
+export interface LifelineActivationSlice {
+  id: string;
+  topOffset: number;
+  height: number;
+  level: number;
+}
+
+/**
+ * 依据当前时序图按 y_offset 升序排列的消息，推导各生命线的执行激活区间与销毁偏移。
+ */
+function computeSequenceLifelineStates(
+  diagram: DiagramDocument,
+  relations: Record<string, SemanticRelation>
+): {
+  activationsByNodeId: Record<string, LifelineActivationSlice[]>;
+  destroyedAtOffsetByNodeId: Record<string, number | null>;
+} {
+  if (diagram.kind !== "sequence") {
+    return { activationsByNodeId: {}, destroyedAtOffsetByNodeId: {} };
+  }
+
+  const nodeById = new Map(diagram.nodes.map((n) => [n.id, n]));
+  const destroyedAtOffsetByNodeId: Record<string, number | null> = {};
+
+  interface SeqMsgItem {
+    edgeId: string;
+    kind: RelationKind;
+    srcId: string;
+    tgtId: string;
+    y: number;
+    isSelf: boolean;
+    isDestroy: boolean;
+    matchedReturnY?: number;
+  }
+
+  const msgs: SeqMsgItem[] = diagram.edges
+    .map((ep, idx): SeqMsgItem | null => {
+      const srcNode = nodeById.get(ep.source_node_id);
+      const tgtNode = nodeById.get(ep.target_node_id);
+      if (!srcNode || !tgtNode) return null;
+      if (ep.kind === "note-link") return null;
+      const srcType = srcNode.node_type.toLowerCase();
+      const tgtType = tgtNode.node_type.toLowerCase();
+      if (
+        srcType === "note" ||
+        srcType === "text" ||
+        tgtType === "note" ||
+        tgtType === "text"
+      ) {
+        return null;
+      }
+
+      const rel = ep.relation_id ? (relations[ep.relation_id] ?? null) : null;
+      const stereo = (rel?.stereotype ?? "").toLowerCase();
+      const labelText = `${ep.label} ${rel?.name ?? ""}`;
+      const isDestroy =
+        stereo === "destroy" ||
+        stereo === "«destroy»" ||
+        labelText.includes("«destroy»");
+
+      const resolvedY =
+        ep.y_offset != null
+          ? ep.y_offset
+          : Math.max(srcNode.y, tgtNode.y) + 64 + idx * 42;
+
+      return {
+        edgeId: ep.id,
+        kind: ep.kind,
+        srcId: ep.source_node_id,
+        tgtId: ep.target_node_id,
+        y: resolvedY,
+        isSelf: ep.source_node_id === ep.target_node_id,
+        isDestroy,
+      } satisfies SeqMsgItem;
+    })
+    .filter((item): item is SeqMsgItem => item !== null)
+    .sort((a, b) => a.y - b.y);
+
+  // 记录销毁消息在目标生命线上的相对偏移
+  for (const msg of msgs) {
+    if (!msg.isDestroy) continue;
+    const tgtNode = nodeById.get(msg.tgtId);
+    if (!tgtNode) continue;
+    const offset = msg.y - tgtNode.y;
+    const prev = destroyedAtOffsetByNodeId[msg.tgtId];
+    destroyedAtOffsetByNodeId[msg.tgtId] =
+      prev == null ? offset : Math.min(prev, offset);
+  }
+
+  // 配对同步调用与对应返回消息（LIFO 就近配对）
+  const openSyncStack: number[] = [];
+  for (let i = 0; i < msgs.length; i += 1) {
+    const cur = msgs[i];
+    if (cur.kind === "sync-message") {
+      openSyncStack.push(i);
+      continue;
+    }
+    if (cur.kind === "return-message") {
+      for (let s = openSyncStack.length - 1; s >= 0; s -= 1) {
+        const openIdx = openSyncStack[s];
+        const openMsg = msgs[openIdx];
+        if (
+          openMsg.srcId === cur.tgtId &&
+          openMsg.tgtId === cur.srcId &&
+          openMsg.y < cur.y
+        ) {
+          openMsg.matchedReturnY = cur.y;
+          openSyncStack.splice(s, 1);
+          break;
+        }
+      }
+    }
+  }
+
+  // 从后向前计算每条调用的子调用包络结束 Y 坐标
+  const computedEndY = new Array<number>(msgs.length).fill(0);
+  for (let i = msgs.length - 1; i >= 0; i -= 1) {
+    const cur = msgs[i];
+    if (cur.kind === "return-message") {
+      computedEndY[i] = cur.y;
+      continue;
+    }
+    if (cur.matchedReturnY != null) {
+      computedEndY[i] = Math.max(cur.y + 28, cur.matchedReturnY);
+      continue;
+    }
+
+    let maxChildEnd = 0;
+    for (let j = i + 1; j < msgs.length; j += 1) {
+      const next = msgs[j];
+      // 若原发起方已发出新的后续调用，或目标生命线被新的外部调用切入，停止当前子调用包络扩展
+      if (!cur.isSelf && next.srcId === cur.srcId && next.y > cur.y) {
+        break;
+      }
+      if (next.kind === "return-message") continue;
+      if (next.srcId === cur.tgtId) {
+        maxChildEnd = Math.max(maxChildEnd, computedEndY[j]);
+      }
+    }
+    computedEndY[i] =
+      maxChildEnd > cur.y
+        ? Math.max(cur.y + 28, maxChildEnd + 10)
+        : cur.y + 28;
+  }
+
+  const rawIntervalsByNode: Record<
+    string,
+    Array<{ id: string; startY: number; endY: number }>
+  > = {};
+  const pushInterval = (nodeId: string, id: string, startY: number, endY: number) => {
+    if (!rawIntervalsByNode[nodeId]) rawIntervalsByNode[nodeId] = [];
+    rawIntervalsByNode[nodeId].push({ id, startY, endY });
+  };
+
+  for (let i = 0; i < msgs.length; i += 1) {
+    const msg = msgs[i];
+    if (msg.kind === "return-message") continue;
+    const startY = msg.y;
+    const endY = computedEndY[i];
+
+    if (msg.isSelf) {
+      pushInterval(msg.tgtId, `${msg.edgeId}-self`, startY, Math.max(startY + 28, endY));
+      continue;
+    }
+
+    // 跨生命线同步/异步调用：目标生命线在 msgY 处进入激活区间
+    const tgtEnd = msg.isDestroy ? Math.min(endY, startY + 24) : endY;
+    pushInterval(msg.tgtId, `${msg.edgeId}-tgt`, startY, Math.max(startY + 24, tgtEnd));
+
+    // 源生命线：若已有覆盖当前 msgY 的外层激活区间则顺延其包络，否则新建激活区间
+    const existingSrc = rawIntervalsByNode[msg.srcId]?.find(
+      (iv) => iv.startY <= startY && iv.endY >= startY
+    );
+    if (existingSrc) {
+      existingSrc.endY = Math.max(existingSrc.endY, endY);
+    } else {
+      pushInterval(msg.srcId, `${msg.edgeId}-src`, startY, Math.max(startY + 28, endY));
+    }
+  }
+
+  // 按嵌套深度分配 level（0 为主干，1+ 为右移阶梯条）并转换为相对生命线顶部的偏移
+  const activationsByNodeId: Record<string, LifelineActivationSlice[]> = {};
+  for (const node of diagram.nodes) {
+    const raw = rawIntervalsByNode[node.id];
+    if (!raw || raw.length === 0) continue;
+
+    raw.sort((a, b) => a.startY - b.startY || b.endY - a.endY);
+    const activeEnds: number[] = [];
+    const destroyOffset = destroyedAtOffsetByNodeId[node.id];
+    const slices: LifelineActivationSlice[] = [];
+
+    for (const iv of raw) {
+      let level = activeEnds.findIndex((end) => end <= iv.startY + 2);
+      if (level < 0) {
+        level = activeEnds.length;
+      }
+      activeEnds[level] = iv.endY;
+
+      const clampedStart = Math.max(node.y + 38, iv.startY);
+      const maxAllowedEnd =
+        destroyOffset != null ? node.y + destroyOffset : iv.endY;
+      const clampedEnd = Math.min(iv.endY, Math.max(clampedStart + 20, maxAllowedEnd));
+
+      slices.push({
+        id: iv.id,
+        topOffset: Math.round(clampedStart - node.y),
+        height: Math.max(20, Math.round(clampedEnd - clampedStart)),
+        level,
+      });
+    }
+
+    activationsByNodeId[node.id] = slices;
+  }
+
+  return { activationsByNodeId, destroyedAtOffsetByNodeId };
+}
+
+/**
+ * 自定义连线拖拽预览：在时序图中始终锁定为 fromY 水平橡皮筋，其余图种沿用正交或直线预览。
+ */
+function SequenceOrDefaultConnectionLine({
+  fromX,
+  fromY,
+  toX,
+  toY,
+  fromPosition,
+  toPosition,
+  diagramKind,
+}: ConnectionLineComponentProps<ModelingFlowNode> & {
+  diagramKind: DiagramKind;
+}) {
+  if (diagramKind === "sequence") {
+    const horizontalPath = `M ${fromX} ${fromY} L ${toX} ${fromY}`;
+    return (
+      <g className="sequence-connection-preview">
+        <path
+          d={horizontalPath}
+          fill="none"
+          stroke="var(--accent)"
+          strokeWidth={1.8}
+          strokeDasharray="6 4"
+        />
+        <circle cx={toX} cy={fromY} r={3.5} fill="var(--accent)" />
+      </g>
+    );
+  }
+
+  const useOrthogonal =
+    diagramKind === "class" ||
+    diagramKind === "entity-relationship" ||
+    diagramKind === "component" ||
+    diagramKind === "deployment";
+
+  const [edgePath] = useOrthogonal
+    ? getSmoothStepPath({
+        sourceX: fromX,
+        sourceY: fromY,
+        sourcePosition: fromPosition,
+        targetX: toX,
+        targetY: toY,
+        targetPosition: toPosition,
+        borderRadius: 6,
+      })
+    : getStraightPath({
+        sourceX: fromX,
+        sourceY: fromY,
+        targetX: toX,
+        targetY: toY,
+      });
+
+  return (
+    <path
+      d={edgePath}
+      fill="none"
+      stroke="var(--accent)"
+      strokeWidth={1.6}
+      strokeDasharray="5 4"
+      className="react-flow__connection-path"
+    />
+  );
 }
 
 function defaultEdgeLabelForKind(kind: RelationKind): string {
@@ -130,6 +420,8 @@ function defaultEdgeLabelForKind(kind: RelationKind): string {
       return "«extend»";
     case "sync-message":
       return "call()";
+    case "async-message":
+      return "emitEvent()";
     case "return-message":
       return "result";
     case "transition":
@@ -177,10 +469,14 @@ function CanvasInner({
   const handledFocusNonceRef = useRef<number | null>(null);
   // 追踪画布指针最新屏幕坐标用于连线关系选择器浮层定位
   const lastPointerPosRef = useRef<{ x: number; y: number }>({ x: 420, y: 280 });
+  // 按下连线起点时记录流坐标系 Y 坐标（用于时序图水平消息高度持久化）
+  const connectStartYRef = useRef<number | null>(null);
+  const briefNoticeTimerRef = useRef<number | null>(null);
 
   const [flowNodes, setFlowNodes] = useState<ModelingFlowNode[]>([]);
   const [flowEdges, setFlowEdges] = useState<ModelingFlowEdge[]>([]);
   const [minimapOpen, setMinimapOpen] = useState(false);
+  const [briefNotice, setBriefNotice] = useState<string | null>(null);
   const [pendingLinkSourceNodeId, setPendingLinkSourceNodeId] = useState<string | null>(
     null
   );
@@ -239,6 +535,25 @@ function CanvasInner({
     setDrillMenu(null);
   }, []);
 
+  const showBriefNotice = useCallback((msg: string) => {
+    setBriefNotice(msg);
+    if (briefNoticeTimerRef.current !== null) {
+      window.clearTimeout(briefNoticeTimerRef.current);
+    }
+    briefNoticeTimerRef.current = window.setTimeout(() => {
+      setBriefNotice(null);
+      briefNoticeTimerRef.current = null;
+    }, 2400);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (briefNoticeTimerRef.current !== null) {
+        window.clearTimeout(briefNoticeTimerRef.current);
+      }
+    };
+  }, []);
+
   const handleDrillDown = useCallback(
     (nodeId: string, childDiagrams: DiagramDocument[]) => {
       if (childDiagrams.length === 1) {
@@ -290,10 +605,172 @@ function CanvasInner({
     [activeDiagram.id, onCommitBatch]
   );
 
+  const sequenceLifelineStates = useMemo(
+    () => computeSequenceLifelineStates(activeDiagram, project.relations),
+    [activeDiagram, project.relations]
+  );
+
+  const handleDragSequenceMessageY = useCallback(
+    (edgeId: string, newYOffset: number) => {
+      const targetEdge = activeDiagram.edges.find((e) => e.id === edgeId);
+      if (!targetEdge) return;
+      const srcNode = activeDiagram.nodes.find(
+        (n) => n.id === targetEdge.source_node_id
+      );
+      const tgtNode = activeDiagram.nodes.find(
+        (n) => n.id === targetEdge.target_node_id
+      );
+      const minFloor = Math.max(
+        60,
+        srcNode ? srcNode.y + 44 : 60,
+        tgtNode ? tgtNode.y + 24 : 60
+      );
+      const nextY = Math.max(minFloor, Math.round(newYOffset));
+      const ops: BatchOp[] = [
+        {
+          op: "update_edge_presentation",
+          diagram_id: activeDiagram.id,
+          edge_id: edgeId,
+          y_offset: nextY,
+        },
+      ];
+
+      for (const node of [srcNode, tgtNode]) {
+        if (!node) continue;
+        if (
+          sequenceLifelineStates.destroyedAtOffsetByNodeId[node.id] == null &&
+          nextY + 72 > node.y + node.h
+        ) {
+          ops.push({
+            op: "update_node_presentation",
+            diagram_id: activeDiagram.id,
+            node_id: node.id,
+            h: Math.round(nextY + 72 - node.y),
+          });
+        }
+      }
+
+      void onCommitBatch("调整时序消息垂直位置", ops);
+    },
+    [
+      activeDiagram.edges,
+      activeDiagram.id,
+      activeDiagram.nodes,
+      onCommitBatch,
+      sequenceLifelineStates.destroyedAtOffsetByNodeId,
+    ]
+  );
+
+  const handleQuickAddMember = useCallback(
+    (
+      elementId: string,
+      kind: "attribute" | "operation" | "pk_column" | "column"
+    ) => {
+      const el = project.elements[elementId];
+      if (!el) return;
+
+      const node = activeDiagram.nodes.find((n) => n.element_id === elementId);
+      if (node) {
+        onSelect({ type: "node", nodeId: node.id, elementId });
+      } else {
+        onSelect({ type: "element", elementId });
+      }
+
+      if (kind === "attribute") {
+        const nextName = `attr${el.attributes.length + 1}`;
+        void onCommitBatch(`为 ${el.name} 快捷添加属性`, [
+          buildUpsertElementOp(el, {
+            attributes: [
+              ...el.attributes,
+              {
+                visibility: "private",
+                name: nextName,
+                data_type: "String",
+                multiplicity: null,
+                default_value: null,
+              },
+            ],
+          }),
+        ]);
+        return;
+      }
+
+      if (kind === "operation") {
+        const nextName = `method${el.operations.length + 1}`;
+        void onCommitBatch(`为 ${el.name} 快捷添加方法`, [
+          buildUpsertElementOp(el, {
+            operations: [
+              ...el.operations,
+              {
+                visibility: "public",
+                name: nextName,
+                params: [],
+                return_type: "void",
+              },
+            ],
+          }),
+        ]);
+        return;
+      }
+
+      if (kind === "pk_column") {
+        const nextName = el.columns.some((c) => c.name === "id")
+          ? `pk_${el.columns.length + 1}`
+          : "id";
+        void onCommitBatch(`为 ${el.name} 添加主键字段`, [
+          buildUpsertElementOp(el, {
+            columns: [
+              ...el.columns,
+              {
+                name: nextName,
+                logical_name: "主键",
+                data_type: "BIGINT",
+                pk: true,
+                fk: false,
+                not_null: true,
+                unique: true,
+                default_value: null,
+              },
+            ],
+          }),
+        ]);
+        return;
+      }
+
+      const nextName = `col_${el.columns.length + 1}`;
+      void onCommitBatch(`为 ${el.name} 添加普通字段`, [
+        buildUpsertElementOp(el, {
+          columns: [
+            ...el.columns,
+            {
+              name: nextName,
+              logical_name: "新字段",
+              data_type: "VARCHAR(64)",
+              pk: false,
+              fk: false,
+              not_null: false,
+              unique: false,
+              default_value: null,
+            },
+          ],
+        }),
+      ]);
+    },
+    [activeDiagram.nodes, onCommitBatch, onSelect, project.elements]
+  );
+
   // 将后端 DiagramDocument 同步为 React Flow 节点与边
   useEffect(() => {
     const selectedNodeId = selection.type === "node" ? selection.nodeId : null;
     const selectedEdgeId = selection.type === "edge" ? selection.edgeId : null;
+
+    const nodeRectById: Record<
+      string,
+      { x: number; y: number; w: number; h: number }
+    > = {};
+    for (const np of activeDiagram.nodes) {
+      nodeRectById[np.id] = { x: np.x, y: np.y, w: np.w, h: np.h };
+    }
 
     const mappedNodes: ModelingFlowNode[] = activeDiagram.nodes.map((np) => {
       const element = np.element_id
@@ -303,6 +780,7 @@ function CanvasInner({
         ? getChildDiagramsOfElement(project, np.element_id)
         : [];
       const isContainer = CONTAINER_NODE_TYPES.has(np.node_type.toLowerCase());
+      const isLifeline = np.node_type.toLowerCase() === "lifeline";
       return {
         id: np.id,
         type: "polymorphic",
@@ -318,9 +796,16 @@ function CanvasInner({
           coverageLens,
           traceRowMap,
           isLinkSource: pendingLinkSourceNodeId === np.id,
+          activations: isLifeline
+            ? (sequenceLifelineStates.activationsByNodeId[np.id] ?? [])
+            : undefined,
+          destroyedAtOffset: isLifeline
+            ? (sequenceLifelineStates.destroyedAtOffsetByNodeId[np.id] ?? null)
+            : undefined,
           onDrillDown: handleDrillDown,
           onDropRequirement: handleDropRequirement,
           onResizeNode: handleResizeNode,
+          onQuickAddMember: handleQuickAddMember,
         },
       };
     });
@@ -329,24 +814,56 @@ function CanvasInner({
     mappedNodes.sort((a, b) => (a.zIndex ?? 5) - (b.zIndex ?? 5));
 
     const nodeIds = new Set(activeDiagram.nodes.map((n) => n.id));
-    const mappedEdges: ModelingFlowEdge[] = activeDiagram.edges
-      .filter((ep) => nodeIds.has(ep.source_node_id) && nodeIds.has(ep.target_node_id))
-      .map((ep) => ({
+    const validEdges = activeDiagram.edges.filter(
+      (ep) => nodeIds.has(ep.source_node_id) && nodeIds.has(ep.target_node_id)
+    );
+
+    // 按无序节点对 {minId, maxId} 分组统计平行多边索引与总数
+    const pairBuckets = new Map<string, string[]>();
+    for (const ep of validEdges) {
+      const pairKey =
+        ep.source_node_id <= ep.target_node_id
+          ? `${ep.source_node_id}::${ep.target_node_id}`
+          : `${ep.target_node_id}::${ep.source_node_id}`;
+      const list = pairBuckets.get(pairKey) ?? [];
+      list.push(ep.id);
+      pairBuckets.set(pairKey, list);
+    }
+
+    const mappedEdges: ModelingFlowEdge[] = validEdges.map((ep) => {
+      const pairKey =
+        ep.source_node_id <= ep.target_node_id
+          ? `${ep.source_node_id}::${ep.target_node_id}`
+          : `${ep.target_node_id}::${ep.source_node_id}`;
+      const bucket = pairBuckets.get(pairKey) ?? [ep.id];
+      const parallelCount = bucket.length;
+      const parallelIndex = Math.max(0, bucket.indexOf(ep.id));
+      return {
         id: ep.id,
         type: "modeling",
         source: ep.source_node_id,
         target: ep.target_node_id,
         sourceHandle: ep.source_handle ?? undefined,
         targetHandle: ep.target_handle ?? undefined,
-        reconnectable: true,
+        reconnectable: selectedEdgeId === ep.id,
         selected: selectedEdgeId === ep.id,
         data: {
           presentation: ep,
           relation: ep.relation_id
             ? (project.relations[ep.relation_id] ?? null)
             : null,
+          diagramKind: activeDiagram.kind,
+          parallelIndex,
+          parallelCount,
+          sourceNodeRect: nodeRectById[ep.source_node_id],
+          targetNodeRect: nodeRectById[ep.target_node_id],
+          onDragSequenceMessageY:
+            activeDiagram.kind === "sequence"
+              ? handleDragSequenceMessageY
+              : undefined,
         },
-      }));
+      };
+    });
 
     setFlowNodes(mappedNodes);
     setFlowEdges(mappedEdges);
@@ -357,9 +874,12 @@ function CanvasInner({
     coverageLens,
     traceRowMap,
     pendingLinkSourceNodeId,
+    sequenceLifelineStates,
     handleDrillDown,
     handleDropRequirement,
     handleResizeNode,
+    handleQuickAddMember,
+    handleDragSequenceMessageY,
   ]);
 
   // 仅在切换图表 ID 时恢复或首次自适应视口，绝不随节点变更重置视角
@@ -462,6 +982,7 @@ function CanvasInner({
       label?: string;
       navigableTarget?: boolean;
       stereotype?: string;
+      sequenceY?: number | null;
     }) => {
       const {
         sourceNodeId,
@@ -472,6 +993,7 @@ function CanvasInner({
         label: customLabel,
         navigableTarget,
         stereotype,
+        sequenceY,
       } = params;
       const srcNode = activeDiagram.nodes.find((n) => n.id === sourceNodeId);
       const tgtNode = activeDiagram.nodes.find((n) => n.id === targetNodeId);
@@ -480,6 +1002,24 @@ function CanvasInner({
       const ops: BatchOp[] = [];
       let relRef: string | null = null;
       const label = customLabel ?? defaultEdgeLabelForKind(kind);
+      const isSequenceMsg =
+        activeDiagram.kind === "sequence" && kind !== "note-link";
+
+      let msgY: number | null = null;
+      if (isSequenceMsg) {
+        const minHeadFloor = Math.max(srcNode.y, tgtNode.y) + 48;
+        const baseY =
+          sequenceY != null
+            ? Math.round(sequenceY)
+            : Math.max(
+                140,
+                activeDiagram.edges.reduce(
+                  (maxY, e) => Math.max(maxY, e.y_offset ?? 0),
+                  0
+                ) + 42
+              );
+        msgY = Math.max(baseY, minHeadFloor);
+      }
 
       if (srcNode.element_id && tgtNode.element_id) {
         relRef = "$rel_new";
@@ -519,18 +1059,63 @@ function CanvasInner({
         source_handle: sourceHandle ?? null,
         target_handle: targetHandle ?? null,
         label,
+        ...(msgY != null ? { y_offset: msgY } : {}),
         style:
-          activeDiagram.kind === "class" ||
-          activeDiagram.kind === "entity-relationship" ||
-          activeDiagram.kind === "component" ||
-          activeDiagram.kind === "deployment"
-            ? "orthogonal"
-            : "straight",
+          kind === "er-link"
+            ? "straight"
+            : activeDiagram.kind === "class" ||
+                activeDiagram.kind === "entity-relationship" ||
+                activeDiagram.kind === "component" ||
+                activeDiagram.kind === "deployment"
+              ? "orthogonal"
+              : "straight",
       });
+
+      // 时序图消息联动：处理 «create» 头框下移与未销毁生命线自动拉长
+      if (isSequenceMsg && msgY != null) {
+        const nodePatchMap = new Map<string, { y?: number; h?: number }>();
+        const isCreateMsg =
+          stereotype === "create" || label.includes("«create»");
+
+        let effectiveTgtY = tgtNode.y;
+        if (isCreateMsg && srcNode.id !== tgtNode.id) {
+          effectiveTgtY = Math.max(30, msgY - 20);
+          nodePatchMap.set(tgtNode.id, { y: effectiveTgtY });
+        }
+
+        for (const node of activeDiagram.nodes) {
+          if (node.node_type.toLowerCase() !== "lifeline") continue;
+          const alreadyDestroyed =
+            sequenceLifelineStates.destroyedAtOffsetByNodeId[node.id] != null;
+          if (alreadyDestroyed) continue;
+          const effY =
+            node.id === tgtNode.id && isCreateMsg ? effectiveTgtY : node.y;
+          if (msgY + 72 > effY + node.h) {
+            const prevPatch = nodePatchMap.get(node.id) ?? {};
+            nodePatchMap.set(node.id, {
+              ...prevPatch,
+              h: Math.round(msgY + 72 - effY),
+            });
+          }
+        }
+
+        for (const [nodeId, patch] of nodePatchMap.entries()) {
+          ops.push({
+            op: "update_node_presentation",
+            diagram_id: activeDiagram.id,
+            node_id: nodeId,
+            ...patch,
+          });
+        }
+      }
 
       await onCommitBatch(`创建连线 (${kind})`, ops);
     },
-    [activeDiagram, onCommitBatch]
+    [
+      activeDiagram,
+      onCommitBatch,
+      sequenceLifelineStates.destroyedAtOffsetByNodeId,
+    ]
   );
 
   const openRelationPickerForNodes = useCallback(
@@ -541,6 +1126,7 @@ function CanvasInner({
       targetHandle?: string | null;
       clientX?: number;
       clientY?: number;
+      sequenceY?: number | null;
     }) => {
       const sourceNode =
         activeDiagram.nodes.find((n) => n.id === params.sourceNodeId) ?? null;
@@ -562,7 +1148,54 @@ function CanvasInner({
         targetElement,
         targetNode,
       });
-      if (options.length === 0) return;
+      if (options.length === 0) {
+        showBriefNotice("当前图元之间不支持直接建立语义连线");
+        return;
+      }
+
+      const srcNt = sourceNode.node_type.toLowerCase();
+      const tgtNt = targetNode.node_type.toLowerCase();
+      const hasNoteOrText =
+        sourceElement?.kind === "note" ||
+        sourceElement?.kind === "text" ||
+        targetElement?.kind === "note" ||
+        targetElement?.kind === "text" ||
+        srcNt === "note" ||
+        srcNt === "text" ||
+        tgtNt === "note" ||
+        tgtNt === "text";
+
+      const isErAttrEndpoint =
+        activeDiagram.kind === "entity-relationship" &&
+        !hasNoteOrText &&
+        (sourceElement?.kind === "er_attribute" ||
+          targetElement?.kind === "er_attribute" ||
+          srcNt.includes("er-attribute") ||
+          srcNt.includes("er_attribute") ||
+          tgtNt.includes("er-attribute") ||
+          tgtNt.includes("er_attribute"));
+
+      // ER 图中若有一端为概念属性椭圆（er_attribute），合法关系唯一为 er-link，直接一步建线免弹窗
+      if (
+        activeDiagram.kind === "entity-relationship" &&
+        !hasNoteOrText &&
+        (isErAttrEndpoint ||
+          (options.length === 1 && options[0].kind === "er-link"))
+      ) {
+        const erOpt = options.find((o) => o.kind === "er-link");
+        void createEdgeBetweenNodes({
+          sourceNodeId: params.sourceNodeId,
+          targetNodeId: params.targetNodeId,
+          sourceHandle: params.sourceHandle,
+          targetHandle: params.targetHandle,
+          kind: "er-link",
+          label: erOpt?.defaultLabel ?? "",
+          navigableTarget: erOpt?.navigableTarget,
+          stereotype: erOpt?.stereotype,
+          sequenceY: params.sequenceY,
+        });
+        return;
+      }
 
       const rawX = params.clientX ?? lastPointerPosRef.current.x;
       const rawY = params.clientY ?? lastPointerPosRef.current.y;
@@ -579,15 +1212,64 @@ function CanvasInner({
         sourceTitle: sourceElement?.name ?? sourceNode.custom_title ?? "源图元",
         targetTitle: targetElement?.name ?? targetNode.custom_title ?? "目标图元",
         options,
+        sequenceY: params.sequenceY ?? null,
       });
     },
-    [activeDiagram.kind, activeDiagram.nodes, project.elements]
+    [
+      activeDiagram.kind,
+      activeDiagram.nodes,
+      createEdgeBetweenNodes,
+      project.elements,
+      showBriefNotice,
+    ]
+  );
+
+  const handleConnectStart: OnConnectStart = useCallback(
+    (ev) => {
+      const clientX =
+        "touches" in ev
+          ? (ev.touches[0]?.clientX ?? lastPointerPosRef.current.x)
+          : ev.clientX;
+      const clientY =
+        "touches" in ev
+          ? (ev.touches[0]?.clientY ?? lastPointerPosRef.current.y)
+          : ev.clientY;
+      const flowPos = screenToFlowPosition({ x: clientX, y: clientY });
+      connectStartYRef.current = flowPos.y;
+    },
+    [screenToFlowPosition]
   );
 
   const handleConnect = useCallback(
     (conn: Connection) => {
       if (!conn.source || !conn.target) return;
+      const capturedY = connectStartYRef.current;
+      connectStartYRef.current = null;
+
       if (activeTool?.mode === "edge" && activeTool.edgeKind) {
+        if (activeTool.edgeKind !== "note-link") {
+          const sourceNode =
+            activeDiagram.nodes.find((n) => n.id === conn.source) ?? null;
+          const targetNode =
+            activeDiagram.nodes.find((n) => n.id === conn.target) ?? null;
+          const sourceElement = sourceNode?.element_id
+            ? (project.elements[sourceNode.element_id] ?? null)
+            : null;
+          const targetElement = targetNode?.element_id
+            ? (project.elements[targetNode.element_id] ?? null)
+            : null;
+          const validOpts = getValidRelationsForConnection({
+            diagramKind: activeDiagram.kind,
+            sourceElement,
+            sourceNode,
+            targetElement,
+            targetNode,
+          });
+          if (validOpts.length === 0) {
+            showBriefNotice("当前图元之间不支持直接建立语义连线");
+            return;
+          }
+        }
         void createEdgeBetweenNodes({
           sourceNodeId: conn.source,
           targetNodeId: conn.target,
@@ -597,6 +1279,7 @@ function CanvasInner({
           label: activeTool.defaultEdgeLabel,
           navigableTarget: activeTool.navigableTarget,
           stereotype: activeTool.stereotype,
+          sequenceY: capturedY,
         });
         return;
       }
@@ -606,9 +1289,18 @@ function CanvasInner({
         targetNodeId: conn.target,
         sourceHandle: conn.sourceHandle,
         targetHandle: conn.targetHandle,
+        sequenceY: capturedY,
       });
     },
-    [activeTool, createEdgeBetweenNodes, openRelationPickerForNodes]
+    [
+      activeDiagram.kind,
+      activeDiagram.nodes,
+      activeTool,
+      createEdgeBetweenNodes,
+      openRelationPickerForNodes,
+      project.elements,
+      showBriefNotice,
+    ]
   );
 
   const handleReconnect: OnReconnect<ModelingFlowEdge> = useCallback(
@@ -676,14 +1368,18 @@ function CanvasInner({
         const baseName =
           tool.semanticKind === "table"
             ? `t_entity_${seqHint}`
-            : tool.semanticKind === "class" ||
-                tool.semanticKind === "interface" ||
-                tool.semanticKind === "service" ||
-                tool.semanticKind === "enum" ||
-                tool.semanticKind === "component" ||
-                tool.semanticKind === "node"
-              ? `${tool.defaultName ?? "Element"}${seqHint}`
-              : tool.defaultName ?? tool.label;
+            : tool.semanticKind === "er_entity" ||
+                tool.semanticKind === "er_attribute" ||
+                tool.semanticKind === "er_relationship"
+              ? `${tool.defaultName ?? tool.label}${seqHint}`
+              : tool.semanticKind === "class" ||
+                  tool.semanticKind === "interface" ||
+                  tool.semanticKind === "service" ||
+                  tool.semanticKind === "enum" ||
+                  tool.semanticKind === "component" ||
+                  tool.semanticKind === "node"
+                ? `${tool.defaultName ?? "Element"}${seqHint}`
+                : tool.defaultName ?? tool.label;
 
         ops.push({
           op: "upsert_element",
@@ -691,7 +1387,11 @@ function CanvasInner({
           kind: tool.semanticKind,
           name: baseName,
           logical_name:
-            tool.semanticKind === "table" ? "新建数据表" : null,
+            tool.semanticKind === "table"
+              ? "新建数据表"
+              : tool.semanticKind === "er_entity"
+                ? baseName
+                : null,
           package_id: pkgId,
           code:
             tool.semanticKind === "process"
@@ -812,6 +1512,29 @@ function CanvasInner({
         }
         const srcId = pendingLinkSourceNodeId;
         setPendingLinkSourceNodeId(null);
+        if (activeTool.edgeKind !== "note-link") {
+          const sourceNode =
+            activeDiagram.nodes.find((n) => n.id === srcId) ?? null;
+          const targetNode =
+            activeDiagram.nodes.find((n) => n.id === node.id) ?? null;
+          const sourceElement = sourceNode?.element_id
+            ? (project.elements[sourceNode.element_id] ?? null)
+            : null;
+          const targetElement = targetNode?.element_id
+            ? (project.elements[targetNode.element_id] ?? null)
+            : null;
+          const validOpts = getValidRelationsForConnection({
+            diagramKind: activeDiagram.kind,
+            sourceElement,
+            sourceNode,
+            targetElement,
+            targetNode,
+          });
+          if (validOpts.length === 0) {
+            showBriefNotice("当前图元之间不支持直接建立语义连线");
+            return;
+          }
+        }
         void createEdgeBetweenNodes({
           sourceNodeId: srcId,
           targetNodeId: node.id,
@@ -843,6 +1566,8 @@ function CanvasInner({
       });
     },
     [
+      activeDiagram.kind,
+      activeDiagram.nodes,
       activeTool,
       closeAllFloatingMenus,
       createEdgeBetweenNodes,
@@ -850,6 +1575,8 @@ function CanvasInner({
       onSelect,
       openRelationPickerForNodes,
       pendingLinkSourceNodeId,
+      project.elements,
+      showBriefNotice,
     ]
   );
 
@@ -1055,6 +1782,16 @@ function CanvasInner({
     setEdgeLabelEdit(null);
     void onCommitBatch("修改连线标签", ops);
   }, [activeDiagram.edges, activeDiagram.id, edgeLabelEdit, onCommitBatch, project.relations]);
+
+  const connectionLineComponent = useCallback(
+    (props: ConnectionLineComponentProps<ModelingFlowNode>) => (
+      <SequenceOrDefaultConnectionLine
+        {...props}
+        diagramKind={activeDiagram.kind}
+      />
+    ),
+    [activeDiagram.kind]
+  );
 
   return (
     <div
@@ -1310,6 +2047,47 @@ function CanvasInner({
         </div>
       )}
 
+      {/* 顶部 ER 视图模式切换胶囊（概念 ER / 逻辑 ER / 物理 ER / 双名） */}
+      {activeDiagram.kind === "entity-relationship" && (
+        <div className="er-mode-capsule" title="切换 ER 图表示法与命名模式">
+          {(
+            [
+              ["conceptual", "概念 ER (实体-属性-联系)"],
+              ["logical", "逻辑 ER (IE)"],
+              ["physical", "物理 ER"],
+              ["both", "双名"],
+            ] as Array<[ErDisplayMode, string]>
+          ).map(([mode, label]) => (
+            <button
+              key={mode}
+              type="button"
+              disabled={busy}
+              className={`er-mode-btn${
+                activeDiagram.er_display_mode === mode ? " active" : ""
+              }`}
+              onClick={() =>
+                void onCommitBatch(`切换 ER 显示模式为 ${label}`, [
+                  {
+                    op: "update_diagram",
+                    id: activeDiagram.id,
+                    er_display_mode: mode,
+                  },
+                ])
+              }
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* 顶部轻量操作拦截提示栏 */}
+      {briefNotice && (
+        <div className="place-banner brief-notice">
+          <span>{briefNotice}</span>
+        </div>
+      )}
+
       {/* 放置 / 连线工具提示条 */}
       {activeTool && (
         <div className="place-banner">
@@ -1332,9 +2110,11 @@ function CanvasInner({
         nodeTypes={nodeTypes}
         edgeTypes={edgeTypes}
         connectionMode={ConnectionMode.Loose}
-        edgesReconnectable
+        connectionLineComponent={connectionLineComponent}
+        edgesReconnectable={false}
         onNodesChange={onNodesChange}
         onNodeDragStop={handleNodeDragStop}
+        onConnectStart={handleConnectStart}
         onConnect={handleConnect}
         onReconnect={handleReconnect}
         onPaneClick={handlePaneClick}
@@ -1391,6 +2171,7 @@ function CanvasInner({
               label: option.defaultLabel,
               navigableTarget: option.navigableTarget,
               stereotype: option.stereotype,
+              sequenceY: pending.sequenceY,
             });
           }}
           onCancel={() => setPendingConnectionPicker(null)}
@@ -1892,10 +2673,19 @@ type DiagramCategoryFilter =
   | "requirement_mind";
 
 const CATEGORY_TABS: Array<{ key: DiagramCategoryFilter; label: string }> = [
-  { key: "all", label: "全部 15 种" },
-  { key: "uml", label: "UML 建模 (10)" },
-  { key: "data_flow", label: "ER / DFD (2)" },
-  { key: "requirement_mind", label: "需求 / 导图 / 矩阵 (3)" },
+  { key: "all", label: `全部 ${ALL_DIAGRAM_KINDS.length} 种` },
+  {
+    key: "uml",
+    label: `UML 建模 (${ALL_DIAGRAM_KINDS.filter((k) => k.category === "uml").length})`,
+  },
+  {
+    key: "data_flow",
+    label: `ER / DFD (${ALL_DIAGRAM_KINDS.filter((k) => k.category === "data_flow").length})`,
+  },
+  {
+    key: "requirement_mind",
+    label: `需求 / 导图 / 矩阵 (${ALL_DIAGRAM_KINDS.filter((k) => k.category === "requirement_mind").length})`,
+  },
 ];
 
 export function DiagramTabsBar({
@@ -2002,7 +2792,7 @@ export function DiagramTabsBar({
             onClick={(ev) => ev.stopPropagation()}
           >
             <div className="modal-head">
-              <span>新建建模图表（全 15 种专业视图）</span>
+              <span>{`新建建模图表（全 ${ALL_DIAGRAM_KINDS.length} 种专业视图）`}</span>
               <button
                 className="icon-btn"
                 onClick={() => setNewOpen(false)}

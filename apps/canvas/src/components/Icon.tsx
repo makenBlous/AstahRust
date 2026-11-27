@@ -57,7 +57,14 @@ export type IconName =
   | "topic"
   | "text"
   | "navEdge"
-  | "selfLoop";
+  | "selfLoop"
+  | "erEntity"
+  | "erWeakEntity"
+  | "erAttribute"
+  | "erPkAttribute"
+  | "erRelationship"
+  | "flowchart"
+  | "dfdAnchor";
 
 const ICON_PATHS: Record<IconName, string> = {
   brand:
@@ -146,10 +153,24 @@ const ICON_PATHS: Record<IconName, string> = {
   navEdge: '<path d="M4 12h15M14 7l5 5-5 5"></path>',
   selfLoop:
     '<path d="M8 17H6a3 3 0 0 1-3-3V8a3 3 0 0 1 3-3h9a3 3 0 0 1 3 3v4"></path><path d="m15 9 3 3 3-3"></path>',
+  erEntity:
+    '<rect x="3" y="6" width="18" height="12" rx="1"></rect>',
+  erWeakEntity:
+    '<rect x="2.5" y="5.5" width="19" height="13" rx="1"></rect><rect x="5.5" y="8.5" width="13" height="7" rx="0.5"></rect>',
+  erAttribute:
+    '<ellipse cx="12" cy="12" rx="9" ry="5.5"></ellipse>',
+  erPkAttribute:
+    '<ellipse cx="12" cy="12" rx="9" ry="5.5"></ellipse><path d="M8 13.5h8"></path>',
+  erRelationship:
+    '<path d="M12 4l9 8-9 8-9-8z"></path>',
+  flowchart:
+    '<rect x="3" y="3" width="8" height="6" rx="1"></rect><path d="M12 12l5 4.5-5 4.5-5-4.5z"></path><path d="M7 9v2h5v1"></path><path d="M17 16.5h4"></path>',
+  dfdAnchor:
+    '<circle cx="12" cy="12" r="7"></circle><circle cx="12" cy="12" r="2.5" fill="currentColor"></circle><path d="M12 2v3M12 19v3M2 12h3M19 12h3"></path>',
 };
 
 /**
- * 完整覆盖全部 36 种 SemanticKind 的图标映射函数。
+ * 完整覆盖全部 40 种 SemanticKind 的图标映射函数。
  */
 export function iconNameForSemanticKind(kind: SemanticKind): IconName {
   switch (kind) {
@@ -205,6 +226,14 @@ export function iconNameForSemanticKind(kind: SemanticKind): IconName {
       return "state";
     case "data_store":
       return "store";
+    case "dfd_anchor":
+      return "dfdAnchor";
+    case "er_entity":
+      return "erEntity";
+    case "er_attribute":
+      return "erAttribute";
+    case "er_relationship":
+      return "erRelationship";
     case "table":
       return "table";
     case "requirement":

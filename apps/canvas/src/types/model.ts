@@ -91,6 +91,10 @@ export type SemanticKind =
   | "process"
   | "external_entity"
   | "data_store"
+  | "dfd_anchor"
+  | "er_entity"
+  | "er_attribute"
+  | "er_relationship"
   | "table"
   | "er_domain"
   | "requirement"
@@ -225,6 +229,9 @@ export type RelationKind =
   | "data-flow"
   | "er-identifying"
   | "er-non-identifying"
+  | "er-link"
+  | "er-many-to-many"
+  | "er-subtype"
   | "derive"
   | "satisfy"
   | "verify"
@@ -266,13 +273,14 @@ export type DiagramKind =
   | "requirement"
   | "mind-map"
   | "data-flow"
+  | "flowchart"
   | "entity-relationship"
   | "timing"
   | "matrix";
 
 export type DiagramLevel = "L0" | "L1" | "L2";
 
-export type ErDisplayMode = "logical" | "physical" | "both";
+export type ErDisplayMode = "conceptual" | "logical" | "physical" | "both";
 
 export type EdgeRouteStyle = "straight" | "orthogonal";
 
