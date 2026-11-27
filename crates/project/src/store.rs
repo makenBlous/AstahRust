@@ -1,206 +1,206 @@
-use std::fs;
-use std::path::Path;
+//! 项目工程文件原子存储与跨进程排他锁管理。
+//!
+//! 严格校验 `schema_version = 2` 与全量领域引用不变量，通过同目录 `.lock` 文件锁、
+//! 临时文件写入、`sync_all()` 与原子 `rename` 保障多进程协同写入安全，并返回 SHA-256 指纹。
 
-use astahrust_model::{DiagramFile, DiagramKind, EdgeFile, NodeFile, ProjectFile};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::ProjectError;
+use astahrust_model::{ProjectDocument, SCHEMA_VERSION};
+use sha2::{Digest, Sha256};
 
-pub fn create_project(path: &Path, name: &str) -> Result<ProjectFile, ProjectError> {
-    let project = ProjectFile::new(name);
-    save_project(path, &project)?;
-    Ok(project)
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// 项目工程存储、解析、事务与规则校验统一错误类型。
+#[derive(Debug, thiserror::Error)]
+pub enum ProjectError {
+    #[error("IO 错误: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("JSON 序列化/反序列化错误: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("不支持的项目 Schema 版本 {0}（当前仅支持 schema_version = 2）")]
+    InvalidSchema(u32),
+    #[error("领域引用不变量校验失败: {}", .0.join("; "))]
+    InvariantViolation(Vec<String>),
+    #[error("DOCX 文档解析失败: {0}")]
+    DocxError(String),
+    #[error("未找到目标资源: {0}")]
+    NotFound(String),
+    #[error("批处理事务执行失败: {0}")]
+    BatchError(String),
 }
 
-pub fn load_project(path: &Path) -> Result<ProjectFile, ProjectError> {
-    let text = fs::read_to_string(path).map_err(|err| ProjectError {
-        message: format!("failed to read {}: {err}", path.display()),
-    })?;
-    serde_json::from_str(&text).map_err(|err| ProjectError {
-        message: format!("invalid project file: {err}"),
-    })
+/// 跨进程排他文件锁守卫（Drop 时自动释放底层系统文件锁）。
+pub(crate) struct ProjectLockGuard {
+    _file: File,
 }
 
-pub fn save_project(path: &Path, project: &ProjectFile) -> Result<(), ProjectError> {
+/// 为指定项目路径获取同目录 `<filename>.lock` 的跨进程排他锁。
+pub(crate) fn acquire_project_lock(path: &Path) -> Result<ProjectLockGuard, ProjectError> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|err| ProjectError {
-            message: format!("failed to create {}: {err}", parent.display()),
-        })?;
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
     }
-    let text = serde_json::to_string_pretty(project).map_err(|err| ProjectError {
-        message: format!("failed to encode project: {err}"),
-    })?;
-    fs::write(path, text).map_err(|err| ProjectError {
-        message: format!("failed to write {}: {err}", path.display()),
-    })
+    let lock_path = lock_file_path(path);
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(lock_path)?;
+    file.lock()?;
+    Ok(ProjectLockGuard { _file: file })
 }
 
-pub fn add_diagram(project: &mut ProjectFile, kind: &str, name: &str) -> Result<String, ProjectError> {
-    if DiagramKind::parse(kind).is_none() {
-        return Err(ProjectError {
-            message: format!("unknown diagram kind {kind}"),
-        });
+fn lock_file_path(path: &Path) -> PathBuf {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("project.json");
+    let lock_name = format!("{file_name}.lock");
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(lock_name),
+        _ => PathBuf::from(lock_name),
     }
-    let id = next_id("diagram", project.diagrams.len());
-    project.diagrams.push(DiagramFile {
-        id: id.clone(),
-        kind: kind.to_string(),
-        name: name.to_string(),
-        nodes: Vec::new(),
-        edges: Vec::new(),
-    });
-    Ok(id)
 }
 
-pub fn add_node(
-    project: &mut ProjectFile,
-    diagram_id: &str,
+/// 创建一个新的 V2 空项目文档并原子落盘。
+pub fn create_project(
+    path: &Path,
     name: &str,
-    semantic: &str,
-    x: f64,
-    y: f64,
+    description: &str,
+) -> Result<ProjectDocument, ProjectError> {
+    let mut doc = ProjectDocument::new("", name, description);
+    doc.id = doc.allocate_id("proj");
+    save_project_atomic(path, &doc)?;
+    Ok(doc)
+}
+
+/// 加载并校验项目文件（强制校验 `schema_version == 2` 与全量不变量）。
+pub fn load_project(path: &Path) -> Result<ProjectDocument, ProjectError> {
+    let _lock = acquire_project_lock(path)?;
+    load_project_unlocked(path)
+}
+
+/// 在已持锁状态下加载并校验项目文件。
+pub(crate) fn load_project_unlocked(path: &Path) -> Result<ProjectDocument, ProjectError> {
+    let text = fs::read_to_string(path)?;
+    let raw: serde_json::Value = serde_json::from_str(&text)?;
+    if let Some(ver) = raw.get("schema_version").and_then(|v| v.as_u64()) {
+        if ver != u64::from(SCHEMA_VERSION) {
+            return Err(ProjectError::InvalidSchema(ver as u32));
+        }
+    } else {
+        return Err(ProjectError::InvalidSchema(0));
+    }
+
+    let doc: ProjectDocument = serde_json::from_value(raw)?;
+    if doc.schema_version != SCHEMA_VERSION {
+        return Err(ProjectError::InvalidSchema(doc.schema_version));
+    }
+    doc.validate_invariants()
+        .map_err(ProjectError::InvariantViolation)?;
+    Ok(doc)
+}
+
+/// 原子保存项目文档到磁盘并返回写入内容的 SHA-256 十六进制指纹。
+///
+/// 流程：获取跨进程排他锁 -> 校验领域不变量 -> 写入同目录临时文件 -> `sync_all()` -> 原子 `rename`。
+pub fn save_project_atomic(path: &Path, doc: &ProjectDocument) -> Result<String, ProjectError> {
+    let _lock = acquire_project_lock(path)?;
+    save_project_atomic_unlocked(path, doc)
+}
+
+/// 在已持锁状态下执行不变量校验与原子写盘。
+pub(crate) fn save_project_atomic_unlocked(
+    path: &Path,
+    doc: &ProjectDocument,
 ) -> Result<String, ProjectError> {
-    let diagram = diagram_mut(project, diagram_id)?;
-    let id = next_id("node", diagram.nodes.len());
-    diagram.nodes.push(NodeFile {
-        id: id.clone(),
-        name: name.to_string(),
-        semantic: semantic.to_string(),
-        x,
-        y,
-    });
-    Ok(id)
-}
-
-pub fn add_edge(
-    project: &mut ProjectFile,
-    diagram_id: &str,
-    source: &str,
-    target: &str,
-    label: &str,
-) -> Result<String, ProjectError> {
-    let diagram = diagram_mut(project, diagram_id)?;
-    if !diagram.nodes.iter().any(|node| node.id == source) || !diagram.nodes.iter().any(|node| node.id == target) {
-        return Err(ProjectError {
-            message: "edge endpoints must be nodes on the diagram".to_string(),
-        });
+    if doc.schema_version != SCHEMA_VERSION {
+        return Err(ProjectError::InvalidSchema(doc.schema_version));
     }
-    let id = next_id("edge", diagram.edges.len());
-    diagram.edges.push(EdgeFile {
-        id: id.clone(),
-        source: source.to_string(),
-        target: target.to_string(),
-        label: label.to_string(),
-    });
-    Ok(id)
-}
+    doc.validate_invariants()
+        .map_err(ProjectError::InvariantViolation)?;
 
-pub fn set_label(
-    project: &mut ProjectFile,
-    diagram_id: &str,
-    element_id: &str,
-    kind: &str,
-    label: &str,
-) -> Result<(), ProjectError> {
-    let diagram = diagram_mut(project, diagram_id)?;
-    match kind {
-        "node" => {
-            let node = diagram.nodes.iter_mut().find(|node| node.id == element_id).ok_or_else(|| ProjectError {
-                message: format!("missing node {element_id}"),
-            })?;
-            node.name = label.to_string();
-        }
-        "edge" => {
-            let edge = diagram.edges.iter_mut().find(|edge| edge.id == element_id).ok_or_else(|| ProjectError {
-                message: format!("missing edge {element_id}"),
-            })?;
-            edge.label = label.to_string();
-        }
-        other => {
-            return Err(ProjectError {
-                message: format!("unknown element kind {other}"),
-            });
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
         }
     }
-    Ok(())
-}
 
-pub fn delete_diagram(project: &mut ProjectFile, diagram_id: &str) -> Result<(), ProjectError> {
-    let before = project.diagrams.len();
-    project.diagrams.retain(|diagram| diagram.id != diagram_id);
-    if project.diagrams.len() == before {
-        return Err(ProjectError {
-            message: format!("missing diagram {diagram_id}"),
-        });
+    let bytes = serde_json::to_vec_pretty(doc)?;
+    let sha256 = compute_sha256_hex(&bytes);
+
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("project.json");
+    let tmp_name = format!(".{file_name}.tmp.{}.{seq}", std::process::id());
+    let tmp_path = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    };
+
+    {
+        let mut tmp_file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)?;
+        tmp_file.write_all(&bytes)?;
+        tmp_file.sync_all()?;
     }
-    Ok(())
-}
 
-pub fn delete_element(
-    project: &mut ProjectFile,
-    diagram_id: &str,
-    element_id: &str,
-    kind: &str,
-) -> Result<(), ProjectError> {
-    let diagram = diagram_mut(project, diagram_id)?;
-    match kind {
-        "node" => {
-            let before = diagram.nodes.len();
-            diagram.nodes.retain(|node| node.id != element_id);
-            if diagram.nodes.len() == before {
-                return Err(ProjectError {
-                    message: format!("missing node {element_id}"),
-                });
-            }
-            diagram.edges.retain(|edge| edge.source != element_id && edge.target != element_id);
-        }
-        "edge" => {
-            let before = diagram.edges.len();
-            diagram.edges.retain(|edge| edge.id != element_id);
-            if diagram.edges.len() == before {
-                return Err(ProjectError {
-                    message: format!("missing edge {element_id}"),
-                });
-            }
-        }
-        other => {
-            return Err(ProjectError {
-                message: format!("unknown element kind {other}"),
-            });
-        }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ProjectError::Io(err));
     }
-    Ok(())
+
+    Ok(sha256)
 }
 
-pub fn layout_diagram(project: &mut ProjectFile, diagram_id: &str) -> Result<(), ProjectError> {
-    let diagram = diagram_mut(project, diagram_id)?;
-    for (index, node) in diagram.nodes.iter_mut().enumerate() {
-        node.x = (index % 4) as f64 * 220.0;
-        node.y = (index / 4) as f64 * 140.0;
+/// 计算字节切片的小写 SHA-256 十六进制摘要。
+pub(crate) fn compute_sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
     }
-    Ok(())
+    out
 }
 
-fn diagram_mut<'a>(project: &'a mut ProjectFile, diagram_id: &str) -> Result<&'a mut DiagramFile, ProjectError> {
-    project.diagrams.iter_mut().find(|diagram| diagram.id == diagram_id).ok_or_else(|| ProjectError {
-        message: format!("missing diagram {diagram_id}"),
-    })
+/// 生成当前 UTC 时间的简易 ISO-8601 字符串（仅依赖标准库）。
+pub(crate) fn current_utc_timestamp() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format_unix_secs_iso(secs)
 }
 
-fn next_id(prefix: &str, len: usize) -> String {
-    format!("{prefix}-{}", len + 1)
-}
+fn format_unix_secs_iso(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+    // Howard Hinnant civil-from-days 算法
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
 
-    #[test]
-    fn delete_diagram_removes_only_that_diagram() {
-        let mut project = ProjectFile::new("p");
-        let kept = add_diagram(&mut project, "use-case", "Checkout").unwrap();
-        let removed = add_diagram(&mut project, "class", "Order").unwrap();
-        delete_diagram(&mut project, &removed).unwrap();
-        assert_eq!(project.diagrams.len(), 1);
-        assert_eq!(project.diagrams[0].id, kept);
-    }
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
 }

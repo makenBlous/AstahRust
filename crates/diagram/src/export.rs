@@ -1,0 +1,1672 @@
+//! 矢量 SVG 与标准 Mermaid 文本导出模块。
+//!
+//! - [`export_svg`]：生成完整自包含、具备工程纸面底色、标准 `<marker>` 箭头与 IE Crow's Foot
+//!   基数端点、支持全部 UML / ER / DFD / 时序图 / 用例图 / 状态机图元精细绘制及 XML 安全转义的矢量图；
+//! - [`export_mermaid`]：按 [`DiagramKind`] 输出标准 Mermaid 文本（`classDiagram`、`sequenceDiagram`、
+//!   `stateDiagram-v2`、`erDiagram` 与 `flowchart TD`）。
+
+use crate::layout::{
+    is_container_node, node_display_title, resolve_node_kind, visibility_symbol,
+};
+use astahrust_model::{
+    DiagramDocument, DiagramKind, EdgePresentation, ErCardinality, ErDisplayMode,
+    NodePresentation, Point2D, ProjectDocument, RelationKind, SemanticElement, SemanticKind,
+    SemanticRelation, Visibility,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+/// XML 特殊字符安全转义，防止 `&` / `<` / `>` / 引号破坏 SVG 结构。
+fn escape_xml(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// 生成自包含的工程矢量 `<svg>` 文档。
+pub fn export_svg(doc: &ProjectDocument, diagram_id: &str) -> Result<String, String> {
+    let diag = doc
+        .diagrams
+        .get(diagram_id)
+        .ok_or_else(|| format!("Diagram not found: `{diagram_id}`"))?;
+
+    let (min_x, min_y, width, height) = compute_svg_viewbox(diag);
+    let mut svg = String::with_capacity(8192);
+
+    let _ = writeln!(
+        svg,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{min_x:.1} {min_y:.1} {width:.1} {height:.1}" width="{width:.0}" height="{height:.0}" font-family="Inter, 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif">"#
+    );
+
+    append_svg_defs(&mut svg);
+
+    // 浅色工程纸面底色与细网格
+    let _ = writeln!(
+        svg,
+        r##"  <rect x="{min_x:.1}" y="{min_y:.1}" width="{width:.1}" height="{height:.1}" fill="#FAFBFD"/>"##
+    );
+    let _ = writeln!(
+        svg,
+        r#"  <rect x="{min_x:.1}" y="{min_y:.1}" width="{width:.1}" height="{height:.1}" fill="url(#engineering-grid)"/>"#
+    );
+
+    // Z-order 1: 容器（SystemBoundary / Swimlane）
+    for node in &diag.nodes {
+        let el = node.element_id.as_deref().and_then(|id| doc.elements.get(id));
+        if is_container_node(el, node) {
+            render_container_svg(&mut svg, node, el);
+        }
+    }
+
+    // Z-order 2: 时序图组合片段（CombinedFragment）
+    for node in &diag.nodes {
+        let el = node.element_id.as_deref().and_then(|id| doc.elements.get(id));
+        if matches!(resolve_node_kind(el, node), Some(SemanticKind::CombinedFragment)) {
+            render_combined_fragment_svg(&mut svg, node, el);
+        }
+    }
+
+    // Z-order 3: 普通语义节点
+    for node in &diag.nodes {
+        let el = node.element_id.as_deref().and_then(|id| doc.elements.get(id));
+        if is_container_node(el, node)
+            || matches!(resolve_node_kind(el, node), Some(SemanticKind::CombinedFragment))
+        {
+            continue;
+        }
+        render_node_svg(&mut svg, diag, node, el);
+    }
+
+    // Z-order 4: 关系连线与标签
+    let node_map: BTreeMap<&str, &NodePresentation> =
+        diag.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    for edge in &diag.edges {
+        let rel = edge
+            .relation_id
+            .as_deref()
+            .and_then(|id| doc.relations.get(id));
+        render_edge_svg(&mut svg, diag, edge, rel, &node_map);
+    }
+
+    svg.push_str("</svg>\n");
+    Ok(svg)
+}
+
+fn compute_svg_viewbox(diag: &DiagramDocument) -> (f64, f64, f64, f64) {
+    if diag.nodes.is_empty() {
+        return (0.0, 0.0, 800.0, 520.0);
+    }
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+
+    for n in &diag.nodes {
+        min_x = min_x.min(n.x);
+        min_y = min_y.min(n.y);
+        max_x = max_x.max(n.x + n.w);
+        max_y = max_y.max(n.y + n.h);
+    }
+    for e in &diag.edges {
+        for p in &e.waypoints {
+            min_x = min_x.min(p.x);
+            min_y = min_y.min(p.y);
+            max_x = max_x.max(p.x);
+            max_y = max_y.max(p.y);
+        }
+        if let Some(y) = e.y_offset {
+            min_y = min_y.min(y);
+            max_y = max_y.max(y + 24.0);
+        }
+    }
+
+    let pad = 48.0;
+    let vx = (min_x - pad).floor();
+    let vy = (min_y - pad).floor();
+    let vw = (max_x - min_x + pad * 2.0).max(360.0).ceil();
+    let vh = (max_y - min_y + pad * 2.0).max(260.0).ceil();
+    (vx, vy, vw, vh)
+}
+
+fn append_svg_defs(svg: &mut String) {
+    svg.push_str(
+        r##"  <defs>
+    <pattern id="engineering-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#EDF1F7" stroke-width="0.8"/>
+    </pattern>
+    <marker id="arrow-open" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="10" markerHeight="10" orient="auto-start-reverse">
+      <path d="M 1 2 L 10 6 L 1 10" fill="none" stroke="#334155" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arrow-solid" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="10" markerHeight="10" orient="auto-start-reverse">
+      <path d="M 1 2 L 10 6 L 1 10 Z" fill="#334155" stroke="#334155" stroke-width="1"/>
+    </marker>
+    <marker id="arrow-hollow-triangle" viewBox="0 0 14 14" refX="12" refY="7" markerWidth="12" markerHeight="12" orient="auto-start-reverse">
+      <path d="M 1 2 L 12 7 L 1 12 Z" fill="#FFFFFF" stroke="#334155" stroke-width="1.5" stroke-linejoin="round"/>
+    </marker>
+    <marker id="diamond-filled" viewBox="0 0 16 12" refX="1" refY="6" markerWidth="14" markerHeight="10" orient="auto-start-reverse">
+      <path d="M 1 6 L 8 1.5 L 15 6 L 8 10.5 Z" fill="#334155" stroke="#334155" stroke-width="1.2"/>
+    </marker>
+    <marker id="diamond-hollow" viewBox="0 0 16 12" refX="1" refY="6" markerWidth="14" markerHeight="10" orient="auto-start-reverse">
+      <path d="M 1 6 L 8 1.5 L 15 6 L 8 10.5 Z" fill="#FFFFFF" stroke="#334155" stroke-width="1.4"/>
+    </marker>
+    <marker id="crows-one" viewBox="0 0 16 14" refX="14" refY="7" markerWidth="14" markerHeight="12" orient="auto-start-reverse">
+      <line x1="10" y1="2" x2="10" y2="12" stroke="#334155" stroke-width="1.5"/>
+      <line x1="6" y1="2" x2="6" y2="12" stroke="#334155" stroke-width="1.5"/>
+    </marker>
+    <marker id="crows-zero-one" viewBox="0 0 18 14" refX="16" refY="7" markerWidth="16" markerHeight="12" orient="auto-start-reverse">
+      <circle cx="5" cy="7" r="3" fill="#FFFFFF" stroke="#334155" stroke-width="1.4"/>
+      <line x1="12" y1="2" x2="12" y2="12" stroke="#334155" stroke-width="1.5"/>
+    </marker>
+    <marker id="crows-one-many" viewBox="0 0 18 14" refX="16" refY="7" markerWidth="16" markerHeight="12" orient="auto-start-reverse">
+      <line x1="6" y1="2" x2="6" y2="12" stroke="#334155" stroke-width="1.5"/>
+      <path d="M 16 2 L 8 7 L 16 12 M 8 7 L 16 7" fill="none" stroke="#334155" stroke-width="1.4"/>
+    </marker>
+    <marker id="crows-zero-many" viewBox="0 0 20 14" refX="18" refY="7" markerWidth="18" markerHeight="12" orient="auto-start-reverse">
+      <circle cx="5" cy="7" r="3" fill="#FFFFFF" stroke="#334155" stroke-width="1.4"/>
+      <path d="M 18 2 L 10 7 L 18 12 M 10 7 L 18 7" fill="none" stroke="#334155" stroke-width="1.4"/>
+    </marker>
+  </defs>
+"##
+    );
+}
+
+fn render_container_svg(svg: &mut String, node: &NodePresentation, el: Option<&SemanticElement>) {
+    let title = escape_xml(node_display_title(el, node));
+    let kind = resolve_node_kind(el, node);
+    let is_swimlane = kind == Some(SemanticKind::Swimlane);
+    let stroke_dash = if is_swimlane { "" } else { r#" stroke-dasharray="6,4""# };
+
+    let _ = writeln!(svg, r#"  <g data-node-id="{}">"#, escape_xml(&node.id));
+    let _ = writeln!(
+        svg,
+        r##"    <rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="8" fill="#F1F5F9" fill-opacity="0.45" stroke="#64748B" stroke-width="1.4"{stroke_dash}/>"##,
+        node.x, node.y, node.w, node.h
+    );
+    let _ = writeln!(
+        svg,
+        r##"    <path d="M {:.1} {:.1} H {:.1} V {:.1} H {:.1} Z" fill="#E2E8F0" stroke="#64748B" stroke-width="1"/>"##,
+        node.x,
+        node.y,
+        node.x + node.w,
+        node.y + 30.0,
+        node.x
+    );
+    let _ = writeln!(
+        svg,
+        r##"    <text x="{:.1}" y="{:.1}" font-size="12" font-weight="600" fill="#1E293B">{title}</text>"##,
+        node.x + 12.0,
+        node.y + 19.5
+    );
+    svg.push_str("  </g>\n");
+}
+
+fn render_combined_fragment_svg(
+    svg: &mut String,
+    node: &NodePresentation,
+    el: Option<&SemanticElement>,
+) {
+    let operator = escape_xml(node_display_title(el, node));
+    let guard = node.custom_guard.as_deref().unwrap_or("");
+    let _ = writeln!(svg, r#"  <g data-node-id="{}">"#, escape_xml(&node.id));
+    let _ = writeln!(
+        svg,
+        r##"    <rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" fill="#F8FAFC" fill-opacity="0.4" stroke="#475569" stroke-width="1.3"/>"##,
+        node.x, node.y, node.w, node.h
+    );
+    let tag_w = (operator.len() as f64 * 8.5 + 24.0).clamp(48.0, 120.0);
+    let _ = writeln!(
+        svg,
+        r##"    <polygon points="{:.1},{:.1} {:.1},{:.1} {:.1},{:.1} {:.1},{:.1} {:.1},{:.1}" fill="#E2E8F0" stroke="#475569" stroke-width="1.2"/>"##,
+        node.x,
+        node.y,
+        node.x + tag_w,
+        node.y,
+        node.x + tag_w,
+        node.y + 16.0,
+        node.x + tag_w - 8.0,
+        node.y + 24.0,
+        node.x,
+        node.y + 24.0
+    );
+    let _ = writeln!(
+        svg,
+        r##"    <text x="{:.1}" y="{:.1}" font-size="11.5" font-weight="700" fill="#0F172A">{operator}</text>"##,
+        node.x + 8.0,
+        node.y + 16.0
+    );
+    if !guard.trim().is_empty() {
+        let _ = writeln!(
+            svg,
+            r##"    <text x="{:.1}" y="{:.1}" font-size="11" fill="#334155">[{}]</text>"##,
+            node.x + tag_w + 10.0,
+            node.y + 16.0,
+            escape_xml(guard)
+        );
+    }
+    if let Some(else_cond) = &node.custom_else {
+        if !else_cond.trim().is_empty() {
+            let mid_y = node.y + node.h * 0.52;
+            let _ = writeln!(
+                svg,
+                r##"    <line x1="{:.1}" y1="{mid_y:.1}" x2="{:.1}" y2="{mid_y:.1}" stroke="#64748B" stroke-width="1.2" stroke-dasharray="5,4"/>"##,
+                node.x,
+                node.x + node.w
+            );
+            let _ = writeln!(
+                svg,
+                r##"    <text x="{:.1}" y="{:.1}" font-size="11" fill="#334155">[{}]</text>"##,
+                node.x + 10.0,
+                mid_y + 15.0,
+                escape_xml(else_cond)
+            );
+        }
+    }
+    svg.push_str("  </g>\n");
+}
+
+fn render_node_svg(
+    svg: &mut String,
+    diag: &DiagramDocument,
+    node: &NodePresentation,
+    el: Option<&SemanticElement>,
+) {
+    let resolved = resolve_node_kind(el, node);
+    let _ = writeln!(svg, r#"  <g data-node-id="{}">"#, escape_xml(&node.id));
+
+    match resolved {
+        Some(SemanticKind::InitialNode | SemanticKind::InitialState) => {
+            let cx = node.x + node.w / 2.0;
+            let cy = node.y + node.h / 2.0;
+            let r = (node.w.min(node.h) / 2.0 - 2.0).max(8.0);
+            let _ = writeln!(
+                svg,
+                r##"    <circle cx="{cx:.1}" cy="{cy:.1}" r="{r:.1}" fill="#1E293B"/>"##
+            );
+        }
+        Some(SemanticKind::FinalNode | SemanticKind::FinalState) => {
+            let cx = node.x + node.w / 2.0;
+            let cy = node.y + node.h / 2.0;
+            let r = (node.w.min(node.h) / 2.0 - 2.0).max(10.0);
+            let _ = writeln!(
+                svg,
+                r##"    <circle cx="{cx:.1}" cy="{cy:.1}" r="{r:.1}" fill="#FFFFFF" stroke="#1E293B" stroke-width="2"/>"##
+            );
+            let _ = writeln!(
+                svg,
+                r##"    <circle cx="{cx:.1}" cy="{cy:.1}" r="{:.1}" fill="#1E293B"/>"##,
+                (r - 4.5).max(4.0)
+            );
+        }
+        Some(SemanticKind::ChoiceState | SemanticKind::Decision) => {
+            let cx = node.x + node.w / 2.0;
+            let cy = node.y + node.h / 2.0;
+            let _ = writeln!(
+                svg,
+                r##"    <polygon points="{cx:.1},{:.1} {:.1},{cy:.1} {cx:.1},{:.1} {:.1},{cy:.1}" fill="#FEF3C7" stroke="#B45309" stroke-width="1.5"/>"##,
+                node.y,
+                node.x + node.w,
+                node.y + node.h,
+                node.x
+            );
+            let title = node_display_title(el, node);
+            if resolved == Some(SemanticKind::Decision) && title != node.id && !title.trim().is_empty()
+            {
+                let _ = writeln!(
+                    svg,
+                    r##"    <text x="{cx:.1}" y="{:.1}" text-anchor="middle" font-size="11" fill="#1E293B">{}</text>"##,
+                    cy + 4.0,
+                    escape_xml(title)
+                );
+            }
+        }
+        Some(SemanticKind::ForkJoin) => {
+            let _ = writeln!(
+                svg,
+                r##"    <rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="3" fill="#1E293B"/>"##,
+                node.x, node.y, node.w, node.h
+            );
+        }
+        Some(SemanticKind::Lifeline) => {
+            render_lifeline_svg(svg, node, el);
+        }
+        Some(SemanticKind::Actor) => {
+            if diag.kind == DiagramKind::Sequence {
+                render_lifeline_svg(svg, node, el);
+            } else {
+                render_actor_svg(svg, node, el);
+            }
+        }
+        Some(SemanticKind::UseCase) => {
+            let cx = node.x + node.w / 2.0;
+            let cy = node.y + node.h / 2.0;
+            let _ = writeln!(
+                svg,
+                r##"    <ellipse cx="{cx:.1}" cy="{cy:.1}" rx="{:.1}" ry="{:.1}" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.5"/>"##,
+                node.w / 2.0,
+                node.h / 2.0
+            );
+            let _ = writeln!(
+                svg,
+                r##"    <text x="{cx:.1}" y="{:.1}" text-anchor="middle" font-size="12.5" font-weight="600" fill="#1E293B">{}</text>"##,
+                cy + 4.0,
+                escape_xml(node_display_title(el, node))
+            );
+        }
+        Some(SemanticKind::Table | SemanticKind::ErDomain) => {
+            render_er_table_svg(svg, diag.er_display_mode, node, el);
+        }
+        Some(SemanticKind::State) => {
+            render_state_svg(svg, node, el);
+        }
+        Some(SemanticKind::Process) => {
+            let cx = node.x + node.w / 2.0;
+            let _ = writeln!(
+                svg,
+                r##"    <rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="18" fill="#ECFDF5" stroke="#059669" stroke-width="1.6"/>"##,
+                node.x, node.y, node.w, node.h
+            );
+            if let Some(code) = el.and_then(|e| e.code.as_deref()) {
+                if !code.trim().is_empty() {
+                    let _ = writeln!(
+                        svg,
+                        r##"    <line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="#059669" stroke-width="1"/>"##,
+                        node.x + 8.0,
+                        node.y + 22.0,
+                        node.x + node.w - 8.0,
+                        node.y + 22.0
+                    );
+                    let _ = writeln!(
+                        svg,
+                        r##"    <text x="{cx:.1}" y="{:.1}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#047857">{}</text>"##,
+                        node.y + 15.0,
+                        escape_xml(code)
+                    );
+                }
+            }
+            let _ = writeln!(
+                svg,
+                r##"    <text x="{cx:.1}" y="{:.1}" text-anchor="middle" font-size="12.5" font-weight="600" fill="#064E3B">{}</text>"##,
+                node.y + node.h / 2.0 + 7.0,
+                escape_xml(node_display_title(el, node))
+            );
+        }
+        Some(SemanticKind::ExternalEntity) => {
+            let _ = writeln!(
+                svg,
+                r##"    <rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" fill="#F8FAFC" stroke="#334155" stroke-width="1.6"/>"##,
+                node.x, node.y, node.w, node.h
+            );
+            let _ = writeln!(
+                svg,
+                r##"    <rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" fill="none" stroke="#94A3B8" stroke-width="0.9"/>"##,
+                node.x + 4.0,
+                node.y + 4.0,
+                (node.w - 8.0).max(8.0),
+                (node.h - 8.0).max(8.0)
+            );
+            let _ = writeln!(
+                svg,
+                r##"    <text x="{:.1}" y="{:.1}" text-anchor="middle" font-size="12.5" font-weight="600" fill="#0F172A">{}</text>"##,
+                node.x + node.w / 2.0,
+                node.y + node.h / 2.0 + 4.0,
+                escape_xml(node_display_title(el, node))
+            );
+        }
+        Some(SemanticKind::DataStore) => {
+            let _ = writeln!(
+                svg,
+                r##"    <rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" fill="#F0FDFA" stroke="none"/>"##,
+                node.x, node.y, node.w, node.h
+            );
+            let _ = writeln!(
+                svg,
+                r##"    <path d="M {:.1} {:.1} H {:.1} M {:.1} {:.1} V {:.1} M {:.1} {:.1} H {:.1}" fill="none" stroke="#0F766E" stroke-width="1.6"/>"##,
+                node.x + node.w,
+                node.y,
+                node.x,
+                node.x,
+                node.y,
+                node.y + node.h,
+                node.x,
+                node.y + node.h,
+                node.x + node.w
+            );
+            let _ = writeln!(
+                svg,
+                r##"    <line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="#0F766E" stroke-width="1.3"/>"##,
+                node.x + 24.0,
+                node.y,
+                node.x + 24.0,
+                node.y + node.h
+            );
+            if let Some(code) = el.and_then(|e| e.code.as_deref()) {
+                let _ = writeln!(
+                    svg,
+                    r##"    <text x="{:.1}" y="{:.1}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#0F766E">{}</text>"##,
+                    node.x + 12.0,
+                    node.y + node.h / 2.0 + 4.0,
+                    escape_xml(code)
+                );
+            }
+            let _ = writeln!(
+                svg,
+                r##"    <text x="{:.1}" y="{:.1}" text-anchor="middle" font-size="12.5" font-weight="600" fill="#134E4A">{}</text>"##,
+                node.x + 24.0 + (node.w - 24.0) / 2.0,
+                node.y + node.h / 2.0 + 4.0,
+                escape_xml(node_display_title(el, node))
+            );
+        }
+        Some(SemanticKind::Note) => {
+            let fold = 14.0;
+            let _ = writeln!(
+                svg,
+                r##"    <polygon points="{:.1},{:.1} {:.1},{:.1} {:.1},{:.1} {:.1},{:.1} {:.1},{:.1}" fill="#FEFCE8" stroke="#CA8A04" stroke-width="1.3"/>"##,
+                node.x,
+                node.y,
+                node.x + node.w - fold,
+                node.y,
+                node.x + node.w,
+                node.y + fold,
+                node.x + node.w,
+                node.y + node.h,
+                node.x,
+                node.y + node.h
+            );
+            let _ = writeln!(
+                svg,
+                r##"    <polyline points="{:.1},{:.1} {:.1},{:.1} {:.1},{:.1}" fill="none" stroke="#CA8A04" stroke-width="1.1"/>"##,
+                node.x + node.w - fold,
+                node.y,
+                node.x + node.w - fold,
+                node.y + fold,
+                node.x + node.w,
+                node.y + fold
+            );
+            let content = el
+                .map(|e| {
+                    if e.description.trim().is_empty() {
+                        node_display_title(el, node)
+                    } else {
+                        e.description.as_str()
+                    }
+                })
+                .unwrap_or_else(|| node_display_title(el, node));
+            for (idx, line) in content.lines().take(6).enumerate() {
+                let _ = writeln!(
+                    svg,
+                    r##"    <text x="{:.1}" y="{:.1}" font-size="11.5" fill="#713F12">{}</text>"##,
+                    node.x + 10.0,
+                    node.y + 22.0 + idx as f64 * 17.0,
+                    escape_xml(line)
+                );
+            }
+        }
+        Some(SemanticKind::Action | SemanticKind::MindTopic) => {
+            let fill = if resolved == Some(SemanticKind::MindTopic) {
+                "#EEF2FF"
+            } else {
+                "#F8FAFC"
+            };
+            let stroke = if resolved == Some(SemanticKind::MindTopic) {
+                "#4F46E5"
+            } else {
+                "#334155"
+            };
+            let _ = writeln!(
+                svg,
+                r##"    <rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="14" fill="{fill}" stroke="{stroke}" stroke-width="1.5"/>"##,
+                node.x, node.y, node.w, node.h
+            );
+            let _ = writeln!(
+                svg,
+                r##"    <text x="{:.1}" y="{:.1}" text-anchor="middle" font-size="12.5" font-weight="600" fill="#1E293B">{}</text>"##,
+                node.x + node.w / 2.0,
+                node.y + node.h / 2.0 + 4.0,
+                escape_xml(node_display_title(el, node))
+            );
+        }
+        Some(SemanticKind::Requirement | SemanticKind::TestCase) => {
+            let is_req = resolved == Some(SemanticKind::Requirement);
+            let stroke = if is_req { "#7C3AED" } else { "#0284C7" };
+            let fill = if is_req { "#F5F3FF" } else { "#F0F9FF" };
+            let stereo = if is_req { "<<requirement>>" } else { "<<testCase>>" };
+            let _ = writeln!(
+                svg,
+                r##"    <rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="6" fill="{fill}" stroke="{stroke}" stroke-width="1.5"/>"##,
+                node.x, node.y, node.w, node.h
+            );
+            let _ = writeln!(
+                svg,
+                r##"    <text x="{:.1}" y="{:.1}" text-anchor="middle" font-size="10.5" fill="{stroke}">{}</text>"##,
+                node.x + node.w / 2.0,
+                node.y + 16.0,
+                escape_xml(stereo)
+            );
+            let title = match el.and_then(|e| e.code.as_deref()) {
+                Some(code) if !code.trim().is_empty() => {
+                    format!("{code} {}", node_display_title(el, node))
+                }
+                _ => node_display_title(el, node).to_string(),
+            };
+            let _ = writeln!(
+                svg,
+                r##"    <text x="{:.1}" y="{:.1}" text-anchor="middle" font-size="12" font-weight="600" fill="#1E293B">{}</text>"##,
+                node.x + node.w / 2.0,
+                node.y + 34.0,
+                escape_xml(&title)
+            );
+        }
+        _ => {
+            render_class_like_svg(svg, node, el, resolved);
+        }
+    }
+
+    svg.push_str("  </g>\n");
+}
+
+fn render_lifeline_svg(svg: &mut String, node: &NodePresentation, el: Option<&SemanticElement>) {
+    let head_h = 46.0;
+    let cx = node.x + node.w / 2.0;
+    let _ = writeln!(
+        svg,
+        r##"    <rect x="{:.1}" y="{:.1}" width="{:.1}" height="{head_h:.1}" rx="6" fill="#FFFFFF" stroke="#334155" stroke-width="1.6"/>"##,
+        node.x, node.y, node.w
+    );
+    let _ = writeln!(
+        svg,
+        r##"    <text x="{cx:.1}" y="{:.1}" text-anchor="middle" font-size="12.5" font-weight="600" fill="#0F172A">{}</text>"##,
+        node.y + 27.0,
+        escape_xml(node_display_title(el, node))
+    );
+    let _ = writeln!(
+        svg,
+        r##"    <line x1="{cx:.1}" y1="{:.1}" x2="{cx:.1}" y2="{:.1}" stroke="#64748B" stroke-width="1.4" stroke-dasharray="6,4"/>"##,
+        node.y + head_h,
+        node.y + node.h
+    );
+}
+
+fn render_actor_svg(svg: &mut String, node: &NodePresentation, el: Option<&SemanticElement>) {
+    let cx = node.x + node.w / 2.0;
+    let head_y = node.y + 14.0;
+    let _ = writeln!(
+        svg,
+        r##"    <circle cx="{cx:.1}" cy="{head_y:.1}" r="10" fill="#FFFFFF" stroke="#1E293B" stroke-width="1.6"/>"##
+    );
+    let _ = writeln!(
+        svg,
+        r##"    <line x1="{cx:.1}" y1="{:.1}" x2="{cx:.1}" y2="{:.1}" stroke="#1E293B" stroke-width="1.6"/>"##,
+        head_y + 10.0,
+        head_y + 34.0
+    );
+    let _ = writeln!(
+        svg,
+        r##"    <line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="#1E293B" stroke-width="1.6"/>"##,
+        cx - 16.0,
+        head_y + 19.0,
+        cx + 16.0,
+        head_y + 19.0
+    );
+    let _ = writeln!(
+        svg,
+        r##"    <path d="M {:.1} {:.1} L {cx:.1} {:.1} L {:.1} {:.1}" fill="none" stroke="#1E293B" stroke-width="1.6"/>"##,
+        cx - 13.0,
+        head_y + 52.0,
+        head_y + 34.0,
+        cx + 13.0,
+        head_y + 52.0
+    );
+    let _ = writeln!(
+        svg,
+        r##"    <text x="{cx:.1}" y="{:.1}" text-anchor="middle" font-size="12" font-weight="600" fill="#0F172A">{}</text>"##,
+        node.y + node.h - 6.0,
+        escape_xml(node_display_title(el, node))
+    );
+}
+
+fn render_state_svg(svg: &mut String, node: &NodePresentation, el: Option<&SemanticElement>) {
+    let _ = writeln!(
+        svg,
+        r##"    <rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="12" fill="#FFFFFF" stroke="#334155" stroke-width="1.6"/>"##,
+        node.x, node.y, node.w, node.h
+    );
+    let _ = writeln!(
+        svg,
+        r##"    <text x="{:.1}" y="{:.1}" text-anchor="middle" font-size="12.5" font-weight="600" fill="#0F172A">{}</text>"##,
+        node.x + node.w / 2.0,
+        node.y + 22.0,
+        escape_xml(node_display_title(el, node))
+    );
+
+    let mut lines = Vec::new();
+    if let Some(beh) = el.and_then(|e| e.state_behaviors.as_ref()) {
+        if let Some(entry) = &beh.entry {
+            if !entry.trim().is_empty() {
+                lines.push(format!("entry / {entry}"));
+            }
+        }
+        if let Some(do_act) = &beh.do_activity {
+            if !do_act.trim().is_empty() {
+                lines.push(format!("do / {do_act}"));
+            }
+        }
+        if let Some(exit) = &beh.exit {
+            if !exit.trim().is_empty() {
+                lines.push(format!("exit / {exit}"));
+            }
+        }
+    }
+
+    if !lines.is_empty() {
+        let div_y = node.y + 32.0;
+        let _ = writeln!(
+            svg,
+            r##"    <line x1="{:.1}" y1="{div_y:.1}" x2="{:.1}" y2="{div_y:.1}" stroke="#CBD5E1" stroke-width="1.1"/>"##,
+            node.x,
+            node.x + node.w
+        );
+        for (idx, line) in lines.iter().enumerate() {
+            let _ = writeln!(
+                svg,
+                r##"    <text x="{:.1}" y="{:.1}" font-size="11.5" fill="#334155">{}</text>"##,
+                node.x + 12.0,
+                div_y + 18.0 + idx as f64 * 20.0,
+                escape_xml(line)
+            );
+        }
+    }
+}
+
+fn render_er_table_svg(
+    svg: &mut String,
+    mode: ErDisplayMode,
+    node: &NodePresentation,
+    el: Option<&SemanticElement>,
+) {
+    let header_h = 34.0;
+    let _ = writeln!(
+        svg,
+        r##"    <rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="6" fill="#FFFFFF" stroke="#334155" stroke-width="1.6"/>"##,
+        node.x, node.y, node.w, node.h
+    );
+    let _ = writeln!(
+        svg,
+        r##"    <path d="M {:.1} {:.1} H {:.1} V {:.1} H {:.1} Z" fill="#EEF2FF" stroke="#334155" stroke-width="1.2"/>"##,
+        node.x,
+        node.y,
+        node.x + node.w,
+        node.y + header_h,
+        node.x
+    );
+    let table_title = match el {
+        Some(e) => match mode {
+            ErDisplayMode::Logical => e.logical_name.as_deref().unwrap_or(&e.name).to_string(),
+            ErDisplayMode::Physical => e.name.clone(),
+            ErDisplayMode::Both => match &e.logical_name {
+                Some(ln) if !ln.trim().is_empty() && ln != &e.name => {
+                    format!("{} ({ln})", e.name)
+                }
+                _ => e.name.clone(),
+            },
+        },
+        None => node_display_title(el, node).to_string(),
+    };
+    let _ = writeln!(
+        svg,
+        r##"    <text x="{:.1}" y="{:.1}" text-anchor="middle" font-size="12.5" font-weight="700" fill="#1E293B">{}</text>"##,
+        node.x + node.w / 2.0,
+        node.y + 22.0,
+        escape_xml(&table_title)
+    );
+
+    if let Some(element) = el {
+        for (idx, col) in element.columns.iter().enumerate() {
+            let mut badge = String::new();
+            if col.pk {
+                badge.push_str("PK");
+            }
+            if col.fk {
+                if !badge.is_empty() {
+                    badge.push(',');
+                }
+                badge.push_str("FK");
+            }
+            let col_name = match mode {
+                ErDisplayMode::Logical => col.logical_name.as_deref().unwrap_or(&col.name),
+                ErDisplayMode::Physical => &col.name,
+                ErDisplayMode::Both => &col.name,
+            };
+            let suffix = match (col.not_null, col.unique) {
+                (true, true) => " [NN, UQ]",
+                (true, false) => " [NN]",
+                (false, true) => " [UQ]",
+                (false, false) => "",
+            };
+            let text = if badge.is_empty() {
+                format!("{col_name}: {}{suffix}", col.data_type)
+            } else {
+                format!("[{badge}] {col_name}: {}{suffix}", col.data_type)
+            };
+            let _ = writeln!(
+                svg,
+                r##"    <text x="{:.1}" y="{:.1}" font-size="11.5" fill="#334155">{}</text>"##,
+                node.x + 12.0,
+                node.y + header_h + 18.0 + idx as f64 * 22.0,
+                escape_xml(&text)
+            );
+        }
+    }
+}
+
+fn render_class_like_svg(
+    svg: &mut String,
+    node: &NodePresentation,
+    el: Option<&SemanticElement>,
+    resolved: Option<SemanticKind>,
+) {
+    let _ = writeln!(
+        svg,
+        r##"    <rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="6" fill="#FFFFFF" stroke="#334155" stroke-width="1.6"/>"##,
+        node.x, node.y, node.w, node.h
+    );
+
+    let default_stereo = match resolved {
+        Some(SemanticKind::Interface) => Some("interface"),
+        Some(SemanticKind::AbstractClass) => Some("abstract"),
+        Some(SemanticKind::Enum) => Some("enumeration"),
+        Some(SemanticKind::Service) => Some("service"),
+        Some(SemanticKind::ValueObject) => Some("valueObject"),
+        Some(SemanticKind::Component) => Some("component"),
+        _ => None,
+    };
+    let stereo = el
+        .and_then(|e| e.stereotypes.first().map(String::as_str))
+        .or(default_stereo);
+
+    let header_h = if stereo.is_some() { 48.0 } else { 34.0 };
+    if let Some(st) = stereo {
+        let _ = writeln!(
+            svg,
+            r##"    <text x="{:.1}" y="{:.1}" text-anchor="middle" font-size="10.5" fill="#475569">&lt;&lt;{}&gt;&gt;</text>"##,
+            node.x + node.w / 2.0,
+            node.y + 16.0,
+            escape_xml(st)
+        );
+    }
+
+    let font_style = if resolved == Some(SemanticKind::AbstractClass) {
+        r#" font-style="italic""#
+    } else {
+        ""
+    };
+    let title_y = if stereo.is_some() {
+        node.y + 35.0
+    } else {
+        node.y + 22.0
+    };
+    let _ = writeln!(
+        svg,
+        r##"    <text x="{:.1}" y="{title_y:.1}" text-anchor="middle" font-size="13" font-weight="700"{font_style} fill="#0F172A">{}</text>"##,
+        node.x + node.w / 2.0,
+        escape_xml(node_display_title(el, node))
+    );
+
+    if node.view.collapsed {
+        return;
+    }
+
+    let Some(element) = el else {
+        return;
+    };
+
+    let mut cur_y = node.y + header_h;
+
+    if node.view.show_attributes {
+        let _ = writeln!(
+            svg,
+            r##"    <line x1="{:.1}" y1="{cur_y:.1}" x2="{:.1}" y2="{cur_y:.1}" stroke="#CBD5E1" stroke-width="1.2"/>"##,
+            node.x,
+            node.x + node.w
+        );
+        let attr_lines: Vec<String> =
+            if element.kind == SemanticKind::Enum && !element.enum_literals.is_empty() {
+                element.enum_literals.clone()
+            } else {
+                element
+                    .attributes
+                    .iter()
+                    .filter(|a| !(node.view.hide_private && a.visibility == Visibility::Private))
+                    .map(|a| {
+                        format!(
+                            "{} {}: {}",
+                            visibility_symbol(a.visibility),
+                            a.name,
+                            a.data_type
+                        )
+                    })
+                    .collect()
+            };
+        for (idx, line) in attr_lines.iter().enumerate() {
+            let _ = writeln!(
+                svg,
+                r##"    <text x="{:.1}" y="{:.1}" font-size="11.5" fill="#334155">{}</text>"##,
+                node.x + 10.0,
+                cur_y + 18.0 + idx as f64 * 20.0,
+                escape_xml(line)
+            );
+        }
+        cur_y += if attr_lines.is_empty() {
+            18.0
+        } else {
+            attr_lines.len() as f64 * 20.0 + 12.0
+        };
+    }
+
+    if node.view.show_operations {
+        let _ = writeln!(
+            svg,
+            r##"    <line x1="{:.1}" y1="{cur_y:.1}" x2="{:.1}" y2="{cur_y:.1}" stroke="#CBD5E1" stroke-width="1.2"/>"##,
+            node.x,
+            node.x + node.w
+        );
+        let op_lines: Vec<String> = element
+            .operations
+            .iter()
+            .filter(|op| !(node.view.hide_private && op.visibility == Visibility::Private))
+            .map(|op| {
+                let params = op
+                    .params
+                    .iter()
+                    .map(|p| format!("{}: {}", p.name, p.data_type))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "{} {}({}): {}",
+                    visibility_symbol(op.visibility),
+                    op.name,
+                    params,
+                    op.return_type
+                )
+            })
+            .collect();
+        for (idx, line) in op_lines.iter().enumerate() {
+            let _ = writeln!(
+                svg,
+                r##"    <text x="{:.1}" y="{:.1}" font-size="11.5" fill="#334155">{}</text>"##,
+                node.x + 10.0,
+                cur_y + 18.0 + idx as f64 * 20.0,
+                escape_xml(line)
+            );
+        }
+    }
+}
+
+fn render_edge_svg(
+    svg: &mut String,
+    diag: &DiagramDocument,
+    edge: &EdgePresentation,
+    rel: Option<&SemanticRelation>,
+    node_map: &BTreeMap<&str, &NodePresentation>,
+) {
+    let (Some(src), Some(tgt)) = (
+        node_map.get(edge.source_node_id.as_str()),
+        node_map.get(edge.target_node_id.as_str()),
+    ) else {
+        return;
+    };
+
+    let points: Vec<Point2D> = if edge.waypoints.len() >= 2 {
+        edge.waypoints.clone()
+    } else if diag.kind == DiagramKind::Sequence {
+        let y = edge.y_offset.unwrap_or(120.0);
+        let sx = src.x + src.w / 2.0;
+        let tx = tgt.x + tgt.w / 2.0;
+        if src.id == tgt.id {
+            vec![
+                Point2D { x: sx, y },
+                Point2D { x: sx + 44.0, y },
+                Point2D {
+                    x: sx + 44.0,
+                    y: y + 26.0,
+                },
+                Point2D { x: sx, y: y + 26.0 },
+            ]
+        } else {
+            vec![Point2D { x: sx, y }, Point2D { x: tx, y }]
+        }
+    } else if src.id == tgt.id {
+        let rx = src.x + src.w;
+        let cy = src.y + src.h / 2.0;
+        vec![
+            Point2D { x: rx, y: cy - 12.0 },
+            Point2D {
+                x: rx + 36.0,
+                y: cy - 12.0,
+            },
+            Point2D {
+                x: rx + 36.0,
+                y: cy + 14.0,
+            },
+            Point2D { x: rx, y: cy + 14.0 },
+        ]
+    } else {
+        let scx = src.x + src.w / 2.0;
+        let scy = src.y + src.h / 2.0;
+        let tcx = tgt.x + tgt.w / 2.0;
+        let tcy = tgt.y + tgt.h / 2.0;
+        vec![
+            clip_ray_to_rect(scx, scy, tcx, tcy, src),
+            clip_ray_to_rect(tcx, tcy, scx, scy, tgt),
+        ]
+    };
+
+    let pts_attr = points
+        .iter()
+        .map(|p| format!("{:.1},{:.1}", p.x, p.y))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let is_dashed = matches!(
+        edge.kind,
+        RelationKind::Dependency
+            | RelationKind::Realization
+            | RelationKind::Include
+            | RelationKind::Extend
+            | RelationKind::ReturnMessage
+            | RelationKind::NoteLink
+            | RelationKind::Derive
+            | RelationKind::Satisfy
+            | RelationKind::Verify
+            | RelationKind::Trace
+            | RelationKind::ErNonIdentifying
+    );
+    let dash_attr = if is_dashed {
+        r#" stroke-dasharray="6,4""#
+    } else {
+        ""
+    };
+
+    let (marker_start, marker_end) = edge_svg_markers(edge.kind, rel);
+    let ms_attr = marker_start
+        .map(|m| format!(r#" marker-start="url(#{m})""#))
+        .unwrap_or_default();
+    let me_attr = marker_end
+        .map(|m| format!(r#" marker-end="url(#{m})""#))
+        .unwrap_or_default();
+
+    let _ = writeln!(svg, r#"  <g data-edge-id="{}">"#, escape_xml(&edge.id));
+    let _ = writeln!(
+        svg,
+        r##"    <polyline points="{pts_attr}" fill="none" stroke="#334155" stroke-width="1.5"{dash_attr}{ms_attr}{me_attr}/>"##
+    );
+
+    let full_label = compose_edge_label(edge, rel);
+    if !full_label.is_empty() {
+        let mid = polyline_midpoint(&points);
+        let label_y = if diag.kind == DiagramKind::Sequence {
+            mid.y - 8.0
+        } else {
+            mid.y - 6.0
+        };
+        let _ = writeln!(
+            svg,
+            r##"    <text x="{:.1}" y="{label_y:.1}" text-anchor="middle" font-size="11" fill="#1E293B" paint-order="stroke" stroke="#FAFBFD" stroke-width="3">{}</text>"##,
+            mid.x,
+            escape_xml(&full_label)
+        );
+    }
+
+    if let Some(sl) = &edge.source_label {
+        if !sl.trim().is_empty() && points.len() >= 2 {
+            let p = points[0];
+            let _ = writeln!(
+                svg,
+                r##"    <text x="{:.1}" y="{:.1}" font-size="10.5" fill="#475569">{}</text>"##,
+                p.x + 8.0,
+                p.y - 6.0,
+                escape_xml(sl)
+            );
+        }
+    }
+    if let Some(tl) = &edge.target_label {
+        if !tl.trim().is_empty() && points.len() >= 2 {
+            let p = points[points.len() - 1];
+            let _ = writeln!(
+                svg,
+                r##"    <text x="{:.1}" y="{:.1}" font-size="10.5" fill="#475569">{}</text>"##,
+                p.x + 8.0,
+                p.y - 6.0,
+                escape_xml(tl)
+            );
+        }
+    }
+
+    svg.push_str("  </g>\n");
+}
+
+fn clip_ray_to_rect(cx: f64, cy: f64, tx: f64, ty: f64, r: &NodePresentation) -> Point2D {
+    let dx = tx - cx;
+    let dy = ty - cy;
+    if dx.abs() < 1e-6 && dy.abs() < 1e-6 {
+        return Point2D { x: cx, y: cy };
+    }
+    let hw = (r.w / 2.0).max(1.0);
+    let hh = (r.h / 2.0).max(1.0);
+    let scale_x = if dx.abs() > 1e-6 {
+        hw / dx.abs()
+    } else {
+        f64::INFINITY
+    };
+    let scale_y = if dy.abs() > 1e-6 {
+        hh / dy.abs()
+    } else {
+        f64::INFINITY
+    };
+    let t = scale_x.min(scale_y);
+    Point2D {
+        x: cx + dx * t,
+        y: cy + dy * t,
+    }
+}
+
+fn polyline_midpoint(pts: &[Point2D]) -> Point2D {
+    if pts.is_empty() {
+        return Point2D { x: 0.0, y: 0.0 };
+    }
+    if pts.len() == 1 {
+        return pts[0];
+    }
+    let mid_idx = (pts.len() - 1) / 2;
+    let a = pts[mid_idx];
+    let b = pts[mid_idx + 1];
+    Point2D {
+        x: (a.x + b.x) / 2.0,
+        y: (a.y + b.y) / 2.0,
+    }
+}
+
+fn er_marker_name(card: ErCardinality) -> &'static str {
+    match card {
+        ErCardinality::One => "crows-one",
+        ErCardinality::ZeroOne => "crows-zero-one",
+        ErCardinality::OneMany => "crows-one-many",
+        ErCardinality::ZeroMany => "crows-zero-many",
+    }
+}
+
+fn edge_svg_markers(
+    kind: RelationKind,
+    rel: Option<&SemanticRelation>,
+) -> (Option<&'static str>, Option<&'static str>) {
+    match kind {
+        RelationKind::Generalization | RelationKind::Realization => {
+            (None, Some("arrow-hollow-triangle"))
+        }
+        RelationKind::Composition => (Some("diamond-filled"), None),
+        RelationKind::Aggregation => (Some("diamond-hollow"), None),
+        RelationKind::SyncMessage => (None, Some("arrow-solid")),
+        RelationKind::Association => {
+            let nav = rel.and_then(|r| r.target_end.navigable).unwrap_or(true);
+            if nav {
+                (None, Some("arrow-open"))
+            } else {
+                (None, None)
+            }
+        }
+        RelationKind::Dependency
+        | RelationKind::Include
+        | RelationKind::Extend
+        | RelationKind::AsyncMessage
+        | RelationKind::ReturnMessage
+        | RelationKind::Transition
+        | RelationKind::ControlFlow
+        | RelationKind::DataFlow
+        | RelationKind::Derive
+        | RelationKind::Satisfy
+        | RelationKind::Verify
+        | RelationKind::Trace => (None, Some("arrow-open")),
+        RelationKind::ErIdentifying | RelationKind::ErNonIdentifying => {
+            let start = rel
+                .and_then(|r| r.source_end.cardinality)
+                .map(er_marker_name)
+                .or(Some("crows-one"));
+            let end = rel
+                .and_then(|r| r.target_end.cardinality)
+                .map(er_marker_name)
+                .or(Some("crows-zero-many"));
+            (start, end)
+        }
+        RelationKind::NoteLink => (None, None),
+    }
+}
+
+fn compose_edge_label(edge: &EdgePresentation, rel: Option<&SemanticRelation>) -> String {
+    let mut parts = Vec::new();
+    match edge.kind {
+        RelationKind::Include => parts.push("<<include>>".to_string()),
+        RelationKind::Extend => parts.push("<<extend>>".to_string()),
+        RelationKind::Derive => parts.push("<<derive>>".to_string()),
+        RelationKind::Satisfy => parts.push("<<satisfy>>".to_string()),
+        RelationKind::Verify => parts.push("<<verify>>".to_string()),
+        RelationKind::Trace => parts.push("<<trace>>".to_string()),
+        _ => {
+            if let Some(st) = rel.and_then(|r| r.stereotype.as_deref()) {
+                if !st.trim().is_empty() {
+                    parts.push(format!("<<{st}>>"));
+                }
+            }
+        }
+    }
+    let main_text = if !edge.label.trim().is_empty() {
+        edge.label.trim()
+    } else {
+        rel.map(|r| r.name.trim()).unwrap_or("")
+    };
+    if !main_text.is_empty() {
+        parts.push(main_text.to_string());
+    }
+    if let Some(guard) = rel.and_then(|r| r.guard.as_deref()) {
+        if !guard.trim().is_empty() {
+            parts.push(format!("[{guard}]"));
+        }
+    }
+    if let Some(eff) = rel.and_then(|r| r.effect.as_deref()) {
+        if !eff.trim().is_empty() {
+            parts.push(format!("/ {eff}"));
+        }
+    }
+    parts.join(" ")
+}
+
+/// 按 [`DiagramKind`] 导出标准 Mermaid 文本。
+///
+/// - `Class` -> `classDiagram`
+/// - `Sequence` -> `sequenceDiagram`
+/// - `StateMachine` -> `stateDiagram-v2`
+/// - `EntityRelationship` -> `erDiagram`
+/// - 其余图种 -> `flowchart TD`
+pub fn export_mermaid(doc: &ProjectDocument, diagram_id: &str) -> Result<String, String> {
+    let diag = doc
+        .diagrams
+        .get(diagram_id)
+        .ok_or_else(|| format!("Diagram not found: `{diagram_id}`"))?;
+
+    match diag.kind {
+        DiagramKind::Class => Ok(export_mermaid_class(doc, diag)),
+        DiagramKind::Sequence => Ok(export_mermaid_sequence(doc, diag)),
+        DiagramKind::StateMachine => Ok(export_mermaid_state(doc, diag)),
+        DiagramKind::EntityRelationship => Ok(export_mermaid_er(doc, diag)),
+        _ => Ok(export_mermaid_flowchart(doc, diag)),
+    }
+}
+
+/// 将任意节点 ID 清洗为 Mermaid 合法标识符。
+fn mermaid_ident(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() || out.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        out.insert_str(0, "n_");
+    }
+    out
+}
+
+/// 转义 Mermaid 标签内的双引号与换行。
+fn escape_mermaid_label(raw: &str) -> String {
+    raw.replace('"', "'").replace(['\r', '\n'], " ")
+}
+
+fn export_mermaid_class(doc: &ProjectDocument, diag: &DiagramDocument) -> String {
+    let mut out = String::from("classDiagram\n");
+    let mut id_map: BTreeMap<&str, String> = BTreeMap::new();
+
+    for node in &diag.nodes {
+        let el = node.element_id.as_deref().and_then(|id| doc.elements.get(id));
+        let title = node_display_title(el, node);
+        let cid = mermaid_ident(title);
+        // 避免不同节点重名碰撞
+        let unique_cid = if id_map.values().any(|v| v == &cid) {
+            format!("{cid}_{}", mermaid_ident(&node.id))
+        } else {
+            cid
+        };
+        id_map.insert(node.id.as_str(), unique_cid.clone());
+
+        let _ = writeln!(
+            out,
+            "    class {unique_cid}[\"{}\"] {{",
+            escape_mermaid_label(title)
+        );
+        if let Some(element) = el {
+            match element.kind {
+                SemanticKind::Interface => {
+                    let _ = writeln!(out, "        <<interface>>");
+                }
+                SemanticKind::AbstractClass => {
+                    let _ = writeln!(out, "        <<abstract>>");
+                }
+                SemanticKind::Enum => {
+                    let _ = writeln!(out, "        <<enumeration>>");
+                }
+                SemanticKind::Service => {
+                    let _ = writeln!(out, "        <<service>>");
+                }
+                _ => {
+                    for st in &element.stereotypes {
+                        let _ = writeln!(out, "        <<{}>>", escape_mermaid_label(st));
+                    }
+                }
+            }
+            for lit in &element.enum_literals {
+                let _ = writeln!(out, "        {}", escape_mermaid_label(lit));
+            }
+            for attr in &element.attributes {
+                let _ = writeln!(
+                    out,
+                    "        {}{} {}",
+                    visibility_symbol(attr.visibility),
+                    escape_mermaid_label(&attr.data_type),
+                    escape_mermaid_label(&attr.name)
+                );
+            }
+            for op in &element.operations {
+                let params = op
+                    .params
+                    .iter()
+                    .map(|p| format!("{} {}", p.data_type, p.name))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let _ = writeln!(
+                    out,
+                    "        {}{}({}) {}",
+                    visibility_symbol(op.visibility),
+                    escape_mermaid_label(&op.name),
+                    escape_mermaid_label(&params),
+                    escape_mermaid_label(&op.return_type)
+                );
+            }
+        }
+        out.push_str("    }\n");
+    }
+
+    for edge in &diag.edges {
+        let (Some(src), Some(tgt)) = (
+            id_map.get(edge.source_node_id.as_str()),
+            id_map.get(edge.target_node_id.as_str()),
+        ) else {
+            continue;
+        };
+        let rel = edge
+            .relation_id
+            .as_deref()
+            .and_then(|id| doc.relations.get(id));
+        let label = compose_edge_label(edge, rel);
+        let (lhs, op, rhs) = match edge.kind {
+            RelationKind::Generalization => (tgt, "<|--", src),
+            RelationKind::Realization => (tgt, "<|..", src),
+            RelationKind::Composition => (src, "*--", tgt),
+            RelationKind::Aggregation => (src, "o--", tgt),
+            RelationKind::Dependency => (src, "..>", tgt),
+            RelationKind::Association => (src, "-->", tgt),
+            _ => (src, "--", tgt),
+        };
+        if label.is_empty() {
+            let _ = writeln!(out, "    {lhs} {op} {rhs}");
+        } else {
+            let _ = writeln!(
+                out,
+                "    {lhs} {op} {rhs} : {}",
+                escape_mermaid_label(&label)
+            );
+        }
+    }
+
+    out
+}
+
+fn export_mermaid_sequence(doc: &ProjectDocument, diag: &DiagramDocument) -> String {
+    let mut out = String::from("sequenceDiagram\n");
+    let mut participants: Vec<&NodePresentation> = diag
+        .nodes
+        .iter()
+        .filter(|n| {
+            let el = n.element_id.as_deref().and_then(|id| doc.elements.get(id));
+            matches!(
+                resolve_node_kind(el, n),
+                Some(SemanticKind::Lifeline | SemanticKind::Actor)
+            )
+        })
+        .collect();
+    participants.sort_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.id.cmp(&b.id)));
+
+    let mut id_map: BTreeMap<&str, String> = BTreeMap::new();
+    for node in &participants {
+        let el = node.element_id.as_deref().and_then(|id| doc.elements.get(id));
+        let pid = mermaid_ident(&node.id);
+        let title = escape_mermaid_label(node_display_title(el, node));
+        let decl = if resolve_node_kind(el, node) == Some(SemanticKind::Actor) {
+            "actor"
+        } else {
+            "participant"
+        };
+        let _ = writeln!(out, "    {decl} {pid} as {title}");
+        id_map.insert(node.id.as_str(), pid);
+    }
+
+    let mut ordered_edges: Vec<&EdgePresentation> = diag.edges.iter().collect();
+    ordered_edges.sort_by(|a, b| {
+        let ya = a.y_offset.unwrap_or(f64::INFINITY);
+        let yb = b.y_offset.unwrap_or(f64::INFINITY);
+        ya.total_cmp(&yb).then_with(|| a.id.cmp(&b.id))
+    });
+
+    for edge in ordered_edges {
+        let (Some(src), Some(tgt)) = (
+            id_map.get(edge.source_node_id.as_str()),
+            id_map.get(edge.target_node_id.as_str()),
+        ) else {
+            continue;
+        };
+        let rel = edge
+            .relation_id
+            .as_deref()
+            .and_then(|id| doc.relations.get(id));
+        let arrow = match edge.kind {
+            RelationKind::SyncMessage => "->>",
+            RelationKind::AsyncMessage => "-)",
+            RelationKind::ReturnMessage => "-->>",
+            _ => "->>",
+        };
+        let label = compose_edge_label(edge, rel);
+        let text = if label.is_empty() {
+            "message".to_string()
+        } else {
+            escape_mermaid_label(&label)
+        };
+        let _ = writeln!(out, "    {src}{arrow}{tgt}: {text}");
+    }
+
+    out
+}
+
+fn export_mermaid_state(doc: &ProjectDocument, diag: &DiagramDocument) -> String {
+    let mut out = String::from("stateDiagram-v2\n");
+    let mut id_map: BTreeMap<&str, String> = BTreeMap::new();
+
+    for node in &diag.nodes {
+        let el = node.element_id.as_deref().and_then(|id| doc.elements.get(id));
+        match resolve_node_kind(el, node) {
+            Some(SemanticKind::InitialState | SemanticKind::InitialNode)
+            | Some(SemanticKind::FinalState | SemanticKind::FinalNode) => {
+                id_map.insert(node.id.as_str(), "[*]".to_string());
+            }
+            Some(SemanticKind::ChoiceState | SemanticKind::Decision) => {
+                let sid = mermaid_ident(&node.id);
+                let _ = writeln!(out, "    state {sid} <<choice>>");
+                id_map.insert(node.id.as_str(), sid);
+            }
+            _ => {
+                let sid = mermaid_ident(&node.id);
+                let title = escape_mermaid_label(node_display_title(el, node));
+                let _ = writeln!(out, "    state \"{title}\" as {sid}");
+                if let Some(beh) = el.and_then(|e| e.state_behaviors.as_ref()) {
+                    if let Some(entry) = &beh.entry {
+                        if !entry.trim().is_empty() {
+                            let _ = writeln!(
+                                out,
+                                "    {sid} : entry / {}",
+                                escape_mermaid_label(entry)
+                            );
+                        }
+                    }
+                    if let Some(do_act) = &beh.do_activity {
+                        if !do_act.trim().is_empty() {
+                            let _ = writeln!(
+                                out,
+                                "    {sid} : do / {}",
+                                escape_mermaid_label(do_act)
+                            );
+                        }
+                    }
+                    if let Some(exit) = &beh.exit {
+                        if !exit.trim().is_empty() {
+                            let _ = writeln!(
+                                out,
+                                "    {sid} : exit / {}",
+                                escape_mermaid_label(exit)
+                            );
+                        }
+                    }
+                }
+                id_map.insert(node.id.as_str(), sid);
+            }
+        }
+    }
+
+    for edge in &diag.edges {
+        let (Some(src), Some(tgt)) = (
+            id_map.get(edge.source_node_id.as_str()),
+            id_map.get(edge.target_node_id.as_str()),
+        ) else {
+            continue;
+        };
+        let rel = edge
+            .relation_id
+            .as_deref()
+            .and_then(|id| doc.relations.get(id));
+        let label = compose_edge_label(edge, rel);
+        if label.is_empty() {
+            let _ = writeln!(out, "    {src} --> {tgt}");
+        } else {
+            let _ = writeln!(out, "    {src} --> {tgt} : {}", escape_mermaid_label(&label));
+        }
+    }
+
+    out
+}
+
+fn export_mermaid_er(doc: &ProjectDocument, diag: &DiagramDocument) -> String {
+    let mut out = String::from("erDiagram\n");
+    let mut id_map: BTreeMap<&str, String> = BTreeMap::new();
+
+    for node in &diag.nodes {
+        let el = node.element_id.as_deref().and_then(|id| doc.elements.get(id));
+        let title = node_display_title(el, node);
+        let eid = mermaid_ident(title);
+        id_map.insert(node.id.as_str(), eid.clone());
+
+        let _ = writeln!(out, "    {eid} {{");
+        if let Some(element) = el {
+            for col in &element.columns {
+                let mut keys = Vec::new();
+                if col.pk {
+                    keys.push("PK");
+                }
+                if col.fk {
+                    keys.push("FK");
+                }
+                if col.unique {
+                    keys.push("UK");
+                }
+                let key_str = if keys.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", keys.join(","))
+                };
+                let comment = col
+                    .logical_name
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| format!(" \"{}\"", escape_mermaid_label(s)))
+                    .unwrap_or_default();
+                let _ = writeln!(
+                    out,
+                    "        {} {}{key_str}{comment}",
+                    mermaid_ident(&col.data_type),
+                    mermaid_ident(&col.name)
+                );
+            }
+        }
+        out.push_str("    }\n");
+    }
+
+    for edge in &diag.edges {
+        let (Some(src), Some(tgt)) = (
+            id_map.get(edge.source_node_id.as_str()),
+            id_map.get(edge.target_node_id.as_str()),
+        ) else {
+            continue;
+        };
+        let rel = edge
+            .relation_id
+            .as_deref()
+            .and_then(|id| doc.relations.get(id));
+        let left_card = match rel.and_then(|r| r.source_end.cardinality) {
+            Some(ErCardinality::One) | None => "||",
+            Some(ErCardinality::ZeroOne) => "|o",
+            Some(ErCardinality::OneMany) => "}|",
+            Some(ErCardinality::ZeroMany) => "}o",
+        };
+        let right_card = match rel.and_then(|r| r.target_end.cardinality) {
+            Some(ErCardinality::One) => "||",
+            Some(ErCardinality::ZeroOne) => "o|",
+            Some(ErCardinality::OneMany) => "}|",
+            Some(ErCardinality::ZeroMany) | None => "o{",
+        };
+        let line_kind = if edge.kind == RelationKind::ErNonIdentifying {
+            ".."
+        } else {
+            "--"
+        };
+        let label = compose_edge_label(edge, rel);
+        let text = if label.is_empty() {
+            "rel".to_string()
+        } else {
+            escape_mermaid_label(&label)
+        };
+        let _ = writeln!(
+            out,
+            "    {src} {left_card}{line_kind}{right_card} {tgt} : \"{text}\""
+        );
+    }
+
+    out
+}
+
+fn export_mermaid_flowchart(doc: &ProjectDocument, diag: &DiagramDocument) -> String {
+    let mut out = String::from("flowchart TD\n");
+    let mut id_map: BTreeMap<&str, String> = BTreeMap::new();
+    for node in &diag.nodes {
+        id_map.insert(node.id.as_str(), mermaid_ident(&node.id));
+    }
+
+    let mut rendered_nodes: BTreeSet<&str> = BTreeSet::new();
+
+    // 先输出容器 subgraph 及其直接子节点
+    for node in &diag.nodes {
+        let el = node.element_id.as_deref().and_then(|id| doc.elements.get(id));
+        if !is_container_node(el, node) {
+            continue;
+        }
+        let cid = &id_map[node.id.as_str()];
+        let title = escape_mermaid_label(node_display_title(el, node));
+        let _ = writeln!(out, "    subgraph {cid}[\"{title}\"]");
+        rendered_nodes.insert(node.id.as_str());
+        for child in &diag.nodes {
+            if child.parent_node_id.as_deref() == Some(node.id.as_str())
+                && !rendered_nodes.contains(child.id.as_str())
+            {
+                let child_el = child
+                    .element_id
+                    .as_deref()
+                    .and_then(|id| doc.elements.get(id));
+                write_flowchart_node(&mut out, "        ", &id_map[child.id.as_str()], child, child_el);
+                rendered_nodes.insert(child.id.as_str());
+            }
+        }
+        out.push_str("    end\n");
+    }
+
+    // 再输出顶层普通节点
+    for node in &diag.nodes {
+        if rendered_nodes.contains(node.id.as_str()) {
+            continue;
+        }
+        let el = node.element_id.as_deref().and_then(|id| doc.elements.get(id));
+        write_flowchart_node(&mut out, "    ", &id_map[node.id.as_str()], node, el);
+    }
+
+    for edge in &diag.edges {
+        let (Some(src), Some(tgt)) = (
+            id_map.get(edge.source_node_id.as_str()),
+            id_map.get(edge.target_node_id.as_str()),
+        ) else {
+            continue;
+        };
+        let rel = edge
+            .relation_id
+            .as_deref()
+            .and_then(|id| doc.relations.get(id));
+        let label = compose_edge_label(edge, rel);
+        let dashed = matches!(
+            edge.kind,
+            RelationKind::Dependency
+                | RelationKind::Include
+                | RelationKind::Extend
+                | RelationKind::NoteLink
+                | RelationKind::Derive
+                | RelationKind::Satisfy
+                | RelationKind::Verify
+                | RelationKind::Trace
+        );
+        if label.is_empty() {
+            let arrow = if dashed { "-.->" } else { "-->" };
+            let _ = writeln!(out, "    {src} {arrow} {tgt}");
+        } else {
+            let escaped = escape_mermaid_label(&label);
+            if dashed {
+                let _ = writeln!(out, "    {src} -. \"{escaped}\" .-> {tgt}");
+            } else {
+                let _ = writeln!(out, "    {src} -- \"{escaped}\" --> {tgt}");
+            }
+        }
+    }
+
+    out
+}
+
+fn write_flowchart_node(
+    out: &mut String,
+    indent: &str,
+    mid: &str,
+    node: &NodePresentation,
+    el: Option<&SemanticElement>,
+) {
+    let title = escape_mermaid_label(node_display_title(el, node));
+    let shape = match resolve_node_kind(el, node) {
+        Some(SemanticKind::UseCase | SemanticKind::Process | SemanticKind::Action) => {
+            format!("{mid}([\"{title}\"])")
+        }
+        Some(SemanticKind::DataStore) => format!("{mid}[(\"{title}\")]"),
+        Some(SemanticKind::Decision | SemanticKind::ChoiceState) => {
+            format!("{mid}{{\"{title}\"}}")
+        }
+        Some(SemanticKind::InitialNode | SemanticKind::FinalNode) => format!("{mid}((\"{title}\"))"),
+        _ => format!("{mid}[\"{title}\"]"),
+    };
+    let _ = writeln!(out, "{indent}{shape}");
+}

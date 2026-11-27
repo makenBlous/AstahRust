@@ -1,0 +1,577 @@
+use std::io::Write;
+
+use astahrust_model::{
+    AcceptanceCriterion, ColumnDef, DiagramKind, DiagramLevel, JournalActor, OoadExtraction,
+    OoadMemberKind, OoadMemberRef, OoadObjectRef, PosKind, ProjectDocument, RequirementCategory,
+    RequirementPriority, RequirementStatus, SemanticElement, SemanticKind, SourceFormat,
+    TraceabilityConclusion,
+};
+use astahrust_project::{
+    apply_batch, apply_batch_in_memory, apply_three_stage_scaffold, compute_traceability,
+    create_project, draft_requirements_from_clauses, extract_docx, load_project,
+    preview_three_stage_scaffold, rollback_journal, save_project_atomic, slice_plain_text_clauses,
+    validate_rules, BatchOp, ProjectError, ScaffoldSelection,
+};
+
+#[test]
+fn store_rejects_invalid_schema_and_invariants() {
+    let dir = tempfile::tempdir().unwrap();
+    let v1_path = dir.path().join("legacy_v1.json");
+    std::fs::write(&v1_path, r#"{"schema_version": 1, "name": "old"}"#).unwrap();
+    assert!(matches!(
+        load_project(&v1_path),
+        Err(ProjectError::InvalidSchema(1))
+    ));
+
+    let proj_path = dir.path().join("valid.json");
+    let mut doc = create_project(&proj_path, "Demo", "desc").unwrap();
+    let loaded = load_project(&proj_path).unwrap();
+    assert_eq!(loaded.name, "Demo");
+    assert_eq!(loaded.schema_version, 2);
+
+    // 破坏不变量：元素指向不存在的包
+    let eid = doc.allocate_id("el");
+    let mut broken_el = SemanticElement::minimal(eid.clone(), SemanticKind::Class, "Broken");
+    broken_el.package_id = Some("pkg-missing".to_string());
+    doc.elements.insert(eid, broken_el);
+
+    let err = save_project_atomic(&proj_path, &doc).unwrap_err();
+    assert!(matches!(err, ProjectError::InvariantViolation(_)));
+}
+
+#[test]
+fn docx_extracts_headings_lists_tables_and_1_to_n_drafting() {
+    let dir = tempfile::tempdir().unwrap();
+    let bad = dir.path().join("bad.docx");
+    {
+        let f = std::fs::File::create(&bad).unwrap();
+        let mut w = zip::ZipWriter::new(f);
+        w.start_file("other.xml", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        w.write_all(b"<root/>").unwrap();
+        w.finish().unwrap();
+    }
+    assert!(matches!(extract_docx(&bad), Err(ProjectError::DocxError(_))));
+
+    let good = dir.path().join("req.docx");
+    {
+        let f = std::fs::File::create(&good).unwrap();
+        let mut w = zip::ZipWriter::new(f);
+        w.start_file(
+            "word/document.xml",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        w.write_all(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+                <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Order &amp; Pay&#x3A; Flow&apos;s</w:t></w:r></w:p>
+                <w:p><w:pPr><w:numPr/></w:pPr><w:r><w:t>用户可在发货前提交退款申请，响应时间 &lt;200ms。</w:t></w:r></w:p>
+                <w:tbl>
+                    <w:tr><w:tc><w:p><w:r><w:t>Field</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Type</w:t></w:r></w:p></w:tc></w:tr>
+                    <w:tr><w:tc><w:p><w:r><w:t>refund_id</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>BIGINT</w:t></w:r></w:p></w:tc></w:tr>
+                </w:tbl>
+            </w:body></w:document>"#
+                .as_bytes(),
+        )
+        .unwrap();
+        w.finish().unwrap();
+    }
+
+    let extracted = extract_docx(&good).unwrap();
+    assert!(extracted.markdown.contains("# Order & Pay: Flow's"));
+    assert!(extracted.markdown.contains("- 用户可在发货前提交退款申请"));
+    assert!(extracted.markdown.contains("| Field | Type |"));
+    assert!(extracted.markdown.contains("| refund_id | BIGINT |"));
+    assert_eq!(extracted.sections.len(), 1);
+    assert!(extracted.clauses.len() >= 4);
+    assert_eq!(extracted.clauses[0].code, "SRC-01");
+
+    let plain = slice_plain_text_clauses(
+        "# 1. 退单管理\n\n用户可在发货前发起退款申请，响应时间 <200ms。",
+        1,
+    );
+    assert_eq!(plain.len(), 2);
+    assert_eq!(plain[0].code, "SRC-01");
+    assert_eq!(plain[1].code, "SRC-02");
+    assert!(plain[1]
+        .annotations
+        .iter()
+        .any(|a| a.pos == PosKind::NounObject));
+    assert!(plain[1]
+        .annotations
+        .iter()
+        .any(|a| a.pos == PosKind::VerbBehavior));
+    assert!(plain[1]
+        .annotations
+        .iter()
+        .any(|a| a.pos == PosKind::ConstraintMetric));
+
+    // 验证 1:N 拆解：FR + BR(待确认) + NFR
+    let mut doc = ProjectDocument::new("proj-1", "DraftTest", "");
+    let clause_ids: Vec<String> = plain.iter().map(|c| c.id.clone()).collect();
+    doc.source_documents.insert(
+        "src-1".to_string(),
+        astahrust_model::SourceDocument {
+            id: "src-1".to_string(),
+            title: "退单需求".to_string(),
+            format: SourceFormat::PlainText,
+            raw_path: None,
+            imported_at: "2026-11-27T00:00:00Z".to_string(),
+            clauses: plain,
+        },
+    );
+
+    let created = draft_requirements_from_clauses(&mut doc, &clause_ids);
+    assert!(created.len() >= 3);
+    assert!(doc
+        .requirements
+        .values()
+        .any(|r| r.category == RequirementCategory::Functional));
+    assert!(doc
+        .requirements
+        .values()
+        .any(|r| r.category == RequirementCategory::BusinessRule && r.status == RequirementStatus::Question));
+    assert!(doc
+        .requirements
+        .values()
+        .any(|r| r.category == RequirementCategory::NonFunctional));
+    assert!(!doc.glossary.is_empty());
+    doc.validate_invariants().unwrap();
+}
+
+#[test]
+fn apply_batch_ref_transaction_is_atomic_and_supports_rollback() {
+    let dir = tempfile::tempdir().unwrap();
+    let proj_path = dir.path().join("demo.json");
+    create_project(&proj_path, "Demo", "").unwrap();
+    let initial_bytes = std::fs::read(&proj_path).unwrap();
+
+    // 包含无效 $ref 的批次必须整体失败且字节级零改动
+    let bad_ops = vec![
+        BatchOp::UpsertElement {
+            ref_id: Some("$order".into()),
+            id: None,
+            kind: SemanticKind::Class,
+            name: "Order".into(),
+            logical_name: None,
+            package_id: None,
+            code: None,
+            stereotypes: vec![],
+            description: "".into(),
+            attributes: vec![],
+            operations: vec![],
+            columns: vec![],
+            enum_literals: vec![],
+            state_behaviors: None,
+            requirement_ids: vec![],
+            agent_added: true,
+        },
+        BatchOp::CreateDiagram {
+            ref_id: Some("$d1".into()),
+            id: None,
+            kind: DiagramKind::Class,
+            name: "Main".into(),
+            level: DiagramLevel::L1,
+            owner_package_id: None,
+            owner_element_id: Some("$nonexistent".into()),
+            parent_diagram_id: None,
+            agent_added: true,
+        },
+    ];
+    assert!(apply_batch(&proj_path, JournalActor::Agent, "bad", bad_ops).is_err());
+    assert_eq!(std::fs::read(&proj_path).unwrap(), initial_bytes);
+
+    // 合法多步 $ref 事务：创建包、元素、关系、图、投影
+    let good_ops = vec![
+        BatchOp::UpsertPackage {
+            ref_id: Some("$pkg".into()),
+            id: None,
+            name: "orders".into(),
+            parent_id: None,
+        },
+        BatchOp::UpsertElement {
+            ref_id: Some("$svc".into()),
+            id: None,
+            kind: SemanticKind::Service,
+            name: "InventoryService".into(),
+            logical_name: None,
+            package_id: Some("$pkg".into()),
+            code: None,
+            stereotypes: vec!["«service»".into()],
+            description: "".into(),
+            attributes: vec![],
+            operations: vec![],
+            columns: vec![],
+            enum_literals: vec![],
+            state_behaviors: None,
+            requirement_ids: vec![],
+            agent_added: true,
+        },
+        BatchOp::UpsertElement {
+            ref_id: Some("$iface".into()),
+            id: None,
+            kind: SemanticKind::Interface,
+            name: "IInventory".into(),
+            logical_name: None,
+            package_id: Some("$pkg".into()),
+            code: None,
+            stereotypes: vec![],
+            description: "".into(),
+            attributes: vec![],
+            operations: vec![],
+            columns: vec![],
+            enum_literals: vec![],
+            state_behaviors: None,
+            requirement_ids: vec![],
+            agent_added: true,
+        },
+        BatchOp::CreateDiagram {
+            ref_id: Some("$diag".into()),
+            id: None,
+            kind: DiagramKind::Class,
+            name: "OrderClass".into(),
+            level: DiagramLevel::L1,
+            owner_package_id: Some("$pkg".into()),
+            owner_element_id: None,
+            parent_diagram_id: None,
+            agent_added: true,
+        },
+        BatchOp::AddNodePresentation {
+            ref_id: Some("$n1".into()),
+            id: None,
+            diagram_id: "$diag".into(),
+            element_id: Some("$svc".into()),
+            custom_title: None,
+            custom_guard: None,
+            custom_else: None,
+            node_type: "service".into(),
+            x: 100.0,
+            y: 100.0,
+            w: None,
+            h: None,
+            pinned: false,
+            parent_node_id: None,
+            view: None,
+        },
+    ];
+    let res = apply_batch(&proj_path, JournalActor::Agent, "add service", good_ops).unwrap();
+    assert_eq!(res.applied_ops, 5);
+    assert!(res.created_ids.contains_key("$svc"));
+
+    let loaded = load_project(&proj_path).unwrap();
+    let issues = validate_rules(&loaded);
+    // $iface 未被 Realization 实现 -> UML-INT-02；$svc/$iface 无需求 -> DES-ORPHAN-01
+    assert!(issues.iter().any(|i| i.code == "UML-INT-02" && !i.resolved));
+    assert!(issues.iter().any(|i| i.code == "DES-ORPHAN-01" && !i.resolved));
+
+    let rolled = rollback_journal(&proj_path, Some(&res.journal_id)).unwrap();
+    assert!(rolled.elements.is_empty());
+    assert!(rolled.diagrams.is_empty());
+    assert!(rolled.packages.is_empty());
+    assert!(rolled.journal.is_empty());
+
+    // 验证日志上限 30 条截断
+    let mut cap_doc = ProjectDocument::new("p-cap", "Cap", "");
+    for i in 0..35 {
+        apply_batch_in_memory(
+            &mut cap_doc,
+            JournalActor::Human,
+            &format!("step-{i}"),
+            vec![],
+        )
+        .unwrap();
+    }
+    assert_eq!(cap_doc.journal.len(), 30);
+}
+
+#[test]
+fn traceability_rules_provision_ooad_and_three_stage_scaffold() {
+    let dir = tempfile::tempdir().unwrap();
+    let proj_path = dir.path().join("trace.json");
+    create_project(&proj_path, "Trace", "").unwrap();
+
+    let clauses = slice_plain_text_clauses("用户可提交退款申请。\n支付成功后系统自动扣减库存。", 1);
+    let c1_id = clauses[0].id.clone();
+
+    apply_batch(
+        &proj_path,
+        JournalActor::Agent,
+        "seed baseline and shallow model",
+        vec![
+            BatchOp::UpsertSourceDocument {
+                ref_id: Some("$src".into()),
+                id: None,
+                title: "核心交易需求".into(),
+                format: SourceFormat::PlainText,
+                raw_path: None,
+                imported_at: "2026-11-27T00:00:00Z".into(),
+                clauses,
+            },
+            BatchOp::UpsertGlossaryTerm {
+                ref_id: Some("$gls".into()),
+                id: None,
+                term_zh: "退款单".into(),
+                term_en: "RefundOrder".into(),
+                definition: "用户发起的资金原路退回凭据".into(),
+                forbidden_synonyms: vec!["退货单".into()],
+            },
+            BatchOp::UpsertRequirement {
+                ref_id: Some("$fr1".into()),
+                id: None,
+                code: "FR-01".into(),
+                category: RequirementCategory::Functional,
+                priority: RequirementPriority::P0,
+                status: RequirementStatus::Confirmed,
+                title: "提交退款申请".into(),
+                description: "允许用户发起退款".into(),
+                probe_dimension: None,
+                gap_note: None,
+                source_clause_ids: vec![c1_id],
+                acceptance_criteria: vec![AcceptanceCriterion {
+                    id: "ac-1".into(),
+                    code: "AC-01".into(),
+                    description: "生成待审退款记录".into(),
+                    verified_by_element_ids: vec![],
+                    verified_by_relation_ids: vec![],
+                }],
+                ooad: OoadExtraction {
+                    objects: vec![OoadObjectRef {
+                        term: "退款单".into(),
+                        target: "RefundOrder".into(),
+                        kind: SemanticKind::Class,
+                        element_id: Some("$cls1".into()),
+                    }],
+                    behaviors: vec![OoadMemberRef {
+                        term: "提交退款".into(),
+                        member_dsl: "+ submitRefund(): void".into(),
+                        target_element_id: Some("$cls1".into()),
+                        member_name: "submitRefund".into(),
+                        kind: OoadMemberKind::Method,
+                    }],
+                    attributes: vec![],
+                    metrics: vec![],
+                },
+                stakeholder: Some("买家".into()),
+            },
+            BatchOp::UpsertRequirement {
+                ref_id: Some("$br1".into()),
+                id: None,
+                code: "BR-01".into(),
+                category: RequirementCategory::BusinessRule,
+                priority: RequirementPriority::P0,
+                status: RequirementStatus::Assumption,
+                title: "超时自动审核".into(),
+                description: "假设 48h 未处理自动同意".into(),
+                probe_dimension: Some("逆向与异常边界".into()),
+                gap_note: Some("原文未说明审核超时规则".into()),
+                source_clause_ids: vec![],
+                acceptance_criteria: vec![],
+                ooad: OoadExtraction::default(),
+                stakeholder: None,
+            },
+            BatchOp::UpsertElement {
+                ref_id: Some("$uc1".into()),
+                id: None,
+                kind: SemanticKind::UseCase,
+                name: "提交退款".into(),
+                logical_name: None,
+                package_id: None,
+                code: None,
+                stereotypes: vec![],
+                description: "".into(),
+                attributes: vec![],
+                operations: vec![],
+                columns: vec![],
+                enum_literals: vec![],
+                state_behaviors: None,
+                requirement_ids: vec!["$fr1".into()],
+                agent_added: true,
+            },
+            BatchOp::UpsertElement {
+                ref_id: Some("$cls1".into()),
+                id: None,
+                kind: SemanticKind::Class,
+                name: "RefundOrder".into(),
+                logical_name: Some("退款单".into()),
+                package_id: None,
+                code: None,
+                stereotypes: vec![],
+                description: "".into(),
+                attributes: vec![],
+                operations: vec![],
+                columns: vec![],
+                enum_literals: vec![],
+                state_behaviors: None,
+                requirement_ids: vec![],
+                agent_added: true,
+            },
+            BatchOp::UpsertElement {
+                ref_id: Some("$orphan".into()),
+                id: None,
+                kind: SemanticKind::Class,
+                name: "退货单".into(), // 命中禁用同义词、无 requirement_ids、未投影
+                logical_name: None,
+                package_id: None,
+                code: None,
+                stereotypes: vec![],
+                description: "".into(),
+                attributes: vec![],
+                operations: vec![],
+                columns: vec![],
+                enum_literals: vec![],
+                state_behaviors: None,
+                requirement_ids: vec![],
+                agent_added: true,
+            },
+            BatchOp::UpsertElement {
+                ref_id: Some("$ds1".into()),
+                id: None,
+                kind: SemanticKind::DataStore,
+                name: "D1 退款库".into(), // 孤立 DataStore，触发 DFD-BAL-01
+                logical_name: None,
+                package_id: None,
+                code: None,
+                stereotypes: vec![],
+                description: "".into(),
+                attributes: vec![],
+                operations: vec![],
+                columns: vec![],
+                enum_literals: vec![],
+                state_behaviors: None,
+                requirement_ids: vec!["$fr1".into()],
+                agent_added: true,
+            },
+            BatchOp::UpsertElement {
+                ref_id: Some("$tbl1".into()),
+                id: None,
+                kind: SemanticKind::Table,
+                name: "t_refund".into(),
+                logical_name: Some("退款表".into()),
+                package_id: None,
+                code: None,
+                stereotypes: vec![],
+                description: "".into(),
+                attributes: vec![],
+                operations: vec![],
+                columns: vec![ColumnDef {
+                    name: "order_id".into(),
+                    logical_name: Some("订单ID".into()),
+                    data_type: "BIGINT".into(),
+                    pk: false,
+                    fk: true,
+                    not_null: true,
+                    unique: false,
+                    default_value: None,
+                }], // fk == true 且无出向 ER 关系 -> ER-FK-03
+                enum_literals: vec![],
+                state_behaviors: None,
+                requirement_ids: vec!["$fr1".into()],
+                agent_added: true,
+            },
+        ],
+    )
+    .unwrap();
+
+    let mut doc1 = load_project(&proj_path).unwrap();
+    let report1 = compute_traceability(&doc1);
+    assert_eq!(report1.metrics.active_clauses, 2);
+    assert_eq!(report1.metrics.mapped_clauses, 1);
+    assert!((report1.metrics.clause_decomposition_rate - 0.5).abs() < 1e-6);
+    assert_eq!(report1.metrics.shallow_requirements, 1);
+    assert_eq!(report1.metrics.uncovered_requirements, 1);
+    assert_eq!(report1.rows[0].conclusion, TraceabilityConclusion::Shallow);
+    assert!(!report1.rows[0].flow_elements.is_empty());
+    assert!(!report1.rows[0].model_db_elements.is_empty());
+    assert_eq!(report1.rows[0].missing_ooad_members.len(), 1);
+    assert_eq!(report1.rows[0].missing_ooad_members[0].member_name, "submitRefund");
+    assert_eq!(report1.rows[1].conclusion, TraceabilityConclusion::Uncovered);
+
+    // 校验全部 10 类静态规则码均精准命中
+    let issues1 = validate_rules(&doc1);
+    let codes1: Vec<&str> = issues1.iter().map(|i| i.code.as_str()).collect();
+    for expected in [
+        "DFD-BAL-01",
+        "UML-INT-02",
+        "ER-FK-03",
+        "SRC-UNMAPPED-01",
+        "REQ-OPEN-01",
+        "REQ-UNCOV-01",
+        "REQ-SHALLOW-02",
+        "REQ-AC-03",
+        "DES-ORPHAN-01",
+        "GLS-DRIFT-01",
+    ] {
+        assert!(
+            codes1.contains(&expected),
+            "缺少规则码 {expected}，实际捕获: {codes1:?}"
+        );
+    }
+
+    // ConfirmRequirement 拍板 + ProvisionOoadMember 自动补建方法与绑定 requirement_id
+    let cls_id = report1.rows[0].missing_ooad_members[0]
+        .target_element_id
+        .clone()
+        .unwrap();
+    let fr1_id = report1.rows[0].requirement_id.clone();
+    let br1_id = report1.rows[1].requirement_id.clone();
+
+    apply_batch_in_memory(
+        &mut doc1,
+        JournalActor::Human,
+        "confirm BR and provision ooad member",
+        vec![
+            BatchOp::ConfirmRequirement {
+                id: br1_id.clone(),
+                resolved_note: Some("产品经理确认 48h 自动同意".into()),
+            },
+            BatchOp::ProvisionOoadMember {
+                requirement_id: Some(fr1_id.clone()),
+                target_element_id: cls_id.clone(),
+                kind: OoadMemberKind::Method,
+                member_dsl: "+ submitRefund(): void".into(),
+            },
+        ],
+    )
+    .unwrap();
+
+    assert_eq!(doc1.requirements[&br1_id].status, RequirementStatus::Confirmed);
+    assert!(doc1.elements[&cls_id].requirement_ids.contains(&fr1_id));
+    assert!(doc1.elements[&cls_id]
+        .operations
+        .iter()
+        .any(|op| op.name == "submitRefund"));
+
+    let report2 = compute_traceability(&doc1);
+    assert!(report2.rows[0].missing_ooad_members.is_empty());
+
+    // 预览与执行三阶建模脚手架（在已有需求的基础上自动补齐 L0/L1/L2 与带 alt 分支的时序图）
+    let sel = ScaffoldSelection::all();
+    let preview = preview_three_stage_scaffold(&doc1, &sel);
+    assert_eq!(preview.stages.len(), 3);
+    assert!(!preview.gate.ready); // 还有 c2_id 未映射
+    assert!(!preview.items.is_empty());
+
+    apply_three_stage_scaffold(&mut doc1, &sel, JournalActor::Agent).unwrap();
+    assert!(doc1
+        .diagrams
+        .values()
+        .any(|d| d.kind == DiagramKind::Sequence
+            && d.nodes.iter().any(|n| n.node_type == "combined-fragment" && n.custom_title.as_deref() == Some("alt"))));
+    assert!(doc1
+        .diagrams
+        .values()
+        .any(|d| d.kind == DiagramKind::EntityRelationship));
+    assert!(doc1
+        .diagrams
+        .values()
+        .any(|d| d.kind == DiagramKind::StateMachine));
+
+    // 空项目也可以执行三阶脚手架
+    let mut blank = ProjectDocument::new("p-scaf", "ScaffoldDemo", "");
+    let blank_preview = preview_three_stage_scaffold(&blank, &sel);
+    assert_eq!(blank_preview.stages.len(), 3);
+    assert!(blank_preview.gate.ready);
+    apply_three_stage_scaffold(&mut blank, &sel, JournalActor::Agent).unwrap();
+    assert!(!blank.diagrams.is_empty());
+    blank.validate_invariants().unwrap();
+}

@@ -1,0 +1,1467 @@
+//! 分图种自动布局与节点尺寸估算模块。
+//!
+//! 覆盖三大布局引擎：
+//! 1. 时序图二维约束布局（生命线顶部等距对齐 + 消息垂直步进 + 组合片段自适应包裹）；
+//! 2. 脑图树形布局（根节点向右子树加权展开）；
+//! 3. Sugiyama 分层有向图布局（DFS 破环、最长路径分层、重心法交叉最小化、网格定位、
+//!    `pinned` 节点坐标保护与碰撞推离、容器包围盒自适应与正交避让折线生成）。
+
+use astahrust_model::{
+    DiagramDocument, DiagramKind, EdgePresentation, EdgeRouteStyle, NodePresentation, Point2D,
+    ProjectDocument, RelationKind, SemanticElement, SemanticKind, Visibility,
+};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+const CANVAS_MARGIN_X: f64 = 60.0;
+const CANVAS_MARGIN_Y: f64 = 60.0;
+const SUGIYAMA_H_GAP: f64 = 84.0;
+const SUGIYAMA_V_GAP: f64 = 92.0;
+const COLLISION_PAD: f64 = 24.0;
+
+const SEQ_TOP_Y: f64 = 48.0;
+const SEQ_LIFELINE_MIN_STEP: f64 = 200.0;
+const SEQ_MSG_START_Y: f64 = 120.0;
+const SEQ_MSG_STEP_Y: f64 = 54.0;
+
+const MINDMAP_H_GAP: f64 = 72.0;
+const MINDMAP_V_GAP: f64 = 28.0;
+
+const CONTAINER_PAD_TOP: f64 = 42.0;
+const CONTAINER_PAD_SIDE: f64 = 28.0;
+
+/// 矩形包围盒简写 `(x, y, w, h)`。
+type Rect = (f64, f64, f64, f64);
+
+/// 估算字符串在渲染字体下的像素宽度（CJK 与全角字符按双倍宽近似）。
+pub(crate) fn estimate_text_width(text: &str, ascii_char_px: f64) -> f64 {
+    text.chars()
+        .map(|ch| {
+            if ch.is_ascii() {
+                ascii_char_px
+            } else {
+                ascii_char_px * 1.8
+            }
+        })
+        .sum()
+}
+
+/// 将可见性枚举转换为 UML 前缀字符。
+pub(crate) fn visibility_symbol(vis: Visibility) -> &'static str {
+    match vis {
+        Visibility::Public => "+",
+        Visibility::Private => "-",
+        Visibility::Protected => "#",
+        Visibility::Package => "~",
+    }
+}
+
+/// 解析节点实际代表的语义类型（优先读取 [`SemanticElement::kind`]，无绑定元素时按 `node_type` 推断）。
+pub(crate) fn resolve_node_kind(
+    el: Option<&SemanticElement>,
+    node: &NodePresentation,
+) -> Option<SemanticKind> {
+    if let Some(element) = el {
+        return Some(element.kind);
+    }
+    let normalized = node.node_type.trim().to_ascii_lowercase().replace('-', "_");
+    match normalized.as_str() {
+        "class" => Some(SemanticKind::Class),
+        "interface" => Some(SemanticKind::Interface),
+        "abstract" | "abstract_class" => Some(SemanticKind::AbstractClass),
+        "enum" => Some(SemanticKind::Enum),
+        "service" => Some(SemanticKind::Service),
+        "value_object" => Some(SemanticKind::ValueObject),
+        "component" => Some(SemanticKind::Component),
+        "node" => Some(SemanticKind::Node),
+        "artifact" => Some(SemanticKind::Artifact),
+        "port" => Some(SemanticKind::Port),
+        "actor" => Some(SemanticKind::Actor),
+        "use_case" | "usecase" => Some(SemanticKind::UseCase),
+        "system_boundary" | "boundary" => Some(SemanticKind::SystemBoundary),
+        "lifeline" | "participant" => Some(SemanticKind::Lifeline),
+        "combined_fragment" | "fragment" => Some(SemanticKind::CombinedFragment),
+        "action" => Some(SemanticKind::Action),
+        "decision" => Some(SemanticKind::Decision),
+        "fork_join" | "fork" | "join" => Some(SemanticKind::ForkJoin),
+        "swimlane" => Some(SemanticKind::Swimlane),
+        "initial_node" | "initial" => Some(SemanticKind::InitialNode),
+        "final_node" | "final" => Some(SemanticKind::FinalNode),
+        "object_node" => Some(SemanticKind::ObjectNode),
+        "state" => Some(SemanticKind::State),
+        "initial_state" => Some(SemanticKind::InitialState),
+        "final_state" => Some(SemanticKind::FinalState),
+        "choice_state" | "choice" => Some(SemanticKind::ChoiceState),
+        "process" => Some(SemanticKind::Process),
+        "external_entity" => Some(SemanticKind::ExternalEntity),
+        "data_store" | "datastore" => Some(SemanticKind::DataStore),
+        "table" | "entity" => Some(SemanticKind::Table),
+        "er_domain" | "domain" => Some(SemanticKind::ErDomain),
+        "requirement" => Some(SemanticKind::Requirement),
+        "test_case" | "testcase" => Some(SemanticKind::TestCase),
+        "mind_topic" | "topic" => Some(SemanticKind::MindTopic),
+        "note" => Some(SemanticKind::Note),
+        "text" => Some(SemanticKind::Text),
+        _ => None,
+    }
+}
+
+/// 判断节点是否为容器节点（`SystemBoundary` 或 `Swimlane`）。
+pub(crate) fn is_container_node(el: Option<&SemanticElement>, node: &NodePresentation) -> bool {
+    matches!(
+        resolve_node_kind(el, node),
+        Some(SemanticKind::SystemBoundary | SemanticKind::Swimlane)
+    )
+}
+
+/// 判断节点在时序图中是否作为生命线参与水平排布。
+fn is_sequence_lifeline(el: Option<&SemanticElement>, node: &NodePresentation) -> bool {
+    matches!(
+        resolve_node_kind(el, node),
+        Some(SemanticKind::Lifeline | SemanticKind::Actor)
+    )
+}
+
+/// 判断节点是否为时序图组合片段。
+fn is_combined_fragment(el: Option<&SemanticElement>, node: &NodePresentation) -> bool {
+    matches!(
+        resolve_node_kind(el, node),
+        Some(SemanticKind::CombinedFragment)
+    )
+}
+
+/// 提取节点展示标题。
+pub(crate) fn node_display_title<'a>(
+    el: Option<&'a SemanticElement>,
+    node: &'a NodePresentation,
+) -> &'a str {
+    if let Some(custom) = node.custom_title.as_deref() {
+        if !custom.trim().is_empty() {
+            return custom;
+        }
+    }
+    if let Some(element) = el {
+        if !element.name.trim().is_empty() {
+            return &element.name;
+        }
+    }
+    &node.id
+}
+
+/// 根据元素语义内容、视图选项与图表类型，确定性估算节点宽高 `(w, h)` 以防止渲染裁切。
+pub fn estimate_node_size(
+    el: Option<&SemanticElement>,
+    node: &NodePresentation,
+    kind: DiagramKind,
+) -> (f64, f64) {
+    let resolved_kind = resolve_node_kind(el, node);
+    let title = node_display_title(el, node);
+    let title_w = estimate_text_width(title, 8.2);
+
+    // 伪状态与小型控制节点尺寸固定或紧凑
+    match resolved_kind {
+        Some(SemanticKind::InitialNode | SemanticKind::InitialState) => return (28.0, 28.0),
+        Some(SemanticKind::FinalNode | SemanticKind::FinalState) => return (32.0, 32.0),
+        Some(SemanticKind::ChoiceState) => return (40.0, 40.0),
+        Some(SemanticKind::Decision) => {
+            if title.trim().is_empty() || title == node.id {
+                return (48.0, 48.0);
+            }
+            let side = (title_w + 36.0).clamp(56.0, 160.0);
+            return (side, 52.0);
+        }
+        Some(SemanticKind::ForkJoin) => return (120.0, 16.0),
+        _ => {}
+    }
+
+    // 折叠状态下仅展示标题栏
+    if node.view.collapsed {
+        let w = (title_w + 40.0).clamp(130.0, 320.0);
+        return (w, 42.0);
+    }
+
+    match resolved_kind {
+        Some(SemanticKind::Lifeline) => {
+            let stereo_w = el
+                .and_then(|e| e.stereotypes.first())
+                .map(|s| estimate_text_width(s, 7.2) + 24.0)
+                .unwrap_or(0.0);
+            let w = title_w.max(stereo_w) + 40.0;
+            (w.clamp(132.0, 280.0), 260.0)
+        }
+        Some(SemanticKind::CombinedFragment) => {
+            let guard_w = node
+                .custom_guard
+                .as_deref()
+                .map(|g| estimate_text_width(g, 7.4) + 32.0)
+                .unwrap_or(0.0);
+            let w = (title_w + 72.0).max(guard_w).clamp(240.0, 520.0);
+            let h = if node.custom_else.is_some() {
+                180.0
+            } else {
+                140.0
+            };
+            (w, h)
+        }
+        Some(SemanticKind::SystemBoundary | SemanticKind::Swimlane) => {
+            ((title_w + 64.0).clamp(260.0, 600.0), 200.0)
+        }
+        Some(SemanticKind::Actor) => {
+            if kind == DiagramKind::Sequence {
+                ((title_w + 40.0).clamp(132.0, 260.0), 260.0)
+            } else {
+                ((title_w + 28.0).clamp(84.0, 200.0), 92.0)
+            }
+        }
+        Some(SemanticKind::UseCase) => ((title_w + 52.0).clamp(136.0, 280.0), 64.0),
+        Some(SemanticKind::Table | SemanticKind::ErDomain) => {
+            let Some(element) = el else {
+                return ((title_w + 40.0).clamp(180.0, 320.0), 84.0);
+            };
+            let header_text_w = match element.logical_name.as_deref() {
+                Some(ln) if !ln.trim().is_empty() && ln != element.name => {
+                    estimate_text_width(&format!("{} ({ln})", element.name), 8.2)
+                }
+                _ => title_w,
+            };
+            let mut max_line_w = header_text_w;
+            for col in &element.columns {
+                let mut line = String::new();
+                if col.pk {
+                    line.push_str("PK ");
+                }
+                if col.fk {
+                    line.push_str("FK ");
+                }
+                line.push_str(&col.name);
+                if let Some(ln) = &col.logical_name {
+                    if !ln.trim().is_empty() {
+                        line.push_str(&format!(" / {ln}"));
+                    }
+                }
+                line.push_str(&format!(": {}", col.data_type));
+                if col.not_null {
+                    line.push_str(" NN");
+                }
+                if col.unique {
+                    line.push_str(" UQ");
+                }
+                max_line_w = max_line_w.max(estimate_text_width(&line, 7.4));
+            }
+            let w = (max_line_w + 40.0).clamp(184.0, 440.0);
+            let rows = element.columns.len().max(1) as f64;
+            let header_h = if element.stereotypes.is_empty() {
+                36.0
+            } else {
+                50.0
+            };
+            let h = (header_h + rows * 22.0 + 14.0).max(76.0);
+            (w, h)
+        }
+        Some(
+            SemanticKind::Class
+            | SemanticKind::Interface
+            | SemanticKind::AbstractClass
+            | SemanticKind::Enum
+            | SemanticKind::Service
+            | SemanticKind::ValueObject
+            | SemanticKind::Component
+            | SemanticKind::Node
+            | SemanticKind::Artifact
+            | SemanticKind::Port,
+        ) => {
+            let Some(element) = el else {
+                return ((title_w + 40.0).clamp(160.0, 320.0), 84.0);
+            };
+            let mut max_line_w = title_w;
+            if let Some(stereo) = element.stereotypes.first() {
+                max_line_w = max_line_w.max(estimate_text_width(&format!("<<{stereo}>>"), 7.4));
+            } else if matches!(
+                element.kind,
+                SemanticKind::Interface | SemanticKind::Enum | SemanticKind::Service | SemanticKind::Component
+            ) {
+                max_line_w = max_line_w.max(estimate_text_width("<<stereotype>>", 7.4));
+            }
+
+            let visible_attrs: Vec<String> = if node.view.show_attributes {
+                if element.kind == SemanticKind::Enum && !element.enum_literals.is_empty() {
+                    element.enum_literals.clone()
+                } else {
+                    element
+                        .attributes
+                        .iter()
+                        .filter(|a| !(node.view.hide_private && a.visibility == Visibility::Private))
+                        .map(|a| {
+                            let mult = a
+                                .multiplicity
+                                .as_deref()
+                                .map(|m| format!("[{m}]"))
+                                .unwrap_or_default();
+                            let def = a
+                                .default_value
+                                .as_deref()
+                                .map(|d| format!(" = {d}"))
+                                .unwrap_or_default();
+                            format!(
+                                "{} {}: {}{}{}",
+                                visibility_symbol(a.visibility),
+                                a.name,
+                                a.data_type,
+                                mult,
+                                def
+                            )
+                        })
+                        .collect()
+                }
+            } else {
+                Vec::new()
+            };
+
+            let visible_ops: Vec<String> = if node.view.show_operations {
+                element
+                    .operations
+                    .iter()
+                    .filter(|op| !(node.view.hide_private && op.visibility == Visibility::Private))
+                    .map(|op| {
+                        let params = op
+                            .params
+                            .iter()
+                            .map(|p| format!("{}: {}", p.name, p.data_type))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        format!(
+                            "{} {}({}): {}",
+                            visibility_symbol(op.visibility),
+                            op.name,
+                            params,
+                            op.return_type
+                        )
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            for line in visible_attrs.iter().chain(visible_ops.iter()) {
+                max_line_w = max_line_w.max(estimate_text_width(line, 7.4));
+            }
+
+            let has_stereo = !element.stereotypes.is_empty()
+                || matches!(
+                    element.kind,
+                    SemanticKind::Interface
+                        | SemanticKind::AbstractClass
+                        | SemanticKind::Enum
+                        | SemanticKind::Service
+                        | SemanticKind::ValueObject
+                        | SemanticKind::Component
+                );
+            let header_h = if has_stereo { 48.0 } else { 34.0 };
+            let attr_h = if node.view.show_attributes {
+                if visible_attrs.is_empty() {
+                    18.0
+                } else {
+                    visible_attrs.len() as f64 * 20.0 + 12.0
+                }
+            } else {
+                0.0
+            };
+            let op_h = if node.view.show_operations {
+                if visible_ops.is_empty() {
+                    18.0
+                } else {
+                    visible_ops.len() as f64 * 20.0 + 12.0
+                }
+            } else {
+                0.0
+            };
+            let w = (max_line_w + 36.0).clamp(164.0, 460.0);
+            let h = (header_h + attr_h + op_h + 6.0).max(68.0);
+            (w, h)
+        }
+        Some(SemanticKind::State) => {
+            let mut behavior_lines = Vec::new();
+            if let Some(beh) = el.and_then(|e| e.state_behaviors.as_ref()) {
+                if let Some(entry) = &beh.entry {
+                    if !entry.trim().is_empty() {
+                        behavior_lines.push(format!("entry / {entry}"));
+                    }
+                }
+                if let Some(do_act) = &beh.do_activity {
+                    if !do_act.trim().is_empty() {
+                        behavior_lines.push(format!("do / {do_act}"));
+                    }
+                }
+                if let Some(exit) = &beh.exit {
+                    if !exit.trim().is_empty() {
+                        behavior_lines.push(format!("exit / {exit}"));
+                    }
+                }
+            }
+            let max_line_w = behavior_lines
+                .iter()
+                .map(|line| estimate_text_width(line, 7.4))
+                .fold(title_w, f64::max);
+            let w = (max_line_w + 36.0).clamp(132.0, 380.0);
+            let h = if behavior_lines.is_empty() {
+                54.0
+            } else {
+                36.0 + behavior_lines.len() as f64 * 20.0 + 14.0
+            };
+            (w, h)
+        }
+        Some(SemanticKind::Process) => ((title_w + 46.0).clamp(132.0, 260.0), 68.0),
+        Some(SemanticKind::ExternalEntity) => ((title_w + 42.0).clamp(132.0, 250.0), 60.0),
+        Some(SemanticKind::DataStore) => ((title_w + 56.0).clamp(150.0, 280.0), 54.0),
+        Some(SemanticKind::MindTopic) => ((title_w + 38.0).clamp(112.0, 260.0), 44.0),
+        Some(SemanticKind::Requirement | SemanticKind::TestCase) => {
+            let code_w = el
+                .and_then(|e| e.code.as_deref())
+                .map(|c| estimate_text_width(c, 7.6) + 28.0)
+                .unwrap_or(0.0);
+            let desc = el.map(|e| e.description.as_str()).unwrap_or("");
+            let desc_lines = if desc.trim().is_empty() {
+                0
+            } else {
+                ((estimate_text_width(desc, 7.2) / 240.0).ceil() as usize).clamp(1, 3)
+            };
+            let w = title_w.max(code_w) + 36.0;
+            (w.clamp(176.0, 320.0), 56.0 + desc_lines as f64 * 18.0)
+        }
+        Some(SemanticKind::Note | SemanticKind::Text) => {
+            let content = el
+                .map(|e| {
+                    if e.description.trim().is_empty() {
+                        title
+                    } else {
+                        e.description.as_str()
+                    }
+                })
+                .unwrap_or(title);
+            let lines: Vec<&str> = content.lines().collect();
+            let line_count = lines.len().max(1);
+            let max_w = lines
+                .iter()
+                .map(|l| estimate_text_width(l, 7.4))
+                .fold(title_w, f64::max);
+            let w = (max_w + 32.0).clamp(140.0, 320.0);
+            let wrapped_extra = (max_w / (w - 28.0)).ceil().max(1.0) as usize;
+            let total_lines = line_count.max(wrapped_extra);
+            let h = (total_lines as f64 * 18.0 + 26.0).clamp(56.0, 240.0);
+            (w, h)
+        }
+        _ => ((title_w + 40.0).clamp(124.0, 280.0), 54.0),
+    }
+}
+
+/// 按图种对指定图表执行确定性自动布局。
+///
+/// 当 `preserve_pinned == true` 时，严格保留 `node.pinned == true` 节点的原 `(x, y)` 坐标不变，
+/// 并自动避让产生重叠的未锁定节点；当存在容器父节点（`SystemBoundary`/`Swimlane`）时，
+/// 按其全部子节点包围盒自动重算容器矩形。
+pub fn auto_layout_diagram(
+    doc: &mut ProjectDocument,
+    diagram_id: &str,
+    preserve_pinned: bool,
+) -> Result<(), String> {
+    let ProjectDocument {
+        elements, diagrams, ..
+    } = doc;
+    let diag = diagrams
+        .get_mut(diagram_id)
+        .ok_or_else(|| format!("Diagram not found: `{diagram_id}`"))?;
+
+    // 第一步：统一刷新所有未折叠、非容器节点的确定性尺寸
+    let diag_kind = diag.kind;
+    for node in &mut diag.nodes {
+        let el = node.element_id.as_deref().and_then(|id| elements.get(id));
+        if !node.view.collapsed && !is_container_node(el, node) {
+            let (w, h) = estimate_node_size(el, node, diag_kind);
+            node.w = w;
+            node.h = h;
+        }
+    }
+
+    if diag.nodes.is_empty() {
+        return Ok(());
+    }
+
+    // 第二步：按图种分派布局算法
+    match diag.kind {
+        DiagramKind::Sequence => layout_sequence(diag, elements, preserve_pinned),
+        DiagramKind::MindMap => layout_mindmap(diag, elements, preserve_pinned),
+        DiagramKind::Class
+        | DiagramKind::UseCase
+        | DiagramKind::Activity
+        | DiagramKind::StateMachine
+        | DiagramKind::Component
+        | DiagramKind::Deployment
+        | DiagramKind::CompositeStructure
+        | DiagramKind::Requirement
+        | DiagramKind::DataFlow
+        | DiagramKind::EntityRelationship
+        | DiagramKind::Communication
+        | DiagramKind::Timing
+        | DiagramKind::Matrix => layout_sugiyama(diag, elements, preserve_pinned),
+    }
+
+    Ok(())
+}
+
+/// 分支 1：时序图二维约束布局。
+fn layout_sequence(
+    diag: &mut DiagramDocument,
+    elements: &BTreeMap<String, SemanticElement>,
+    preserve_pinned: bool,
+) {
+    let mut lifeline_indices = Vec::new();
+    let mut fragment_indices = Vec::new();
+    let mut other_indices = Vec::new();
+
+    for (idx, node) in diag.nodes.iter().enumerate() {
+        let el = node.element_id.as_deref().and_then(|id| elements.get(id));
+        if is_combined_fragment(el, node) {
+            fragment_indices.push(idx);
+        } else if is_sequence_lifeline(el, node) {
+            lifeline_indices.push(idx);
+        } else {
+            other_indices.push(idx);
+        }
+    }
+
+    // 若存在既有 X 坐标且互不相同，按现有 X 从左到右排序；否则按节点数组顺序保留
+    let has_distinct_x = lifeline_indices.windows(2).any(|w| {
+        (diag.nodes[w[0]].x - diag.nodes[w[1]].x).abs() > f64::EPSILON
+    });
+    if has_distinct_x {
+        lifeline_indices.sort_by(|&a, &b| {
+            diag.nodes[a]
+                .x
+                .total_cmp(&diag.nodes[b].x)
+                .then_with(|| a.cmp(&b))
+        });
+    }
+
+    let max_lifeline_w = lifeline_indices
+        .iter()
+        .map(|&i| diag.nodes[i].w)
+        .fold(132.0, f64::max);
+    let step_x = SEQ_LIFELINE_MIN_STEP.max(max_lifeline_w + 68.0);
+
+    // 先收集锁定生命线区间，避免未锁定生命线重叠
+    let mut occupied_x: Vec<(f64, f64)> = Vec::new();
+    if preserve_pinned {
+        for &idx in &lifeline_indices {
+            let n = &diag.nodes[idx];
+            if n.pinned {
+                occupied_x.push((n.x, n.x + n.w));
+            }
+        }
+    }
+
+    let mut cursor_x = CANVAS_MARGIN_X;
+    for &idx in &lifeline_indices {
+        let n = &mut diag.nodes[idx];
+        if preserve_pinned && n.pinned {
+            continue;
+        }
+        loop {
+            let candidate_end = cursor_x + n.w;
+            let overlaps = occupied_x.iter().any(|&(ox0, ox1)| {
+                cursor_x < ox1 + 48.0 && candidate_end + 48.0 > ox0
+            });
+            if !overlaps {
+                break;
+            }
+            cursor_x += step_x;
+        }
+        n.x = cursor_x;
+        n.y = SEQ_TOP_Y;
+        occupied_x.push((n.x, n.x + n.w));
+        cursor_x += step_x;
+    }
+
+    // 按当前 y_offset 升序（无 y_offset 按数组顺序在后）递增分配消息 y_offset
+    let mut msg_order: Vec<usize> = (0..diag.edges.len()).collect();
+    msg_order.sort_by(|&a, &b| {
+        let ya = diag.edges[a].y_offset.unwrap_or(f64::INFINITY);
+        let yb = diag.edges[b].y_offset.unwrap_or(f64::INFINITY);
+        ya.total_cmp(&yb).then_with(|| a.cmp(&b))
+    });
+
+    for (rank, &edge_idx) in msg_order.iter().enumerate() {
+        let y = SEQ_MSG_START_Y + rank as f64 * SEQ_MSG_STEP_Y;
+        diag.edges[edge_idx].y_offset = Some(y);
+    }
+
+    // 计算生命线所需最小高度（覆盖全部消息）
+    let max_msg_y = diag
+        .edges
+        .iter()
+        .filter_map(|e| e.y_offset)
+        .fold(SEQ_MSG_START_Y, f64::max);
+    let required_lifeline_h = (max_msg_y + 72.0).max(260.0);
+    for &idx in &lifeline_indices {
+        let n = &mut diag.nodes[idx];
+        n.h = n.h.max(required_lifeline_h);
+    }
+
+    // 为消息边生成中心线连接控制点
+    let node_centers: BTreeMap<String, (f64, f64)> = diag
+        .nodes
+        .iter()
+        .map(|n| (n.id.clone(), (n.x + n.w / 2.0, n.y)))
+        .collect();
+    for edge in &mut diag.edges {
+        if let (Some(&(sx, _)), Some(&(tx, _))) = (
+            node_centers.get(&edge.source_node_id),
+            node_centers.get(&edge.target_node_id),
+        ) {
+            let y = edge.y_offset.unwrap_or(SEQ_MSG_START_Y);
+            if edge.source_node_id == edge.target_node_id {
+                edge.waypoints = vec![
+                    Point2D { x: sx, y },
+                    Point2D { x: sx + 44.0, y },
+                    Point2D {
+                        x: sx + 44.0,
+                        y: y + 26.0,
+                    },
+                    Point2D { x: sx, y: y + 26.0 },
+                ];
+            } else {
+                edge.waypoints = vec![Point2D { x: sx, y }, Point2D { x: tx, y }];
+            }
+        }
+    }
+
+    // 自适应定位 CombinedFragment 组合片段包围所覆盖的生命线左右边界
+    if !lifeline_indices.is_empty() && !fragment_indices.is_empty() {
+        let min_ll_x = lifeline_indices
+            .iter()
+            .map(|&i| diag.nodes[i].x)
+            .fold(f64::INFINITY, f64::min);
+        let max_ll_right = lifeline_indices
+            .iter()
+            .map(|&i| diag.nodes[i].x + diag.nodes[i].w)
+            .fold(f64::NEG_INFINITY, f64::max);
+
+        let frag_count = fragment_indices.len();
+        let msg_span_top = SEQ_MSG_START_Y - 28.0;
+        let msg_span_bottom = (max_msg_y + 34.0).max(msg_span_top + 110.0);
+
+        for (f_rank, &frag_idx) in fragment_indices.iter().enumerate() {
+            let frag_id = diag.nodes[frag_idx].id.clone();
+            let prev_x = diag.nodes[frag_idx].x;
+            let prev_w = diag.nodes[frag_idx].w;
+            let is_pinned = preserve_pinned && diag.nodes[frag_idx].pinned;
+
+            // 若已有节点将此片段设为父节点，优先包裹其子生命线；否则检查原有水平区间覆盖或全覆盖
+            let mut covered_xs: Vec<(f64, f64)> = lifeline_indices
+                .iter()
+                .filter_map(|&li| {
+                    let ll = &diag.nodes[li];
+                    if ll.parent_node_id.as_deref() == Some(frag_id.as_str()) {
+                        Some((ll.x, ll.x + ll.w))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+
+            if covered_xs.is_empty() && prev_w > 0.0 && prev_x > 0.0 {
+                covered_xs = lifeline_indices
+                    .iter()
+                    .filter_map(|&li| {
+                        let ll = &diag.nodes[li];
+                        let cx = ll.x + ll.w / 2.0;
+                        if cx >= prev_x && cx <= prev_x + prev_w {
+                            Some((ll.x, ll.x + ll.w))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+            }
+
+            let (left_x, right_x) = if covered_xs.is_empty() {
+                (min_ll_x - 24.0, max_ll_right + 24.0)
+            } else {
+                let l = covered_xs.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+                let r = covered_xs
+                    .iter()
+                    .map(|p| p.1)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                (l - 24.0, r + 24.0)
+            };
+
+            let slice_h = ((msg_span_bottom - msg_span_top) / frag_count as f64).max(110.0);
+            let frag_y = msg_span_top + f_rank as f64 * (slice_h + 14.0);
+
+            let frag = &mut diag.nodes[frag_idx];
+            if !is_pinned {
+                frag.x = left_x.max(16.0);
+                frag.y = frag_y;
+            }
+            frag.w = (right_x - frag.x).max(200.0);
+            frag.h = slice_h;
+        }
+    }
+
+    // 放置其余辅助注记节点至生命线右侧避免遮挡
+    if !other_indices.is_empty() {
+        let mut right_edge = diag
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !other_indices.contains(i))
+            .map(|(_, n)| n.x + n.w)
+            .fold(CANVAS_MARGIN_X, f64::max);
+        right_edge += 48.0;
+        let mut note_y = SEQ_TOP_Y;
+        for &idx in &other_indices {
+            let n = &mut diag.nodes[idx];
+            if preserve_pinned && n.pinned {
+                continue;
+            }
+            n.x = right_edge;
+            n.y = note_y;
+            note_y += n.h + 28.0;
+        }
+    }
+}
+
+/// 分支 2：脑图子树高度加权向右展开树形布局。
+fn layout_mindmap(
+    diag: &mut DiagramDocument,
+    elements: &BTreeMap<String, SemanticElement>,
+    preserve_pinned: bool,
+) {
+    let n_count = diag.nodes.len();
+    let id_to_idx: BTreeMap<String, usize> = diag
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.id.clone(), i))
+        .collect();
+
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_count];
+    let mut in_deg = vec![0usize; n_count];
+
+    for edge in &diag.edges {
+        if let (Some(&u), Some(&v)) = (
+            id_to_idx.get(&edge.source_node_id),
+            id_to_idx.get(&edge.target_node_id),
+        ) {
+            if u != v && !adj[u].contains(&v) {
+                adj[u].push(v);
+                in_deg[v] += 1;
+            }
+        }
+    }
+
+    // 优先选择入度为 0 的 MindTopic，其次入度为 0 的节点，最后退化为首个节点
+    let mut roots: Vec<usize> = (0..n_count)
+        .filter(|&i| {
+            in_deg[i] == 0
+                && matches!(
+                    resolve_node_kind(
+                        diag.nodes[i]
+                            .element_id
+                            .as_deref()
+                            .and_then(|id| elements.get(id)),
+                        &diag.nodes[i]
+                    ),
+                    Some(SemanticKind::MindTopic)
+                )
+        })
+        .collect();
+    if roots.is_empty() {
+        roots = (0..n_count).filter(|&i| in_deg[i] == 0).collect();
+    }
+    if roots.is_empty() {
+        roots.push(0);
+    }
+
+    // 构建确定性生成森林（BFS 避免环路）
+    let mut visited = vec![false; n_count];
+    let mut tree_children: Vec<Vec<usize>> = vec![Vec::new(); n_count];
+    let mut forest_roots = Vec::new();
+
+    for r in roots.into_iter().chain(0..n_count) {
+        if visited[r] {
+            continue;
+        }
+        forest_roots.push(r);
+        visited[r] = true;
+        let mut queue = VecDeque::new();
+        queue.push_back(r);
+        while let Some(u) = queue.pop_front() {
+            for &v in &adj[u] {
+                if !visited[v] {
+                    visited[v] = true;
+                    tree_children[u].push(v);
+                    queue.push_back(v);
+                }
+            }
+        }
+    }
+
+    // 计算子树加权高度
+    let mut subtree_h = vec![0.0; n_count];
+    for &r in &forest_roots {
+        compute_mindmap_subtree_height(r, &tree_children, &diag.nodes, &mut subtree_h);
+    }
+
+    // 递归分配理想坐标
+    let mut target_pos: Vec<Option<(f64, f64)>> = vec![None; n_count];
+    let mut cur_top_y = CANVAS_MARGIN_Y;
+    for &r in &forest_roots {
+        assign_mindmap_coords(
+            r,
+            CANVAS_MARGIN_X,
+            cur_top_y,
+            &tree_children,
+            &subtree_h,
+            &diag.nodes,
+            &mut target_pos,
+        );
+        cur_top_y += subtree_h[r] + MINDMAP_V_GAP;
+    }
+
+    apply_positions_with_pinned_protection(diag, &target_pos, preserve_pinned);
+    route_orthogonal_edges(diag);
+}
+
+fn compute_mindmap_subtree_height(
+    u: usize,
+    children: &[Vec<usize>],
+    nodes: &[NodePresentation],
+    out: &mut [f64],
+) -> f64 {
+    let self_h = nodes[u].h + MINDMAP_V_GAP;
+    if children[u].is_empty() {
+        out[u] = self_h;
+        return self_h;
+    }
+    let children_sum: f64 = children[u]
+        .iter()
+        .map(|&c| compute_mindmap_subtree_height(c, children, nodes, out))
+        .sum();
+    let total = self_h.max(children_sum);
+    out[u] = total;
+    total
+}
+
+fn assign_mindmap_coords(
+    u: usize,
+    x: f64,
+    top_y: f64,
+    children: &[Vec<usize>],
+    subtree_h: &[f64],
+    nodes: &[NodePresentation],
+    out: &mut [Option<(f64, f64)>],
+) {
+    let y = top_y + (subtree_h[u] - MINDMAP_V_GAP - nodes[u].h).max(0.0) / 2.0;
+    out[u] = Some((x, y));
+
+    if children[u].is_empty() {
+        return;
+    }
+    let children_total: f64 = children[u].iter().map(|&c| subtree_h[c]).sum();
+    let mut child_y = top_y + (subtree_h[u] - children_total).max(0.0) / 2.0;
+    let next_x = x + nodes[u].w + MINDMAP_H_GAP;
+    for &c in &children[u] {
+        assign_mindmap_coords(c, next_x, child_y, children, subtree_h, nodes, out);
+        child_y += subtree_h[c];
+    }
+}
+
+/// 分支 3：Sugiyama 分层有向图布局。
+fn layout_sugiyama(
+    diag: &mut DiagramDocument,
+    elements: &BTreeMap<String, SemanticElement>,
+    preserve_pinned: bool,
+) {
+    let n_count = diag.nodes.len();
+    let id_to_idx: BTreeMap<String, usize> = diag
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.id.clone(), i))
+        .collect();
+
+    let is_container: Vec<bool> = diag
+        .nodes
+        .iter()
+        .map(|n| {
+            let el = n.element_id.as_deref().and_then(|id| elements.get(id));
+            is_container_node(el, n)
+        })
+        .collect();
+
+    let ordinary_indices: Vec<usize> = (0..n_count).filter(|&i| !is_container[i]).collect();
+
+    if !ordinary_indices.is_empty() {
+        // 1. 建邻接有向图（忽略容器节点与自环；泛化/实现边翻转以让父类位于上方）
+        let mut raw_edges: Vec<(usize, usize)> = Vec::new();
+        for edge in &diag.edges {
+            let Some(&u) = id_to_idx.get(&edge.source_node_id) else {
+                continue;
+            };
+            let Some(&v) = id_to_idx.get(&edge.target_node_id) else {
+                continue;
+            };
+            if u == v || is_container[u] || is_container[v] {
+                continue;
+            }
+            let (from, to) = match edge.kind {
+                RelationKind::Generalization | RelationKind::Realization => (v, u),
+                _ => (u, v),
+            };
+            if !raw_edges.contains(&(from, to)) {
+                raw_edges.push((from, to));
+            }
+        }
+
+        // 2. DFS 反转回边消除所有有向环
+        let dag_edges = break_cycles_dfs(&ordinary_indices, &raw_edges);
+
+        // 3. 最长路径拓扑排序分配 layer
+        let layer_of = assign_longest_path_layers(&ordinary_indices, &dag_edges);
+        let max_layer = layer_of.values().copied().max().unwrap_or(0);
+        let mut layers: Vec<Vec<usize>> = vec![Vec::new(); max_layer + 1];
+        for &u in &ordinary_indices {
+            let l = layer_of.get(&u).copied().unwrap_or(0);
+            layers[l].push(u);
+        }
+
+        // 4. 构建层间邻接表并执行 3 轮重心（Barycenter）启发式排序减少边交叉
+        let mut preds: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        let mut succs: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for &(u, v) in &dag_edges {
+            succs.entry(u).or_default().push(v);
+            preds.entry(v).or_default().push(u);
+        }
+        for _ in 0..3 {
+            // 自顶向下
+            for l in 1..layers.len() {
+                let prev_pos = layer_position_map(&layers[l - 1]);
+                sort_layer_by_barycenter(&mut layers[l], &preds, &prev_pos);
+            }
+            // 自底向上
+            for l in (0..layers.len().saturating_sub(1)).rev() {
+                let next_pos = layer_position_map(&layers[l + 1]);
+                sort_layer_by_barycenter(&mut layers[l], &succs, &next_pos);
+            }
+        }
+
+        // 5. 计算网格坐标（水平间距 >= 72，垂直间距 >= 84）
+        let layer_widths: Vec<f64> = layers
+            .iter()
+            .map(|row| {
+                if row.is_empty() {
+                    0.0
+                } else {
+                    row.iter().map(|&u| diag.nodes[u].w).sum::<f64>()
+                        + (row.len().saturating_sub(1) as f64) * SUGIYAMA_H_GAP
+                }
+            })
+            .collect();
+        let max_row_w = layer_widths.iter().copied().fold(0.0, f64::max);
+
+        // 若存在锁定节点，尝试将网格中心对齐锁定节点平均中心，使布局视觉衔接更自然
+        let pinned_center_x = if preserve_pinned {
+            let pinned_xs: Vec<f64> = ordinary_indices
+                .iter()
+                .filter(|&&i| diag.nodes[i].pinned)
+                .map(|&i| diag.nodes[i].x + diag.nodes[i].w / 2.0)
+                .collect();
+            if pinned_xs.is_empty() {
+                None
+            } else {
+                Some(pinned_xs.iter().sum::<f64>() / pinned_xs.len() as f64)
+            }
+        } else {
+            None
+        };
+        let canvas_center_x = pinned_center_x
+            .unwrap_or(CANVAS_MARGIN_X + max_row_w / 2.0)
+            .max(CANVAS_MARGIN_X + max_row_w / 2.0);
+
+        let mut target_pos: Vec<Option<(f64, f64)>> = vec![None; n_count];
+        let mut cur_y = CANVAS_MARGIN_Y;
+
+        for (l, row) in layers.iter().enumerate() {
+            if row.is_empty() {
+                continue;
+            }
+            let row_w = layer_widths[l];
+            let mut cur_x = (canvas_center_x - row_w / 2.0).max(CANVAS_MARGIN_X);
+            let mut row_max_bottom = cur_y;
+
+            for &u in row {
+                let n = &diag.nodes[u];
+                target_pos[u] = Some((cur_x, cur_y));
+                let eff_y = if preserve_pinned && n.pinned {
+                    n.y
+                } else {
+                    cur_y
+                };
+                row_max_bottom = row_max_bottom.max(eff_y + n.h);
+                cur_x += n.w + SUGIYAMA_H_GAP;
+            }
+            cur_y = row_max_bottom + SUGIYAMA_V_GAP;
+        }
+
+        // 6. 保护 pinned 坐标并推离重叠的未锁定节点
+        apply_positions_with_pinned_protection(diag, &target_pos, preserve_pinned);
+    }
+
+    // 7. 若存在容器节点（SystemBoundary/Swimlane），按子节点包围盒自适应计算容器坐标与尺寸
+    update_container_bounds(diag, &is_container, preserve_pinned);
+
+    // 8. 为正交连线生成避让不贴边的折线控制点
+    route_orthogonal_edges(diag);
+}
+
+/// 使用 DFS 检测并反转回边，返回保证无环的有向边集合。
+fn break_cycles_dfs(nodes: &[usize], edges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut adj: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for &(u, v) in edges {
+        adj.entry(u).or_default().push(v);
+    }
+    // state: 0 = 未访问, 1 = 访问栈中, 2 = 已完成
+    let mut state: BTreeMap<usize, u8> = BTreeMap::new();
+    let mut back_edges: BTreeSet<(usize, usize)> = BTreeSet::new();
+
+    for &start in nodes {
+        if state.get(&start).copied().unwrap_or(0) != 0 {
+            continue;
+        }
+        dfs_mark_back_edges(start, &adj, &mut state, &mut back_edges);
+    }
+
+    let mut dag_edges = Vec::with_capacity(edges.len());
+    for &(u, v) in edges {
+        let candidate = if back_edges.contains(&(u, v)) {
+            (v, u)
+        } else {
+            (u, v)
+        };
+        if candidate.0 != candidate.1 && !dag_edges.contains(&candidate) {
+            dag_edges.push(candidate);
+        }
+    }
+    dag_edges
+}
+
+fn dfs_mark_back_edges(
+    u: usize,
+    adj: &BTreeMap<usize, Vec<usize>>,
+    state: &mut BTreeMap<usize, u8>,
+    back_edges: &mut BTreeSet<(usize, usize)>,
+) {
+    state.insert(u, 1);
+    if let Some(neighbors) = adj.get(&u) {
+        for &v in neighbors {
+            match state.get(&v).copied().unwrap_or(0) {
+                0 => dfs_mark_back_edges(v, adj, state, back_edges),
+                1 => {
+                    back_edges.insert((u, v));
+                }
+                _ => {}
+            }
+        }
+    }
+    state.insert(u, 2);
+}
+
+/// 基于 Kahn 拓扑排序与最长路径为 DAG 节点分配层级。
+fn assign_longest_path_layers(nodes: &[usize], edges: &[(usize, usize)]) -> BTreeMap<usize, usize> {
+    let mut in_deg: BTreeMap<usize, usize> = nodes.iter().map(|&u| (u, 0)).collect();
+    let mut adj: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for &(u, v) in edges {
+        adj.entry(u).or_default().push(v);
+        *in_deg.entry(v).or_insert(0) += 1;
+    }
+
+    let mut queue: VecDeque<usize> = in_deg
+        .iter()
+        .filter_map(|(&u, &deg)| if deg == 0 { Some(u) } else { None })
+        .collect();
+    let mut layer: BTreeMap<usize, usize> = nodes.iter().map(|&u| (u, 0)).collect();
+    let mut visited_count = 0usize;
+
+    while let Some(u) = queue.pop_front() {
+        visited_count += 1;
+        let u_layer = layer.get(&u).copied().unwrap_or(0);
+        if let Some(neighbors) = adj.get(&u) {
+            for &v in neighbors {
+                let entry = layer.entry(v).or_insert(0);
+                if *entry < u_layer + 1 {
+                    *entry = u_layer + 1;
+                }
+                if let Some(deg) = in_deg.get_mut(&v) {
+                    *deg = deg.saturating_sub(1);
+                    if *deg == 0 {
+                        queue.push_back(v);
+                    }
+                }
+            }
+        }
+    }
+
+    // 防御性兜底：理论上 DAG 必然全访问，此处确保孤立/异常索引也具备确定层级
+    if visited_count < nodes.len() {
+        for &u in nodes {
+            layer.entry(u).or_insert(0);
+        }
+    }
+    layer
+}
+
+fn layer_position_map(row: &[usize]) -> BTreeMap<usize, f64> {
+    row.iter()
+        .enumerate()
+        .map(|(pos, &u)| (u, pos as f64))
+        .collect()
+}
+
+fn sort_layer_by_barycenter(
+    row: &mut [usize],
+    neighbors: &BTreeMap<usize, Vec<usize>>,
+    adj_pos: &BTreeMap<usize, f64>,
+) {
+    let current_pos = layer_position_map(row);
+    let mut weights: BTreeMap<usize, f64> = BTreeMap::new();
+    for &u in row.iter() {
+        let vals: Vec<f64> = neighbors
+            .get(&u)
+            .map(|list| list.iter().filter_map(|v| adj_pos.get(v).copied()).collect())
+            .unwrap_or_default();
+        let w = if vals.is_empty() {
+            current_pos.get(&u).copied().unwrap_or(0.0)
+        } else {
+            vals.iter().sum::<f64>() / vals.len() as f64
+        };
+        weights.insert(u, w);
+    }
+
+    row.sort_by(|a, b| {
+        let wa = weights.get(a).copied().unwrap_or(0.0);
+        let wb = weights.get(b).copied().unwrap_or(0.0);
+        wa.total_cmp(&wb).then_with(|| a.cmp(b))
+    });
+}
+
+/// 将目标坐标应用到节点，并在 `preserve_pinned == true` 时保留锁定节点且推离重叠的未锁定节点。
+fn apply_positions_with_pinned_protection(
+    diag: &mut DiagramDocument,
+    target_pos: &[Option<(f64, f64)>],
+    preserve_pinned: bool,
+) {
+    let mut placed_rects: Vec<Rect> = Vec::new();
+    let mut unpinned_order: Vec<usize> = Vec::new();
+
+    for (idx, pos_opt) in target_pos.iter().enumerate() {
+        if pos_opt.is_none() {
+            continue;
+        }
+        let n = &diag.nodes[idx];
+        if preserve_pinned && n.pinned {
+            placed_rects.push((n.x, n.y, n.w, n.h));
+        } else {
+            unpinned_order.push(idx);
+        }
+    }
+
+    // 按目标 (y, x) 顺序依次落位，保证确定性且自顶向下推离
+    unpinned_order.sort_by(|&a, &b| {
+        let pa = target_pos[a].unwrap_or((0.0, 0.0));
+        let pb = target_pos[b].unwrap_or((0.0, 0.0));
+        pa.1.total_cmp(&pb.1)
+            .then_with(|| pa.0.total_cmp(&pb.0))
+            .then_with(|| a.cmp(&b))
+    });
+
+    for idx in unpinned_order {
+        let (mut x, mut y) = target_pos[idx].unwrap_or((CANVAS_MARGIN_X, CANVAS_MARGIN_Y));
+        let w = diag.nodes[idx].w;
+        let h = diag.nodes[idx].h;
+
+        let mut resolved = false;
+        for _ in 0..240 {
+            let blocker = placed_rects
+                .iter()
+                .copied()
+                .find(|&obs| rects_overlap((x, y, w, h), obs, COLLISION_PAD));
+            let Some(obs) = blocker else {
+                resolved = true;
+                break;
+            };
+            let push_right = (obs.0 + obs.2 + COLLISION_PAD) - x;
+            let push_down = (obs.1 + obs.3 + COLLISION_PAD) - y;
+            if x + push_right + w <= 1600.0 && push_right <= push_down * 2.2 {
+                x += push_right;
+            } else {
+                y += push_down;
+            }
+        }
+
+        if !resolved {
+            let max_bottom = placed_rects
+                .iter()
+                .map(|r| r.1 + r.3)
+                .fold(CANVAS_MARGIN_Y, f64::max);
+            x = CANVAS_MARGIN_X;
+            y = max_bottom + COLLISION_PAD;
+        }
+
+        diag.nodes[idx].x = x;
+        diag.nodes[idx].y = y;
+        placed_rects.push((x, y, w, h));
+    }
+}
+
+fn rects_overlap(a: Rect, b: Rect, pad: f64) -> bool {
+    a.0 < b.0 + b.2 + pad
+        && a.0 + a.2 + pad > b.0
+        && a.1 < b.1 + b.3 + pad
+        && a.1 + a.3 + pad > b.1
+}
+
+/// 按子节点包围盒重新计算容器（`SystemBoundary`/`Swimlane`）的 `(x, y, w, h)`。
+fn update_container_bounds(
+    diag: &mut DiagramDocument,
+    is_container: &[bool],
+    preserve_pinned: bool,
+) {
+    let container_indices: Vec<usize> = (0..diag.nodes.len())
+        .filter(|&i| is_container[i])
+        .collect();
+    if container_indices.is_empty() {
+        return;
+    }
+
+    // 计算容器嵌套深度，先更新内层容器再更新外层容器
+    let id_to_idx: BTreeMap<String, usize> = diag
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.id.clone(), i))
+        .collect();
+
+    let mut depth_order: Vec<(usize, usize)> = container_indices
+        .iter()
+        .map(|&idx| {
+            let mut d = 0usize;
+            let mut cur = diag.nodes[idx].parent_node_id.as_deref();
+            let mut guard = 0usize;
+            while let Some(pid) = cur {
+                guard += 1;
+                if guard > diag.nodes.len() {
+                    break;
+                }
+                d += 1;
+                cur = id_to_idx
+                    .get(pid)
+                    .and_then(|&pi| diag.nodes[pi].parent_node_id.as_deref());
+            }
+            (d, idx)
+        })
+        .collect();
+    depth_order.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    for (_, c_idx) in depth_order {
+        let cid = diag.nodes[c_idx].id.clone();
+        let child_rects: Vec<Rect> = diag
+            .nodes
+            .iter()
+            .filter(|n| n.parent_node_id.as_deref() == Some(cid.as_str()))
+            .map(|n| (n.x, n.y, n.w, n.h))
+            .collect();
+
+        if child_rects.is_empty() {
+            continue;
+        }
+
+        let min_x = child_rects.iter().map(|r| r.0).fold(f64::INFINITY, f64::min);
+        let min_y = child_rects.iter().map(|r| r.1).fold(f64::INFINITY, f64::min);
+        let max_x = child_rects
+            .iter()
+            .map(|r| r.0 + r.2)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let max_y = child_rects
+            .iter()
+            .map(|r| r.1 + r.3)
+            .fold(f64::NEG_INFINITY, f64::max);
+
+        let target_x = min_x - CONTAINER_PAD_SIDE;
+        let target_y = min_y - CONTAINER_PAD_TOP;
+        let target_right = max_x + CONTAINER_PAD_SIDE;
+        let target_bottom = max_y + CONTAINER_PAD_SIDE;
+
+        let c_node = &mut diag.nodes[c_idx];
+        if preserve_pinned && c_node.pinned {
+            c_node.w = c_node.w.max((target_right - c_node.x).max(160.0));
+            c_node.h = c_node.h.max((target_bottom - c_node.y).max(120.0));
+        } else {
+            c_node.x = target_x;
+            c_node.y = target_y;
+            c_node.w = (target_right - target_x).max(160.0);
+            c_node.h = (target_bottom - target_y).max(120.0);
+        }
+    }
+}
+
+/// 为正交连线（`EdgeRouteStyle::Orthogonal`）的非自环边生成清晰折线控制点，
+/// 对同对节点之间的平行多边分配独立通道偏移以防重叠。
+fn route_orthogonal_edges(diag: &mut DiagramDocument) {
+    let node_rects: BTreeMap<String, Rect> = diag
+        .nodes
+        .iter()
+        .map(|n| (n.id.clone(), (n.x, n.y, n.w, n.h)))
+        .collect();
+    let all_rects: Vec<(String, Rect)> = diag
+        .nodes
+        .iter()
+        .map(|n| (n.id.clone(), (n.x, n.y, n.w, n.h)))
+        .collect();
+
+    // 统计无向节点对上的平行边数量与槽位索引
+    let mut pair_groups: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
+    for (idx, edge) in diag.edges.iter().enumerate() {
+        if edge.source_node_id == edge.target_node_id {
+            continue;
+        }
+        let key = if edge.source_node_id <= edge.target_node_id {
+            (edge.source_node_id.clone(), edge.target_node_id.clone())
+        } else {
+            (edge.target_node_id.clone(), edge.source_node_id.clone())
+        };
+        pair_groups.entry(key).or_default().push(idx);
+    }
+
+    let mut parallel_slot: Vec<(usize, usize)> = vec![(0, 1); diag.edges.len()];
+    for indices in pair_groups.values() {
+        let total = indices.len();
+        for (slot, &edge_idx) in indices.iter().enumerate() {
+            parallel_slot[edge_idx] = (slot, total);
+        }
+    }
+
+    for (idx, edge) in diag.edges.iter_mut().enumerate() {
+        if edge.style == EdgeRouteStyle::Straight {
+            edge.waypoints.clear();
+            continue;
+        }
+        if edge.source_node_id == edge.target_node_id {
+            continue;
+        }
+        let (Some(&src_r), Some(&tgt_r)) = (
+            node_rects.get(&edge.source_node_id),
+            node_rects.get(&edge.target_node_id),
+        ) else {
+            continue;
+        };
+
+        let (slot, total) = parallel_slot[idx];
+        let offset = (slot as f64 - (total as f64 - 1.0) / 2.0) * 18.0;
+
+        edge.waypoints = compute_orthogonal_waypoints(
+            edge,
+            src_r,
+            tgt_r,
+            offset,
+            &all_rects,
+        );
+    }
+}
+
+fn compute_orthogonal_waypoints(
+    edge: &EdgePresentation,
+    src: Rect,
+    tgt: Rect,
+    offset: f64,
+    all_rects: &[(String, Rect)],
+) -> Vec<Point2D> {
+    let scx = src.0 + src.2 / 2.0;
+    let scy = src.1 + src.3 / 2.0;
+    let tcx = tgt.0 + tgt.2 / 2.0;
+    let tcy = tgt.1 + tgt.3 / 2.0;
+
+    let vertical_clear = tgt.1 >= src.1 + src.3 - 4.0 || src.1 >= tgt.1 + tgt.3 - 4.0;
+    if vertical_clear {
+        let down = tcy >= scy;
+        let sx = (scx + offset).clamp(src.0 + 14.0, src.0 + src.2 - 14.0);
+        let tx = (tcx + offset).clamp(tgt.0 + 14.0, tgt.0 + tgt.2 - 14.0);
+        let sy = if down { src.1 + src.3 } else { src.1 };
+        let ty = if down { tgt.1 } else { tgt.1 + tgt.3 };
+        let mid_y = (sy + ty) / 2.0 + offset * 0.45;
+
+        // 检查垂直段是否穿越中间层节点，若穿越则绕行该节点外侧
+        let mut route_x_detour: Option<f64> = None;
+        for (nid, r) in all_rects {
+            if nid == &edge.source_node_id || nid == &edge.target_node_id {
+                continue;
+            }
+            let min_y = sy.min(ty) + 4.0;
+            let max_y = sy.max(ty) - 4.0;
+            if r.1 < max_y && r.1 + r.3 > min_y {
+                let hits_sx = sx >= r.0 - 8.0 && sx <= r.0 + r.2 + 8.0;
+                let hits_tx = tx >= r.0 - 8.0 && tx <= r.0 + r.2 + 8.0;
+                if hits_sx || hits_tx {
+                    let center = r.0 + r.2 / 2.0;
+                    let detour = if (sx + tx) / 2.0 <= center {
+                        r.0 - 22.0 + offset * 0.5
+                    } else {
+                        r.0 + r.2 + 22.0 + offset * 0.5
+                    };
+                    route_x_detour = Some(detour);
+                    break;
+                }
+            }
+        }
+
+        if let Some(dx) = route_x_detour {
+            let y1 = if down { sy + 20.0 } else { sy - 20.0 };
+            let y2 = if down { ty - 20.0 } else { ty + 20.0 };
+            return vec![
+                Point2D { x: sx, y: sy },
+                Point2D { x: sx, y: y1 },
+                Point2D { x: dx, y: y1 },
+                Point2D { x: dx, y: y2 },
+                Point2D { x: tx, y: y2 },
+                Point2D { x: tx, y: ty },
+            ];
+        }
+
+        if (sx - tx).abs() < 1.0 {
+            vec![Point2D { x: sx, y: sy }, Point2D { x: tx, y: ty }]
+        } else {
+            vec![
+                Point2D { x: sx, y: sy },
+                Point2D { x: sx, y: mid_y },
+                Point2D { x: tx, y: mid_y },
+                Point2D { x: tx, y: ty },
+            ]
+        }
+    } else {
+        let right = tcx >= scx;
+        let sx = if right { src.0 + src.2 } else { src.0 };
+        let tx = if right { tgt.0 } else { tgt.0 + tgt.2 };
+        let sy = (scy + offset).clamp(src.1 + 12.0, src.1 + src.3 - 12.0);
+        let ty = (tcy + offset).clamp(tgt.1 + 12.0, tgt.1 + tgt.3 - 12.0);
+        let mid_x = (sx + tx) / 2.0 + offset * 0.45;
+
+        if (sy - ty).abs() < 1.0 {
+            vec![Point2D { x: sx, y: sy }, Point2D { x: tx, y: ty }]
+        } else {
+            vec![
+                Point2D { x: sx, y: sy },
+                Point2D { x: mid_x, y: sy },
+                Point2D { x: mid_x, y: ty },
+                Point2D { x: tx, y: ty },
+            ]
+        }
+    }
+}
