@@ -1,0 +1,364 @@
+//! `AppState` 与 3 套内置演示项目集成测试。
+//!
+//! 覆盖：
+//! - 3 套独立演示项目初始化、`validate_invariants()` 100% 校验及特征状态断言；
+//! - 独立多项目会话路径隔离与切换；
+//! - 自写 SHA-256 指纹屏蔽与外部 MCP 进程改写后的 `poll_external_changes` 检出；
+//! - `move_nodes` 置 `pinned = true` 并落盘，`run_layout(..., true)` 保留其坐标；
+//! - `after-sales` 0 图工程调用 `preview_scaffold` & `apply_scaffold` 长出 5+ 张分层图并可 `rollback_journal` 原子回滚回 0 图。
+
+use std::collections::BTreeSet;
+
+use astahrust_app::demo::build_demo_projects;
+use astahrust_app::state::{AppState, NodeMoveUpdate};
+use astahrust_model::{DiagramLevel, JournalActor, RequirementStatus, TraceabilityConclusion};
+use astahrust_project::{apply_batch, BatchOp, ScaffoldSelection};
+use tempfile::tempdir;
+
+#[test]
+fn demos_pass_invariants_and_expose_expected_scenarios() {
+    let demos = build_demo_projects();
+    assert_eq!(demos.len(), 3);
+    for doc in &demos {
+        assert!(
+            doc.validate_invariants().is_ok(),
+            "演示项目 `{}` 未通过领域引用不变量校验: {:?}",
+            doc.id,
+            doc.validate_invariants().err()
+        );
+    }
+
+    let state = AppState::with_demos();
+    let wb = state.bootstrap_workbench().expect("bootstrap 失败");
+    assert_eq!(wb.sessions.len(), 3);
+    assert_eq!(wb.active_session_id, "order-center");
+
+    // 1. 电商订单系统：6 张图、5 段原文、9 条需求，存在孤儿与缺失 OOAD 成员
+    assert_eq!(wb.active.project.diagrams.len(), 6);
+    assert_eq!(wb.active.project.requirements.len(), 9);
+    let src_clauses: usize = wb
+        .active
+        .project
+        .source_documents
+        .values()
+        .map(|s| s.clauses.len())
+        .sum();
+    assert_eq!(src_clauses, 5);
+    assert!(
+        wb.active
+            .issues
+            .iter()
+            .any(|i| i.code == "DES-ORPHAN-01" && i.element_id.as_deref() == Some("el-oc-uc-coupon")),
+        "order-center 应包含孤儿用例触发 DES-ORPHAN-01"
+    );
+    assert!(
+        wb.active
+            .issues
+            .iter()
+            .any(|i| i.code == "REQ-OPEN-01"),
+        "order-center 应包含待拍板 Assumption 触发 REQ-OPEN-01"
+    );
+    assert!(
+        wb.active
+            .issues
+            .iter()
+            .any(|i| i.code == "SRC-UNMAPPED-01"),
+        "order-center 应包含未拆解原文触发 SRC-UNMAPPED-01"
+    );
+    let fr02_row = wb
+        .active
+        .traceability
+        .rows
+        .iter()
+        .find(|r| r.code == "FR-02")
+        .expect("应包含 FR-02");
+    assert_eq!(
+        fr02_row.missing_ooad_members.len(),
+        2,
+        "Order 类应缺 discountAmount 与 apportionDiscount 共 2 项成员"
+    );
+    assert!(
+        wb.active
+            .traceability
+            .rows
+            .iter()
+            .any(|r| r.code == "FR-03" && r.conclusion == TraceabilityConclusion::Shallow),
+        "FR-03 应为浅层覆盖 Shallow"
+    );
+    assert!(
+        wb.active
+            .traceability
+            .rows
+            .iter()
+            .any(|r| r.code == "FR-04" && r.conclusion == TraceabilityConclusion::Uncovered),
+        "FR-04 应为未覆盖 Uncovered"
+    );
+
+    // 2. 智慧教务系统：3 张图独立切换
+    let wb_sa = state.switch_session("smart-academic").expect("切换智慧教务失败");
+    assert_eq!(wb_sa.active_session_id, "smart-academic");
+    assert_eq!(wb_sa.active.project.diagrams.len(), 3);
+
+    // 3. 售后服务系统：初始 0 图 0 元素，4 原文 + 4 术语 + 6 需求
+    let wb_as = state.switch_session("after-sales").expect("切换售后服务失败");
+    assert_eq!(wb_as.active.project.diagrams.len(), 0);
+    assert_eq!(wb_as.active.project.elements.len(), 0);
+    assert_eq!(wb_as.active.project.glossary.len(), 4);
+    assert_eq!(wb_as.active.project.requirements.len(), 6);
+}
+
+#[test]
+fn self_write_is_suppressed_and_external_write_is_detected() {
+    let dir = tempdir().expect("创建临时目录失败");
+    let proj_a = dir.path().join("alpha.json");
+    let proj_b = dir.path().join("beta.json");
+
+    let state = AppState::with_demos();
+    let wb_a = state
+        .create_project_file(&proj_a.to_string_lossy(), "项目甲", "测试文件监听")
+        .expect("创建项目甲失败");
+    let sid_a = wb_a.active_session_id.clone();
+
+    let wb_b = state
+        .create_project_file(&proj_b.to_string_lossy(), "项目乙", "路径隔离验证")
+        .expect("创建项目乙失败");
+    let sid_b = wb_b.active_session_id.clone();
+    assert_ne!(sid_a, sid_b);
+
+    // 本进程调用 apply_batch 写入项目甲
+    let snap_after_self = state
+        .apply_batch(
+            &sid_a,
+            JournalActor::Human,
+            "自写创建类",
+            vec![BatchOp::UpsertElement {
+                ref_id: None,
+                id: Some("el-self-1".to_string()),
+                kind: astahrust_model::SemanticKind::Class,
+                name: "SelfOrder".to_string(),
+                logical_name: None,
+                package_id: None,
+                code: None,
+                stereotypes: vec![],
+                description: String::new(),
+                attributes: vec![],
+                operations: vec![],
+                columns: vec![],
+                enum_literals: vec![],
+                state_behaviors: None,
+                requirement_ids: vec![],
+                agent_added: false,
+            }],
+        )
+        .expect("自写 apply_batch 失败");
+    assert_eq!(snap_after_self.project.elements.len(), 1);
+    assert!(!snap_after_self.external_update);
+
+    // 自写指纹屏蔽：poll_external_changes 不得误报为外部变更
+    let self_poll = state.poll_external_changes();
+    assert!(
+        self_poll.is_empty(),
+        "本进程自写后 poll_external_changes 必须返回空，实际: {:?}",
+        self_poll.iter().map(|s| &s.session_id).collect::<Vec<_>>()
+    );
+
+    // 模拟外部 MCP 进程直接改写 proj_a 文件（为避免同毫秒 mtime 分辨率问题，长度也会明显变化）
+    apply_batch(
+        &proj_a,
+        JournalActor::Agent,
+        "MCP 外部新增服务类",
+        vec![BatchOp::UpsertElement {
+            ref_id: None,
+            id: Some("el-ext-2".to_string()),
+            kind: astahrust_model::SemanticKind::Service,
+            name: "ExternalAgentService".to_string(),
+            logical_name: Some("外部服务".to_string()),
+            package_id: None,
+            code: None,
+            stereotypes: vec![],
+            description: "由外部 MCP 写入的语义元素".to_string(),
+            attributes: vec![],
+            operations: vec![],
+            columns: vec![],
+            enum_literals: vec![],
+            state_behaviors: None,
+            requirement_ids: vec![],
+            agent_added: true,
+        }],
+    )
+    .expect("外部 apply_batch 失败");
+
+    let ext_updates = state.poll_external_changes();
+    assert_eq!(ext_updates.len(), 1, "应准确检出 1 个外部变更会话");
+    assert_eq!(ext_updates[0].session_id, sid_a);
+    assert!(ext_updates[0].external_update);
+    assert!(ext_updates[0].project.elements.contains_key("el-ext-2"));
+
+    // 项目乙必须完全隔离，不受项目甲外部修改影响
+    let wb_b_check = state.switch_session(&sid_b).expect("切换乙失败");
+    assert!(wb_b_check.active.project.elements.is_empty());
+
+    // 再次轮询不应重复触发
+    assert!(state.poll_external_changes().is_empty());
+}
+
+#[test]
+fn move_nodes_pins_and_survives_preserve_pinned_layout() {
+    let dir = tempdir().expect("创建临时目录失败");
+    let proj_path = dir.path().join("pin_test.json");
+
+    let state = AppState::with_demos();
+    let wb = state
+        .save_session_as("order-center", &proj_path.to_string_lossy())
+        .expect("另存为失败");
+    let sid = wb.active_session_id;
+
+    let snap = state
+        .move_nodes(
+            &sid,
+            "diag-oc-cls-l1",
+            vec![NodeMoveUpdate {
+                node_id: "nd-oc-cls-ord".to_string(),
+                x: 777.0,
+                y: 444.0,
+            }],
+        )
+        .expect("move_nodes 失败");
+
+    let moved_node = snap
+        .project
+        .diagrams
+        .get("diag-oc-cls-l1")
+        .unwrap()
+        .nodes
+        .iter()
+        .find(|n| n.id == "nd-oc-cls-ord")
+        .unwrap();
+    assert!(moved_node.pinned);
+    assert!((moved_node.x - 777.0).abs() < f64::EPSILON);
+    assert!((moved_node.y - 444.0).abs() < f64::EPSILON);
+
+    // 运行 preserve_pinned = true 自动布局后，人工坐标仍应保留
+    let after_layout = state
+        .run_layout(&sid, "diag-oc-cls-l1", true)
+        .expect("run_layout 失败");
+    let persisted_node = after_layout
+        .project
+        .diagrams
+        .get("diag-oc-cls-l1")
+        .unwrap()
+        .nodes
+        .iter()
+        .find(|n| n.id == "nd-oc-cls-ord")
+        .unwrap();
+    assert!(persisted_node.pinned);
+    assert!((persisted_node.x - 777.0).abs() < f64::EPSILON);
+    assert!((persisted_node.y - 444.0).abs() < f64::EPSILON);
+
+    // 验证磁盘确实持久化了该坐标
+    let reloaded = astahrust_project::load_project(&proj_path).expect("从磁盘重载失败");
+    let disk_node = reloaded
+        .diagrams
+        .get("diag-oc-cls-l1")
+        .unwrap()
+        .nodes
+        .iter()
+        .find(|n| n.id == "nd-oc-cls-ord")
+        .unwrap();
+    assert!(disk_node.pinned);
+    assert!((disk_node.x - 777.0).abs() < f64::EPSILON);
+}
+
+#[test]
+fn after_sales_scaffold_generates_layered_diagrams_and_rollbacks_atomically() {
+    let state = AppState::with_demos();
+    let sel = ScaffoldSelection::all();
+
+    // 确认未拍板规则 BR-002 触发准备闸门提示
+    let preview = state
+        .preview_scaffold("after-sales", sel.clone())
+        .expect("preview_scaffold 失败");
+    assert!(!preview.gate.ready);
+    assert_eq!(preview.gate.open_requirements, 1);
+
+    // 拍板确认 BR-002 后再次预览，准备闸门应绿灯通过
+    let confirmed_snap = state
+        .apply_batch(
+            "after-sales",
+            JournalActor::Human,
+            "确认 BR-002 运费规则",
+            vec![BatchOp::ConfirmRequirement {
+                id: "req-as-05".to_string(),
+                resolved_note: Some("非质量问题由买家承担运费，运费险自动赔付".to_string()),
+            }],
+        )
+        .expect("ConfirmRequirement 失败");
+    assert_eq!(
+        confirmed_snap.project.requirements.get("req-as-05").unwrap().status,
+        RequirementStatus::Confirmed
+    );
+
+    let ready_preview = state
+        .preview_scaffold("after-sales", sel.clone())
+        .expect("ready preview_scaffold 失败");
+    assert!(ready_preview.gate.ready);
+
+    // 执行三阶脚手架生成
+    let scaffolded = state
+        .apply_scaffold("after-sales", sel)
+        .expect("apply_scaffold 失败");
+    assert!(
+        scaffolded.project.validate_invariants().is_ok(),
+        "生成脚手架后应通过全量不变量校验"
+    );
+    assert!(
+        scaffolded.project.diagrams.len() >= 5,
+        "应至少生成 5 张关联分层图，实际为 {}",
+        scaffolded.project.diagrams.len()
+    );
+
+    let levels: BTreeSet<DiagramLevel> = scaffolded
+        .project
+        .diagrams
+        .values()
+        .map(|d| d.level)
+        .collect();
+    assert!(levels.contains(&DiagramLevel::L0));
+    assert!(levels.contains(&DiagramLevel::L1));
+    assert!(levels.contains(&DiagramLevel::L2));
+
+    // 验证导出的 SVG 与 Mermaid 可正常生成
+    let first_diag_id = scaffolded.project.diagrams.keys().next().unwrap().clone();
+    let svg = state
+        .export_diagram("after-sales", &first_diag_id, "svg")
+        .expect("导出 SVG 失败");
+    assert!(svg.contains("<svg"));
+    let mermaid = state
+        .export_diagram("after-sales", &first_diag_id, "mermaid")
+        .expect("导出 Mermaid 失败");
+    assert!(!mermaid.trim().is_empty());
+
+    // 原子回滚最近一条脚手架事务，应精准回到 0 张图
+    let rolled_back = state
+        .rollback_journal("after-sales", None)
+        .expect("rollback_journal 失败");
+    assert_eq!(rolled_back.project.diagrams.len(), 0);
+    assert_eq!(rolled_back.project.elements.len(), 0);
+}
+
+#[test]
+fn plain_text_import_with_auto_draft_updates_session_cleanly() {
+    let state = AppState::with_demos();
+    let text = "\
+# 1. 在线审批\n\
+- 员工提交请假申请后，部门经理在 24 小时内完成审批并更新考勤台账。\n\
+- 超过 3 天的年假申请必须由总监二次复核。\n";
+
+    let snap = state
+        .import_plain_text_as_source("after-sales", "补充审批需求", text, true)
+        .expect("导入纯文本需求失败");
+
+    assert_eq!(snap.project.source_documents.len(), 2);
+    assert!(snap.project.requirements.len() > 6);
+    assert!(snap.project.validate_invariants().is_ok());
+}

@@ -1,0 +1,172 @@
+/**
+ * 内联 Lucide 风格 1.5px SVG 工程图标组件（零外部图标库依赖）。
+ */
+
+import type { SemanticKind } from "../types/model";
+
+export type IconName =
+  | "brand"
+  | "search"
+  | "panelLeft"
+  | "panelRight"
+  | "panelBottom"
+  | "focus"
+  | "sun"
+  | "moon"
+  | "close"
+  | "plus"
+  | "chevronRight"
+  | "chevronDown"
+  | "folder"
+  | "diagram"
+  | "subdiag"
+  | "warn"
+  | "layout"
+  | "class"
+  | "interface"
+  | "service"
+  | "enum"
+  | "actor"
+  | "usecase"
+  | "boundary"
+  | "lifeline"
+  | "fragment"
+  | "table"
+  | "process"
+  | "entity"
+  | "store"
+  | "state"
+  | "init"
+  | "final"
+  | "edge"
+  | "dashedEdge"
+  | "genEdge"
+  | "compEdge"
+  | "note"
+  | "trash";
+
+const ICON_PATHS: Record<IconName, string> = {
+  brand:
+    '<rect x="3" y="3" width="8" height="8" rx="1.5"></rect><rect x="13" y="13" width="8" height="8" rx="1.5"></rect><path d="M11 7h5a1 1 0 0 1 1 1v5"></path>',
+  search:
+    '<circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.5-3.5"></path>',
+  panelLeft:
+    '<rect x="3" y="4" width="18" height="16" rx="2"></rect><path d="M9 4v16"></path>',
+  panelRight:
+    '<rect x="3" y="4" width="18" height="16" rx="2"></rect><path d="M15 4v16"></path>',
+  panelBottom:
+    '<rect x="3" y="4" width="18" height="16" rx="2"></rect><path d="M3 15h18"></path>',
+  focus:
+    '<path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"></path>',
+  sun: '<circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"></path>',
+  moon: '<path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z"></path>',
+  close: '<path d="M18 6 6 18M6 6l12 12"></path>',
+  plus: '<path d="M12 5v14M5 12h14"></path>',
+  chevronRight: '<path d="m9 18 6-6-6-6"></path>',
+  chevronDown: '<path d="m6 9 6 6 6-6"></path>',
+  folder:
+    '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path>',
+  diagram:
+    '<rect x="3" y="4" width="7" height="6" rx="1"></rect><rect x="14" y="14" width="7" height="6" rx="1"></rect><path d="M10 7h7v7"></path>',
+  subdiag:
+    '<rect x="3" y="3" width="18" height="18" rx="2"></rect><path d="M8 12h8M12 8v8"></path>',
+  warn: '<path d="M12 9v4M12 17h.01"></path><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"></path>',
+  layout:
+    '<rect x="3" y="3" width="7" height="7" rx="1"></rect><rect x="14" y="3" width="7" height="7" rx="1"></rect><rect x="8.5" y="14" width="7" height="7" rx="1"></rect><path d="M6.5 10v2.5h11V10M12 12.5V14"></path>',
+  class:
+    '<rect x="3" y="4" width="18" height="16" rx="1.5"></rect><path d="M3 10h18M3 15h18"></path>',
+  interface:
+    '<circle cx="12" cy="12" r="7"></circle><path d="M12 9v6M9 12h6"></path>',
+  service:
+    '<rect x="4" y="4" width="16" height="16" rx="3"></rect><path d="M8 12h8M12 8v8"></path>',
+  enum: '<rect x="4" y="4" width="16" height="16" rx="1.5"></rect><path d="M8 9h8M8 13h8M8 17h5"></path>',
+  actor:
+    '<circle cx="12" cy="6" r="2.5"></circle><path d="M12 8.5v6M7 11.5h10M12 14.5l-3.5 6M12 14.5l3.5 6"></path>',
+  usecase: '<ellipse cx="12" cy="12" rx="9" ry="5.5"></ellipse>',
+  boundary:
+    '<rect x="3" y="4" width="18" height="16" rx="1.5" stroke-dasharray="3 2"></rect>',
+  lifeline:
+    '<rect x="6" y="3" width="12" height="6" rx="1"></rect><path d="M12 9v12" stroke-dasharray="3 2"></path>',
+  fragment:
+    '<rect x="3" y="4" width="18" height="16" rx="1"></rect><path d="M3 9h7l2-2V4"></path>',
+  table:
+    '<rect x="3" y="4" width="18" height="16" rx="1.5"></rect><path d="M3 9h18M9 9v11"></path>',
+  process:
+    '<rect x="3" y="5" width="18" height="14" rx="4"></rect><path d="M3 10h18"></path>',
+  entity:
+    '<rect x="3" y="5" width="18" height="14" rx="1"></rect><path d="M6 12h12"></path>',
+  store: '<path d="M4 6h16M4 18h16M4 6v12M9 6v12"></path>',
+  state:
+    '<rect x="3" y="6" width="18" height="12" rx="5"></rect><path d="M3 11h18"></path>',
+  init: '<circle cx="12" cy="12" r="6" fill="currentColor"></circle>',
+  final:
+    '<circle cx="12" cy="12" r="8"></circle><circle cx="12" cy="12" r="4" fill="currentColor"></circle>',
+  edge: '<path d="M5 19L19 5M13 5h6v6"></path>',
+  dashedEdge:
+    '<path d="M5 19L19 5" stroke-dasharray="3 3"></path><path d="M13 5h6v6"></path>',
+  genEdge: '<path d="M4 19L15 8"></path><path d="M12 5l7 0 0 7z"></path>',
+  compEdge:
+    '<path d="M4 12h16M15 8l5 4-5 4"></path><path d="M4 12l3-2.5 3 2.5-3 2.5z" fill="currentColor"></path>',
+  note: '<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"></path><path d="M14 3v6h6"></path>',
+  trash:
+    '<path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14"></path>',
+};
+
+export function iconNameForSemanticKind(kind: SemanticKind): IconName {
+  switch (kind) {
+    case "table":
+      return "table";
+    case "actor":
+      return "actor";
+    case "use_case":
+      return "usecase";
+    case "system_boundary":
+      return "boundary";
+    case "service":
+      return "service";
+    case "interface":
+      return "interface";
+    case "enum":
+      return "enum";
+    case "process":
+      return "process";
+    case "external_entity":
+      return "entity";
+    case "data_store":
+      return "store";
+    case "state":
+      return "state";
+    case "initial_state":
+    case "initial_node":
+      return "init";
+    case "final_state":
+    case "final_node":
+      return "final";
+    case "lifeline":
+      return "lifeline";
+    case "combined_fragment":
+      return "fragment";
+    case "note":
+    case "text":
+      return "note";
+    default:
+      return "class";
+  }
+}
+
+export interface IconProps {
+  name: IconName;
+  size?: number;
+  className?: string;
+}
+
+export function Icon({ name, size = 14, className = "" }: IconProps) {
+  return (
+    <svg
+      className={`svg-icon ${className}`.trim()}
+      style={{ width: size, height: size }}
+      viewBox="0 0 24 24"
+      dangerouslySetInnerHTML={{ __html: ICON_PATHS[name] ?? ICON_PATHS.class }}
+    />
+  );
+}

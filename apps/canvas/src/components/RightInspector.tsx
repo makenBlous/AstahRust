@@ -1,0 +1,1676 @@
+/**
+ * 右侧全高上下文多态检查器（272px）：
+ * - 需求模式：`[规格定义 | 动名词拆解 | 溯源与落点]`
+ * - 模型模式：`[语义属性 | 图元视图 | 关联需求]`
+ *
+ * 所有编辑操作均通过 `applySessionBatch` 原子提交至 Rust 后端，支持跨图实时同步与事务回滚。
+ */
+
+import { useEffect, useState } from "react";
+import { parseMemberDsl } from "../api/tauriClient";
+import {
+  BUILTIN_REQ_VIEW_ID,
+  buildElementDiagramIndex,
+  buildNodeViewUpdateOp,
+  buildProvisionOoadMemberOp,
+  buildQuickEditAddMemberOp,
+  buildToggleRequirementBindingOp,
+  buildUpsertElementOp,
+  buildUpsertRequirementOp,
+  normalizeInspectorTab,
+  resolveInspectorMode,
+  type InspectorTabKey,
+} from "../store/workbenchHelpers";
+import type {
+  BatchOp,
+  DiagramDocument,
+  EdgeRouteStyle,
+  ErCardinality,
+  ErDisplayMode,
+  NodePresentation,
+  ProjectDocument,
+  RelationKind,
+  RequirementCategory,
+  RequirementPriority,
+  RequirementSpec,
+  SemanticElement,
+  TraceabilityReport,
+  WorkbenchSelection,
+} from "../types/model";
+import { Icon } from "./Icon";
+
+export interface RightInspectorProps {
+  hidden: boolean;
+  project: ProjectDocument;
+  traceability: TraceabilityReport;
+  activeTabId: string;
+  activeDiagram: DiagramDocument | null;
+  selection: WorkbenchSelection;
+  coverageLens: boolean;
+  busy: boolean;
+  onToggleCoverageLens: () => void;
+  onSelectRequirement: (reqId: string) => void;
+  onJumpToDiagram: (diagramId: string, elementId?: string | null) => void;
+  onJumpToReqClause: (clauseId: string) => void;
+  onCommitBatch: (summary: string, ops: BatchOp[]) => Promise<void>;
+  onNotify: (msg: string) => void;
+}
+
+const COLOR_SWATCHES = [
+  { key: "", label: "默认", bg: "var(--node-bg)", border: "var(--node-border)" },
+  { key: "blue", label: "蓝", bg: "var(--tint-blue-bg)", border: "var(--tint-blue-border)" },
+  { key: "emerald", label: "绿", bg: "var(--tint-emerald-bg)", border: "var(--tint-emerald-border)" },
+  { key: "amber", label: "琥珀", bg: "var(--tint-amber-bg)", border: "var(--tint-amber-border)" },
+  { key: "violet", label: "紫", bg: "var(--tint-violet-bg)", border: "var(--tint-violet-border)" },
+];
+
+export function RightInspector({
+  hidden,
+  project,
+  traceability,
+  activeTabId,
+  activeDiagram,
+  selection,
+  coverageLens,
+  busy,
+  onToggleCoverageLens,
+  onSelectRequirement,
+  onJumpToDiagram,
+  onJumpToReqClause,
+  onCommitBatch,
+  onNotify,
+}: RightInspectorProps) {
+  const [collapsed, setCollapsed] = useState(false);
+  const [rawTab, setRawTab] = useState<InspectorTabKey>("spec");
+
+  const modeInfo = resolveInspectorMode(activeTabId, selection);
+  const activeTab = normalizeInspectorTab(modeInfo.mode, rawTab);
+
+  // 本地受控表单草稿（在失焦/点击提交时原子推送至后端）
+  const [reqTitle, setReqTitle] = useState("");
+  const [reqDesc, setReqDesc] = useState("");
+  const [ooadTerm, setOoadTerm] = useState("");
+  const [ooadDsl, setOoadDsl] = useState("");
+  const [ooadKind, setOoadKind] = useState<"method" | "attribute">("method");
+  const [ooadTargetElId, setOoadTargetElId] = useState("");
+
+  const [elName, setElName] = useState("");
+  const [elLogicalName, setElLogicalName] = useState("");
+  const [elStereo, setElStereo] = useState("");
+  const [elDesc, setElDesc] = useState("");
+  const [memberDslInput, setMemberDslInput] = useState("");
+
+  const [edgeLabel, setEdgeLabel] = useState("");
+
+  const elemDiagIndex = buildElementDiagramIndex(project);
+  const traceRowMap = new Map(
+    traceability.rows.map((r) => [r.requirement_id, r] as const)
+  );
+
+  // 解析当前选中的需求 / 原始条款 / 节点 / 元素 / 边
+  const selectedReq: RequirementSpec | null =
+    selection.type === "requirement"
+      ? (project.requirements[selection.requirementId] ?? null)
+      : modeInfo.mode === "requirement" && selection.type !== "source"
+        ? (Object.values(project.requirements)[0] ?? null)
+        : null;
+
+  const selectedClause =
+    selection.type === "source"
+      ? (project.source_documents[selection.sourceDocId]?.clauses.find(
+          (c) => c.id === selection.clauseId
+        ) ?? null)
+      : null;
+
+  const selectedNode: NodePresentation | null =
+    selection.type === "node" && activeDiagram
+      ? (activeDiagram.nodes.find((n) => n.id === selection.nodeId) ?? null)
+      : null;
+
+  const selectedEdge =
+    selection.type === "edge" && activeDiagram
+      ? (activeDiagram.edges.find((e) => e.id === selection.edgeId) ?? null)
+      : null;
+
+  const selectedRelation =
+    selectedEdge?.relation_id
+      ? (project.relations[selectedEdge.relation_id] ?? null)
+      : null;
+
+  const selectedElementId =
+    selection.type === "node"
+      ? selection.elementId
+      : selection.type === "element"
+        ? selection.elementId
+        : null;
+
+  const selectedElement: SemanticElement | null = selectedElementId
+    ? (project.elements[selectedElementId] ?? null)
+    : null;
+
+  const targetableElements = Object.values(project.elements).filter(
+    (e) =>
+      e.kind === "class" ||
+      e.kind === "service" ||
+      e.kind === "interface" ||
+      e.kind === "table"
+  );
+
+  useEffect(() => {
+    if (selectedReq) {
+      setReqTitle(selectedReq.title);
+      setReqDesc(selectedReq.description);
+    }
+  }, [selectedReq?.id, selectedReq?.title, selectedReq?.description]);
+
+  useEffect(() => {
+    if (!ooadTargetElId && targetableElements[0]) {
+      setOoadTargetElId(targetableElements[0].id);
+    }
+  }, [targetableElements, ooadTargetElId]);
+
+  useEffect(() => {
+    if (selectedElement) {
+      setElName(selectedElement.name);
+      setElLogicalName(selectedElement.logical_name ?? "");
+      setElStereo(selectedElement.stereotypes.join(", "));
+      setElDesc(selectedElement.description);
+      setMemberDslInput("");
+    }
+  }, [
+    selectedElement?.id,
+    selectedElement?.name,
+    selectedElement?.logical_name,
+    selectedElement?.description,
+  ]);
+
+  useEffect(() => {
+    if (selectedEdge) {
+      setEdgeLabel(selectedEdge.label);
+    }
+  }, [selectedEdge?.id, selectedEdge?.label]);
+
+  const renderRequirementInspector = () => {
+    if (!selectedReq && selectedClause) {
+      const splitReqs = Object.values(project.requirements).filter((r) =>
+        r.source_clause_ids.includes(selectedClause.id)
+      );
+      return (
+        <>
+          <div className="req-card">
+            <div className="req-doc-meta">
+              {selectedClause.code}{" "}
+              {selectedClause.section ? `· ${selectedClause.section}` : ""}
+            </div>
+            <div className="req-quote">{selectedClause.text}</div>
+            <div
+              style={{
+                fontSize: 11,
+                color: "var(--text-secondary)",
+                marginTop: 6,
+              }}
+            >
+              {splitReqs.length > 0
+                ? `已拆解出 ${splitReqs.length} 项专业需求，点击下方卡片进入编辑：`
+                : "该原话尚未拆解为专业需求。"}
+            </div>
+          </div>
+          {splitReqs.map((r) => (
+            <div
+              key={r.id}
+              className="req-check-item"
+              onClick={() => onSelectRequirement(r.id)}
+            >
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                  }}
+                >
+                  <span className="req-code-badge">{r.code}</span>
+                  <span
+                    className={`status-pill ${r.status === "confirmed" ? "ok" : "warn"}`}
+                  >
+                    {r.status === "confirmed" ? "✓ 已确认" : "❓ 待确认"}
+                  </span>
+                </div>
+                <div style={{ fontWeight: 600, marginTop: 3 }}>{r.title}</div>
+              </div>
+            </div>
+          ))}
+        </>
+      );
+    }
+
+    if (!selectedReq) {
+      return (
+        <div style={{ color: "var(--text-muted)", padding: "12px 2px" }}>
+          当前项目暂无需求条目，请在「📄 项目需求」导入或拆解需求。
+        </div>
+      );
+    }
+
+    const row = traceRowMap.get(selectedReq.id);
+
+    if (activeTab === "spec") {
+      return (
+        <>
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              marginBottom: 8,
+            }}
+          >
+            <span className="req-code-badge">{selectedReq.code}</span>
+            <span
+              className={`status-pill ${selectedReq.status === "confirmed" ? "ok" : "warn"}`}
+            >
+              {selectedReq.status === "confirmed" ? "✓ 已确认" : "❓ 待确认细节"}
+            </span>
+          </div>
+
+          <div className="field-group">
+            <label className="field-label">需求标题</label>
+            <input
+              className="field-input"
+              value={reqTitle}
+              onChange={(e) => setReqTitle(e.target.value)}
+              onBlur={() => {
+                if (reqTitle.trim() && reqTitle !== selectedReq.title) {
+                  void onCommitBatch(`更新需求 ${selectedReq.code} 标题`, [
+                    buildUpsertRequirementOp(selectedReq, {
+                      title: reqTitle.trim(),
+                    }),
+                  ]);
+                }
+              }}
+            />
+          </div>
+
+          <div className="field-row-2">
+            <div>
+              <label className="field-label">需求类型</label>
+              <select
+                className="field-select"
+                value={selectedReq.category}
+                onChange={(e) =>
+                  void onCommitBatch(`更新需求 ${selectedReq.code} 类型`, [
+                    buildUpsertRequirementOp(selectedReq, {
+                      category: e.target.value as RequirementCategory,
+                    }),
+                  ])
+                }
+              >
+                <option value="functional">FR 功能需求</option>
+                <option value="business_rule">BR 业务规则</option>
+                <option value="non_functional">NFR 性能质量</option>
+                <option value="goal">Goal 业务目标</option>
+              </select>
+            </div>
+            <div>
+              <label className="field-label">优先级</label>
+              <select
+                className="field-select"
+                value={selectedReq.priority}
+                onChange={(e) =>
+                  void onCommitBatch(`更新需求 ${selectedReq.code} 优先级`, [
+                    buildUpsertRequirementOp(selectedReq, {
+                      priority: e.target.value as RequirementPriority,
+                    }),
+                  ])
+                }
+              >
+                <option value="P0">P0 (核心)</option>
+                <option value="P1">P1 (重要)</option>
+                <option value="P2">P2 (一般)</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="field-group">
+            <label className="field-label">规格描述</label>
+            <textarea
+              className="field-textarea"
+              value={reqDesc}
+              onChange={(e) => setReqDesc(e.target.value)}
+              onBlur={() => {
+                if (reqDesc !== selectedReq.description) {
+                  void onCommitBatch(`更新需求 ${selectedReq.code} 描述`, [
+                    buildUpsertRequirementOp(selectedReq, {
+                      description: reqDesc,
+                    }),
+                  ]);
+                }
+              }}
+            />
+          </div>
+
+          {selectedReq.status !== "confirmed" && (
+            <div
+              className="req-card"
+              style={{
+                borderColor: "var(--tint-amber-border)",
+                background: "var(--tint-amber-bg)",
+              }}
+            >
+              <div
+                style={{
+                  fontSize: 11,
+                  fontWeight: 600,
+                  color: "var(--status-warn)",
+                  marginBottom: 4,
+                }}
+              >
+                💡 待确认细节
+              </div>
+              <div
+                style={{
+                  fontSize: 11,
+                  color: "var(--text-secondary)",
+                  marginBottom: 8,
+                }}
+              >
+                {selectedReq.gap_note || "需业务方拍板确认后正式纳入基线"}
+              </div>
+              <button
+                className="tx-action-btn primary"
+                disabled={busy}
+                style={{ width: "100%" }}
+                onClick={() =>
+                  void onCommitBatch(`确认采纳 ${selectedReq.code}`, [
+                    {
+                      op: "confirm_requirement",
+                      id: selectedReq.id,
+                      resolved_note: selectedReq.gap_note ?? "已确认采纳",
+                    },
+                  ])
+                }
+              >
+                ✓ 确认采纳此规则
+              </button>
+            </div>
+          )}
+
+          {selectedReq.acceptance_criteria.length > 0 && (
+            <>
+              <div className="field-label" style={{ marginTop: 8 }}>
+                验收标准 ({row?.ac_verified ?? 0}/{row?.ac_total ?? selectedReq.acceptance_criteria.length})
+              </div>
+              {selectedReq.acceptance_criteria.map((ac) => {
+                const verified =
+                  ac.verified_by_element_ids.length > 0 ||
+                  ac.verified_by_relation_ids.length > 0;
+                return (
+                  <div
+                    key={ac.id}
+                    className="req-card"
+                    style={{ padding: "6px 8px", marginBottom: 5 }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        marginBottom: 2,
+                      }}
+                    >
+                      <strong
+                        style={{ fontFamily: "var(--font-mono)", fontSize: 10 }}
+                      >
+                        {ac.code}
+                      </strong>
+                      <span
+                        className={`status-pill ${verified ? "ok" : "muted"}`}
+                      >
+                        {verified ? "✓ 已印证" : "○ 待印证"}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: 11, color: "var(--text-secondary)" }}>
+                      {ac.description}
+                    </div>
+                  </div>
+                );
+              })}
+            </>
+          )}
+        </>
+      );
+    }
+
+    if (activeTab === "ooad") {
+      const ooad = selectedReq.ooad;
+      const missingList = row?.missing_ooad_members ?? [];
+
+      return (
+        <>
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              marginBottom: 7,
+            }}
+          >
+            <span className="req-code-badge">{selectedReq.code}</span>
+            <span style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+              OOAD 动名词五维拆解
+            </span>
+          </div>
+
+          <div className="ooad-group-card">
+            <div className="ooad-group-head">
+              <span>🟦 对象 (名词 ➔ 类/表)</span>
+              <span className="ref-badge">{ooad.objects.length}</span>
+            </div>
+            {ooad.objects.length === 0 ? (
+              <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                暂无识别对象
+              </div>
+            ) : (
+              ooad.objects.map((obj, idx) => {
+                const el = obj.element_id
+                  ? project.elements[obj.element_id]
+                  : null;
+                const refs = el ? (elemDiagIndex[el.id] ?? []) : [];
+                return (
+                  <div key={idx} className="ooad-ins-item">
+                    <div className="ooad-ins-top">
+                      <strong>
+                        {obj.term} ➔ {obj.target}
+                      </strong>
+                      <span className={`status-pill ${el ? "ok" : "warn"}`}>
+                        {el ? "✓ 已建" : "未建"}
+                      </span>
+                    </div>
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                      }}
+                    >
+                      <span className="ooad-dsl-code">{obj.kind}</span>
+                      {el && refs[0] && (
+                        <button
+                          className="qe-btn"
+                          onClick={() => onJumpToDiagram(refs[0], el.id)}
+                        >
+                          定位画布
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          <div className="ooad-group-card">
+            <div className="ooad-group-head">
+              <span>🟣 行为 (动词 ➔ 方法)</span>
+              <span className="ref-badge">{ooad.behaviors.length}</span>
+            </div>
+            {ooad.behaviors.length === 0 ? (
+              <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                暂无识别行为
+              </div>
+            ) : (
+              ooad.behaviors.map((beh, idx) => {
+                const missing = missingList.find(
+                  (m) => m.kind === beh.kind && m.member_name === beh.member_name
+                );
+                const targetId =
+                  missing?.target_element_id ?? beh.target_element_id;
+                return (
+                  <div key={idx} className="ooad-ins-item">
+                    <div className="ooad-ins-top">
+                      <strong>{beh.term}</strong>
+                      <span
+                        className={`status-pill ${missing ? "warn" : "ok"}`}
+                      >
+                        {missing ? "缺成员" : "✓ 已落地"}
+                      </span>
+                    </div>
+                    <div className="ooad-dsl-code">{beh.member_dsl}</div>
+                    {missing && targetId && (
+                      <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                        <button
+                          className="ooad-prov-btn"
+                          disabled={busy}
+                          onClick={() =>
+                            void onCommitBatch(`补建行为 ${beh.member_dsl}`, [
+                              buildProvisionOoadMemberOp(
+                                selectedReq.id,
+                                targetId,
+                                beh.kind,
+                                beh.member_dsl
+                              ),
+                            ])
+                          }
+                        >
+                          + 补建到类
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          <div className="ooad-group-card">
+            <div className="ooad-group-head">
+              <span>🟩 属性 (数据项 ➔ 属性/字段)</span>
+              <span className="ref-badge">{ooad.attributes.length}</span>
+            </div>
+            {ooad.attributes.length === 0 ? (
+              <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                暂无识别属性
+              </div>
+            ) : (
+              ooad.attributes.map((attr, idx) => {
+                const missing = missingList.find(
+                  (m) =>
+                    m.kind === attr.kind && m.member_name === attr.member_name
+                );
+                const targetId =
+                  missing?.target_element_id ?? attr.target_element_id;
+                return (
+                  <div key={idx} className="ooad-ins-item">
+                    <div className="ooad-ins-top">
+                      <strong>{attr.term}</strong>
+                      <span
+                        className={`status-pill ${missing ? "warn" : "ok"}`}
+                      >
+                        {missing ? "缺成员" : "✓ 已落地"}
+                      </span>
+                    </div>
+                    <div className="ooad-dsl-code">{attr.member_dsl}</div>
+                    {missing && targetId && (
+                      <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                        <button
+                          className="ooad-prov-btn"
+                          disabled={busy}
+                          onClick={() =>
+                            void onCommitBatch(`补建属性 ${attr.member_dsl}`, [
+                              buildProvisionOoadMemberOp(
+                                selectedReq.id,
+                                targetId,
+                                attr.kind,
+                                attr.member_dsl
+                              ),
+                            ])
+                          }
+                        >
+                          + 补建到类
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          {/* 快捷调用 ProvisionOoadMember */}
+          {targetableElements.length > 0 && (
+            <div
+              className="ooad-group-card"
+              style={{ borderStyle: "dashed" }}
+            >
+              <div className="field-label">+ 补建并绑定 OOAD 成员</div>
+              <div className="field-group">
+                <select
+                  className="field-select"
+                  value={ooadKind}
+                  onChange={(e) =>
+                    setOoadKind(e.target.value as "method" | "attribute")
+                  }
+                >
+                  <option value="method">行为 ➔ 类方法 (+ fn(): Type)</option>
+                  <option value="attribute">属性 ➔ 类属性 (- field: Type)</option>
+                </select>
+              </div>
+              <div className="field-group">
+                <input
+                  className="field-input"
+                  value={ooadTerm}
+                  onChange={(e) => setOoadTerm(e.target.value)}
+                  placeholder="中文词条（如：核销优惠券）"
+                />
+              </div>
+              <div className="field-group">
+                <input
+                  className="field-input"
+                  value={ooadDsl}
+                  onChange={(e) => setOoadDsl(e.target.value)}
+                  placeholder={
+                    ooadKind === "method"
+                      ? "+ redeemCoupon(code: String): boolean"
+                      : "- couponCode: String"
+                  }
+                />
+              </div>
+              <div className="field-group">
+                <select
+                  className="field-select"
+                  value={ooadTargetElId}
+                  onChange={(e) => setOoadTargetElId(e.target.value)}
+                >
+                  {targetableElements.map((te) => (
+                    <option key={te.id} value={te.id}>
+                      载体: {te.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <button
+                className="tx-action-btn primary"
+                style={{ width: "100%" }}
+                disabled={busy || !ooadDsl.trim() || !ooadTargetElId}
+                onClick={async () => {
+                  await onCommitBatch(
+                    `补建 OOAD 成员 ${ooadTerm || ooadDsl}`,
+                    [
+                      buildProvisionOoadMemberOp(
+                        selectedReq.id,
+                        ooadTargetElId,
+                        ooadKind,
+                        ooadDsl.trim()
+                      ),
+                    ]
+                  );
+                  setOoadTerm("");
+                  setOoadDsl("");
+                }}
+              >
+                + 补建并绑定需求
+              </button>
+            </div>
+          )}
+        </>
+      );
+    }
+
+    // Tab 3: trace 溯源与落点
+    const allClauses = Object.values(project.source_documents).flatMap((doc) =>
+      doc.clauses.map((c) => ({ docTitle: doc.title, clause: c }))
+    );
+    const linkedClauses = allClauses.filter((item) =>
+      selectedReq.source_clause_ids.includes(item.clause.id)
+    );
+    const candidateElems = Object.values(project.elements)
+      .filter(
+        (e) =>
+          e.kind !== "note" &&
+          e.kind !== "system_boundary" &&
+          e.kind !== "combined_fragment"
+      )
+      .sort((a, b) => {
+        const aIn = a.requirement_ids.includes(selectedReq.id) ? 0 : 1;
+        const bIn = b.requirement_ids.includes(selectedReq.id) ? 0 : 1;
+        return aIn - bIn;
+      });
+
+    return (
+      <>
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            marginBottom: 6,
+          }}
+        >
+          <span className="req-code-badge">{selectedReq.code}</span>
+          <button
+            className="qe-btn"
+            onClick={() => {
+              if (selectedReq.source_clause_ids[0]) {
+                onJumpToReqClause(selectedReq.source_clause_ids[0]);
+              }
+            }}
+          >
+            前往需求原文视图
+          </button>
+        </div>
+
+        <div className="field-label">
+          关联原始条款 ({linkedClauses.length})
+        </div>
+        {linkedClauses.length === 0 ? (
+          <div
+            style={{
+              fontSize: 11,
+              color: "var(--text-muted)",
+              marginBottom: 8,
+            }}
+          >
+            暂无关联原文条款
+          </div>
+        ) : (
+          linkedClauses.map(({ docTitle, clause }) => (
+            <div
+              key={clause.id}
+              className="req-card"
+              style={{ cursor: "pointer" }}
+              onClick={() => onJumpToReqClause(clause.id)}
+            >
+              <div className="req-doc-meta">
+                {clause.code} · {docTitle}
+              </div>
+              <div className="req-quote">{clause.text}</div>
+            </div>
+          ))
+        )}
+
+        <div className="field-label" style={{ marginTop: 8 }}>
+          设计落点元素（勾选建立/解除绑定）
+        </div>
+        {candidateElems.map((elem) => {
+          const checked = elem.requirement_ids.includes(selectedReq.id);
+          const refs = elemDiagIndex[elem.id] ?? [];
+          return (
+            <label
+              key={elem.id}
+              className={`req-check-item${checked ? " checked" : ""}`}
+            >
+              <input
+                type="checkbox"
+                checked={checked}
+                onChange={() =>
+                  void onCommitBatch(
+                    `${checked ? "解绑" : "绑定"} ${selectedReq.code} 与 ${elem.name}`,
+                    [buildToggleRequirementBindingOp(elem, selectedReq.id)]
+                  )
+                }
+                style={{ marginTop: 2 }}
+              />
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 4,
+                  }}
+                >
+                  <span
+                    style={{
+                      fontSize: 11,
+                      fontWeight: 600,
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {elem.name}
+                  </span>
+                  {refs.length > 0 ? (
+                    <button
+                      className="qe-btn"
+                      style={{ height: 17, padding: "0 5px", fontSize: 9.5 }}
+                      onClick={(ev) => {
+                        ev.preventDefault();
+                        onJumpToDiagram(refs[0], elem.id);
+                      }}
+                    >
+                      定位
+                    </button>
+                  ) : (
+                    <span className="ref-badge zero">×0</span>
+                  )}
+                </div>
+                <div style={{ fontSize: 10, color: "var(--text-muted)" }}>
+                  {elem.stereotypes[0] || elem.kind}
+                </div>
+              </div>
+            </label>
+          );
+        })}
+      </>
+    );
+  };
+
+  const renderModelInspector = () => {
+    if (activeTab === "properties") {
+      // 1) 连线属性编辑
+      if (selectedEdge && activeDiagram) {
+        const relKinds: RelationKind[] =
+          activeDiagram.kind === "entity-relationship"
+            ? ["er-identifying", "er-non-identifying"]
+            : activeDiagram.kind === "state-machine"
+              ? ["transition"]
+              : activeDiagram.kind === "data-flow"
+                ? ["data-flow"]
+                : [
+                    "association",
+                    "generalization",
+                    "realization",
+                    "composition",
+                    "aggregation",
+                    "dependency",
+                    "include",
+                    "extend",
+                    "sync-message",
+                    "async-message",
+                    "return-message",
+                  ];
+
+        return (
+          <>
+            <div
+              className="field-label"
+              style={{ color: "var(--accent-text)", marginBottom: 8 }}
+            >
+              关系与连线属性检查器
+            </div>
+            <div className="field-group">
+              <label className="field-label">连线标签</label>
+              <input
+                className="field-input"
+                value={edgeLabel}
+                onChange={(e) => setEdgeLabel(e.target.value)}
+                onBlur={() => {
+                  if (edgeLabel !== selectedEdge.label) {
+                    const ops: BatchOp[] = [
+                      {
+                        op: "update_edge_presentation",
+                        diagram_id: activeDiagram.id,
+                        edge_id: selectedEdge.id,
+                        label: edgeLabel,
+                      },
+                    ];
+                    if (selectedRelation) {
+                      ops.push({
+                        op: "upsert_relation",
+                        id: selectedRelation.id,
+                        kind: selectedRelation.kind,
+                        name: edgeLabel,
+                        source_id: selectedRelation.source_id,
+                        target_id: selectedRelation.target_id,
+                        stereotype: selectedRelation.stereotype ?? null,
+                        guard: selectedRelation.guard ?? null,
+                        effect: selectedRelation.effect ?? null,
+                        source_end: selectedRelation.source_end,
+                        target_end: selectedRelation.target_end,
+                      });
+                    }
+                    void onCommitBatch("更新连线标签", ops);
+                  }
+                }}
+              />
+            </div>
+
+            <div className="field-row-2">
+              <div>
+                <label className="field-label">关系类型</label>
+                <select
+                  className="field-select"
+                  value={selectedEdge.kind}
+                  onChange={(e) => {
+                    const nextKind = e.target.value as RelationKind;
+                    const ops: BatchOp[] = [];
+                    if (selectedRelation) {
+                      ops.push({
+                        op: "upsert_relation",
+                        id: selectedRelation.id,
+                        kind: nextKind,
+                        name: selectedRelation.name,
+                        source_id: selectedRelation.source_id,
+                        target_id: selectedRelation.target_id,
+                        stereotype: selectedRelation.stereotype ?? null,
+                        guard: selectedRelation.guard ?? null,
+                        effect: selectedRelation.effect ?? null,
+                        source_end: selectedRelation.source_end,
+                        target_end: selectedRelation.target_end,
+                      });
+                    }
+                    // 重新更新边展示通过 remove + add 或者仅修改关系，这里删除旧边再加新边以保留 kind
+                    ops.push({
+                      op: "remove_edge_presentation",
+                      diagram_id: activeDiagram.id,
+                      edge_id: selectedEdge.id,
+                    });
+                    ops.push({
+                      op: "add_edge_presentation",
+                      id: selectedEdge.id,
+                      diagram_id: activeDiagram.id,
+                      relation_id: selectedEdge.relation_id ?? null,
+                      kind: nextKind,
+                      source_node_id: selectedEdge.source_node_id,
+                      target_node_id: selectedEdge.target_node_id,
+                      label: selectedEdge.label,
+                      style: selectedEdge.style,
+                      waypoints: selectedEdge.waypoints,
+                      y_offset: selectedEdge.y_offset ?? null,
+                      source_label: selectedEdge.source_label ?? null,
+                      target_label: selectedEdge.target_label ?? null,
+                    });
+                    void onCommitBatch(`修改关系类型为 ${nextKind}`, ops);
+                  }}
+                >
+                  {relKinds.map((k) => (
+                    <option key={k} value={k}>
+                      {k}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="field-label">路由线型</label>
+                <select
+                  className="field-select"
+                  value={selectedEdge.style}
+                  onChange={(e) =>
+                    void onCommitBatch("修改连线路由样式", [
+                      {
+                        op: "update_edge_presentation",
+                        diagram_id: activeDiagram.id,
+                        edge_id: selectedEdge.id,
+                        style: e.target.value as EdgeRouteStyle,
+                      },
+                    ])
+                  }
+                >
+                  <option value="orthogonal">正交折线</option>
+                  <option value="straight">直线</option>
+                </select>
+              </div>
+            </div>
+
+            {activeDiagram.kind === "entity-relationship" &&
+              selectedRelation && (
+                <div className="field-row-2">
+                  <div>
+                    <label className="field-label">源端基数</label>
+                    <select
+                      className="field-select"
+                      value={selectedRelation.source_end.cardinality ?? "one"}
+                      onChange={(e) =>
+                        void onCommitBatch("更新 ER 源端基数", [
+                          {
+                            op: "upsert_relation",
+                            id: selectedRelation.id,
+                            kind: selectedRelation.kind,
+                            name: selectedRelation.name,
+                            source_id: selectedRelation.source_id,
+                            target_id: selectedRelation.target_id,
+                            source_end: {
+                              ...selectedRelation.source_end,
+                              cardinality: e.target.value as ErCardinality,
+                            },
+                            target_end: selectedRelation.target_end,
+                          },
+                        ])
+                      }
+                    >
+                      <option value="one">1 (||)</option>
+                      <option value="zero-one">0..1 (o|)</option>
+                      <option value="one-many">1..* (|&lt;)</option>
+                      <option value="zero-many">0..* (o&lt;)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="field-label">目标端基数</label>
+                    <select
+                      className="field-select"
+                      value={
+                        selectedRelation.target_end.cardinality ?? "one-many"
+                      }
+                      onChange={(e) =>
+                        void onCommitBatch("更新 ER 目标端基数", [
+                          {
+                            op: "upsert_relation",
+                            id: selectedRelation.id,
+                            kind: selectedRelation.kind,
+                            name: selectedRelation.name,
+                            source_id: selectedRelation.source_id,
+                            target_id: selectedRelation.target_id,
+                            source_end: selectedRelation.source_end,
+                            target_end: {
+                              ...selectedRelation.target_end,
+                              cardinality: e.target.value as ErCardinality,
+                            },
+                          },
+                        ])
+                      }
+                    >
+                      <option value="one">1 (||)</option>
+                      <option value="zero-one">0..1 (o|)</option>
+                      <option value="one-many">1..* (|&lt;)</option>
+                      <option value="zero-many">0..* (o&lt;)</option>
+                    </select>
+                  </div>
+                </div>
+              )}
+
+            <button
+              className="tx-action-btn"
+              style={{
+                width: "100%",
+                marginTop: 8,
+                color: "var(--status-danger)",
+              }}
+              onClick={() =>
+                void onCommitBatch("移除当前连线投影", [
+                  {
+                    op: "remove_edge_presentation",
+                    diagram_id: activeDiagram.id,
+                    edge_id: selectedEdge.id,
+                  },
+                ])
+              }
+            >
+              从当前图移除连线
+            </button>
+          </>
+        );
+      }
+
+      // 2) 纯图形节点（如组合片段 / 系统边界）
+      if (selectedNode && !selectedElement && activeDiagram) {
+        return (
+          <>
+            <div className="field-group">
+              <label className="field-label">图形标题 / 操作符</label>
+              <input
+                className="field-input"
+                defaultValue={selectedNode.custom_title ?? ""}
+                onBlur={(e) =>
+                  void onCommitBatch("更新图形标题", [
+                    {
+                      op: "update_node_presentation",
+                      diagram_id: activeDiagram.id,
+                      node_id: selectedNode.id,
+                      custom_title: e.target.value,
+                    },
+                  ])
+                }
+              />
+            </div>
+            {selectedNode.node_type.includes("fragment") && (
+              <>
+                <div className="field-group">
+                  <label className="field-label">条件守卫 (Guard)</label>
+                  <input
+                    className="field-input"
+                    defaultValue={selectedNode.custom_guard ?? ""}
+                    onBlur={(e) =>
+                      void onCommitBatch("更新片段条件守卫", [
+                        {
+                          op: "update_node_presentation",
+                          diagram_id: activeDiagram.id,
+                          node_id: selectedNode.id,
+                          custom_guard: e.target.value,
+                        },
+                      ])
+                    }
+                  />
+                </div>
+                <div className="field-group">
+                  <label className="field-label">Else 分支说明</label>
+                  <input
+                    className="field-input"
+                    defaultValue={selectedNode.custom_else ?? ""}
+                    onBlur={(e) =>
+                      void onCommitBatch("更新片段 Else 分支", [
+                        {
+                          op: "update_node_presentation",
+                          diagram_id: activeDiagram.id,
+                          node_id: selectedNode.id,
+                          custom_else: e.target.value,
+                        },
+                      ])
+                    }
+                  />
+                </div>
+              </>
+            )}
+          </>
+        );
+      }
+
+      // 3) 语义元素属性编辑
+      if (!selectedElement) {
+        return (
+          <div style={{ color: "var(--text-muted)", padding: "12px 2px" }}>
+            选中画布节点、连线或模型树元素以编辑其语义属性与图元视图。
+          </div>
+        );
+      }
+
+      const supportsMembers =
+        selectedElement.kind === "class" ||
+        selectedElement.kind === "interface" ||
+        selectedElement.kind === "abstract_class" ||
+        selectedElement.kind === "service" ||
+        selectedElement.kind === "value_object" ||
+        selectedElement.kind === "table";
+
+      return (
+        <>
+          <div className="field-group">
+            <label className="field-label">元素名称（跨图同步）</label>
+            <input
+              className="field-input"
+              value={elName}
+              onChange={(e) => setElName(e.target.value)}
+              onBlur={() => {
+                if (elName.trim() && elName.trim() !== selectedElement.name) {
+                  void onCommitBatch(`重命名 ${selectedElement.name}`, [
+                    buildUpsertElementOp(selectedElement, {
+                      name: elName.trim(),
+                    }),
+                  ]);
+                }
+              }}
+            />
+          </div>
+
+          {selectedElement.kind === "table" ? (
+            <div className="field-group">
+              <label className="field-label">表逻辑中文名</label>
+              <input
+                className="field-input"
+                value={elLogicalName}
+                onChange={(e) => setElLogicalName(e.target.value)}
+                onBlur={() => {
+                  if (elLogicalName !== (selectedElement.logical_name ?? "")) {
+                    void onCommitBatch(`更新表逻辑名`, [
+                      buildUpsertElementOp(selectedElement, {
+                        logical_name: elLogicalName || null,
+                      }),
+                    ]);
+                  }
+                }}
+              />
+            </div>
+          ) : (
+            <div className="field-group">
+              <label className="field-label">构造型 (Stereotype)</label>
+              <input
+                className="field-input"
+                value={elStereo}
+                onChange={(e) => setElStereo(e.target.value)}
+                placeholder="如 «entity», «service»"
+                onBlur={() => {
+                  const next = elStereo
+                    .split(",")
+                    .map((s) => s.trim())
+                    .filter(Boolean);
+                  if (
+                    next.join(",") !== selectedElement.stereotypes.join(",")
+                  ) {
+                    void onCommitBatch(`更新构造型`, [
+                      buildUpsertElementOp(selectedElement, {
+                        stereotypes: next,
+                      }),
+                    ]);
+                  }
+                }}
+              />
+            </div>
+          )}
+
+          <div className="field-group">
+            <label className="field-label">工程语义描述</label>
+            <textarea
+              className="field-textarea"
+              value={elDesc}
+              onChange={(e) => setElDesc(e.target.value)}
+              onBlur={() => {
+                if (elDesc !== selectedElement.description) {
+                  void onCommitBatch(`更新 ${selectedElement.name} 描述`, [
+                    buildUpsertElementOp(selectedElement, {
+                      description: elDesc,
+                    }),
+                  ]);
+                }
+              }}
+            />
+          </div>
+
+          {/* 成员列表 + DSL 快捷添加 */}
+          {supportsMembers && (
+            <>
+              <div className="struct-header">
+                <span className="field-label" style={{ margin: 0 }}>
+                  {selectedElement.kind === "table"
+                    ? `表字段 (${selectedElement.columns.length})`
+                    : `属性与方法 (${
+                        selectedElement.attributes.length +
+                        selectedElement.operations.length
+                      })`}
+                </span>
+              </div>
+
+              <div style={{ display: "flex", gap: 4, marginBottom: 6 }}>
+                <input
+                  className="field-input"
+                  value={memberDslInput}
+                  onChange={(e) => setMemberDslInput(e.target.value)}
+                  placeholder={
+                    selectedElement.kind === "table"
+                      ? "字段: status: VARCHAR(16)"
+                      : "+ fn(): void 或 - field: Type"
+                  }
+                  onKeyDown={async (e) => {
+                    if (e.key === "Enter" && memberDslInput.trim()) {
+                      e.preventDefault();
+                      try {
+                        const parsed = await parseMemberDsl(
+                          memberDslInput.trim()
+                        );
+                        await onCommitBatch(
+                          `为 ${selectedElement.name} 添加成员`,
+                          [buildQuickEditAddMemberOp(selectedElement, parsed)]
+                        );
+                        setMemberDslInput("");
+                      } catch (err) {
+                        onNotify(String(err));
+                      }
+                    }
+                  }}
+                />
+                <button
+                  className="mini-add-btn"
+                  disabled={busy || !memberDslInput.trim()}
+                  onClick={async () => {
+                    try {
+                      const parsed = await parseMemberDsl(
+                        memberDslInput.trim()
+                      );
+                      await onCommitBatch(
+                        `为 ${selectedElement.name} 添加成员`,
+                        [buildQuickEditAddMemberOp(selectedElement, parsed)]
+                      );
+                      setMemberDslInput("");
+                    } catch (err) {
+                      onNotify(String(err));
+                    }
+                  }}
+                >
+                  + 添加
+                </button>
+              </div>
+
+              {selectedElement.kind === "table" ? (
+                selectedElement.columns.map((col, idx) => (
+                  <div key={`${col.name}-${idx}`} className="member-row-card">
+                    <span
+                      style={{
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {col.pk ? "[PK] " : col.fk ? "[FK] " : ""}
+                      {col.name}: {col.data_type}
+                    </span>
+                    <button
+                      className="tab-close"
+                      title="删除字段"
+                      onClick={() =>
+                        void onCommitBatch(`删除字段 ${col.name}`, [
+                          buildUpsertElementOp(selectedElement, {
+                            columns: selectedElement.columns.filter(
+                              (_, i) => i !== idx
+                            ),
+                          }),
+                        ])
+                      }
+                    >
+                      <Icon name="close" size={11} />
+                    </button>
+                  </div>
+                ))
+              ) : (
+                <>
+                  {selectedElement.attributes.map((attr, idx) => (
+                    <div key={`${attr.name}-${idx}`} className="member-row-card">
+                      <span
+                        style={{
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {attr.name}: {attr.data_type}
+                      </span>
+                      <button
+                        className="tab-close"
+                        title="删除属性"
+                        onClick={() =>
+                          void onCommitBatch(`删除属性 ${attr.name}`, [
+                            buildUpsertElementOp(selectedElement, {
+                              attributes: selectedElement.attributes.filter(
+                                (_, i) => i !== idx
+                              ),
+                            }),
+                          ])
+                        }
+                      >
+                        <Icon name="close" size={11} />
+                      </button>
+                    </div>
+                  ))}
+                  {selectedElement.operations.map((op, idx) => (
+                    <div key={`${op.name}-${idx}`} className="member-row-card">
+                      <span
+                        style={{
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {op.name}(): {op.return_type}
+                      </span>
+                      <button
+                        className="tab-close"
+                        title="删除方法"
+                        onClick={() =>
+                          void onCommitBatch(`删除方法 ${op.name}`, [
+                            buildUpsertElementOp(selectedElement, {
+                              operations: selectedElement.operations.filter(
+                                (_, i) => i !== idx
+                              ),
+                            }),
+                          ])
+                        }
+                      >
+                        <Icon name="close" size={11} />
+                      </button>
+                    </div>
+                  ))}
+                </>
+              )}
+            </>
+          )}
+        </>
+      );
+    }
+
+    if (activeTab === "view") {
+      return (
+        <>
+          <div className="toggle-row">
+            <span>需求覆盖透视镜 (Coverage Lens)</span>
+            <button
+              className={`switch-pill${coverageLens ? " on" : ""}`}
+              onClick={onToggleCoverageLens}
+            />
+          </div>
+
+          {activeDiagram?.kind === "entity-relationship" && (
+            <div className="field-group" style={{ marginTop: 10 }}>
+              <label className="field-label">ER 图显示模式</label>
+              <div className="seg-3">
+                {(
+                  [
+                    ["logical", "逻辑名"],
+                    ["physical", "物理名"],
+                    ["both", "双名对照"],
+                  ] as Array<[ErDisplayMode, string]>
+                ).map(([mode, lbl]) => (
+                  <button
+                    key={mode}
+                    className={`qe-btn${activeDiagram.er_display_mode === mode ? " primary" : ""}`}
+                    onClick={() =>
+                      void onCommitBatch(`切换 ER 显示模式为 ${lbl}`, [
+                        {
+                          op: "update_diagram",
+                          id: activeDiagram.id,
+                          er_display_mode: mode,
+                        },
+                      ])
+                    }
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {selectedNode && activeDiagram ? (
+            <div style={{ marginTop: 10 }}>
+              <div className="field-label">当前图元节点样式（仅影响本图）</div>
+              <div className="toggle-row">
+                <span>显示属性 / 字段隔间</span>
+                <button
+                  className={`switch-pill${selectedNode.view.show_attributes ? " on" : ""}`}
+                  onClick={() =>
+                    void onCommitBatch("切换显示属性隔间", [
+                      buildNodeViewUpdateOp(activeDiagram.id, selectedNode, {
+                        show_attributes: !selectedNode.view.show_attributes,
+                      }),
+                    ])
+                  }
+                />
+              </div>
+              <div className="toggle-row">
+                <span>显示操作 / 方法隔间</span>
+                <button
+                  className={`switch-pill${selectedNode.view.show_operations ? " on" : ""}`}
+                  onClick={() =>
+                    void onCommitBatch("切换显示方法隔间", [
+                      buildNodeViewUpdateOp(activeDiagram.id, selectedNode, {
+                        show_operations: !selectedNode.view.show_operations,
+                      }),
+                    ])
+                  }
+                />
+              </div>
+              <div className="toggle-row">
+                <span>隐藏 private (-) 成员</span>
+                <button
+                  className={`switch-pill${selectedNode.view.hide_private ? " on" : ""}`}
+                  onClick={() =>
+                    void onCommitBatch("切换隐藏 private 成员", [
+                      buildNodeViewUpdateOp(activeDiagram.id, selectedNode, {
+                        hide_private: !selectedNode.view.hide_private,
+                      }),
+                    ])
+                  }
+                />
+              </div>
+              <div className="toggle-row">
+                <span>位置锁定 (pinned)</span>
+                <button
+                  className={`switch-pill${selectedNode.pinned ? " on" : ""}`}
+                  onClick={() =>
+                    void onCommitBatch("切换节点坐标锁定", [
+                      {
+                        op: "update_node_presentation",
+                        diagram_id: activeDiagram.id,
+                        node_id: selectedNode.id,
+                        pinned: !selectedNode.pinned,
+                      },
+                    ])
+                  }
+                />
+              </div>
+
+              <div className="field-group" style={{ marginTop: 10 }}>
+                <label className="field-label">节点强调着色</label>
+                <div className="tint-swatches">
+                  {COLOR_SWATCHES.map((sw) => (
+                    <button
+                      key={sw.key || "default"}
+                      title={sw.label}
+                      className={`swatch-btn${
+                        (selectedNode.view.color_token || "") === sw.key
+                          ? " active"
+                          : ""
+                      }`}
+                      style={{
+                        background: sw.bg,
+                        borderColor:
+                          (selectedNode.view.color_token || "") === sw.key
+                            ? "var(--accent)"
+                            : sw.border,
+                      }}
+                      onClick={() =>
+                        void onCommitBatch(`设置节点着色为 ${sw.label}`, [
+                          buildNodeViewUpdateOp(
+                            activeDiagram.id,
+                            selectedNode,
+                            { color_token: sw.key }
+                          ),
+                        ])
+                      }
+                    />
+                  ))}
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div
+              style={{
+                color: "var(--text-muted)",
+                fontSize: 11,
+                marginTop: 12,
+              }}
+            >
+              在画布上选中节点可单独控制其隐藏 private 成员、隔间显示与着色。
+            </div>
+          )}
+        </>
+      );
+    }
+
+    // Tab 3: requirements 关联需求
+    if (!selectedElement) {
+      return (
+        <div style={{ color: "var(--text-muted)", padding: "12px 2px" }}>
+          请先选中一个语义元素，再管理其需求追溯绑定。
+        </div>
+      );
+    }
+
+    const reqList = Object.values(project.requirements);
+    return (
+      <>
+        <div className="field-label">
+          「{selectedElement.name}」绑定需求 ({selectedElement.requirement_ids.length}
+          )
+        </div>
+        {reqList.length === 0 ? (
+          <div style={{ color: "var(--text-muted)", fontSize: 11 }}>
+            当前项目尚无需求条目
+          </div>
+        ) : (
+          reqList.map((req) => {
+            const checked = selectedElement.requirement_ids.includes(req.id);
+            return (
+              <label
+                key={req.id}
+                className={`req-check-item${checked ? " checked" : ""}`}
+              >
+                <input
+                  type="checkbox"
+                  checked={checked}
+                  onChange={() =>
+                    void onCommitBatch(
+                      `${checked ? "解绑" : "绑定"} ${req.code}`,
+                      [buildToggleRequirementBindingOp(selectedElement, req.id)]
+                    )
+                  }
+                  style={{ marginTop: 2 }}
+                />
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                    }}
+                  >
+                    <span className="req-code-badge">{req.code}</span>
+                    <button
+                      className="qe-btn"
+                      style={{ height: 17, padding: "0 5px", fontSize: 9.5 }}
+                      onClick={(ev) => {
+                        ev.preventDefault();
+                        onSelectRequirement(req.id);
+                      }}
+                    >
+                      查看
+                    </button>
+                  </div>
+                  <div
+                    style={{
+                      fontSize: 11,
+                      fontWeight: 600,
+                      marginTop: 3,
+                    }}
+                  >
+                    {req.title}
+                  </div>
+                </div>
+              </label>
+            );
+          })
+        )}
+      </>
+    );
+  };
+
+  return (
+    <aside className={`right-dock${hidden ? " hidden" : ""}`}>
+      <div
+        className={`dock-section inspector-section${collapsed ? " collapsed" : ""}`}
+      >
+        <div
+          className="dock-section-header"
+          onClick={() => setCollapsed((v) => !v)}
+          title="点击折叠/展开上下文检查器"
+        >
+          <span className="dock-section-title">
+            <Icon name="class" size={13} />
+            <span>{modeInfo.title}</span>
+          </span>
+          <span
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 5,
+            }}
+          >
+            <span className="ins-mode-pill">{modeInfo.modePill}</span>
+            <Icon
+              name={collapsed ? "chevronRight" : "chevronDown"}
+              size={13}
+            />
+          </span>
+        </div>
+
+        <div className="dock-section-body">
+          <div className="seg-tabs">
+            {modeInfo.tabs.map((tab) => (
+              <button
+                key={tab.key}
+                className={`seg-tab${activeTab === tab.key ? " active" : ""}`}
+                onClick={() => setRawTab(tab.key)}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+          <div className="dock-scroll">
+            {modeInfo.mode === "requirement"
+              ? renderRequirementInspector()
+              : renderModelInspector()}
+          </div>
+        </div>
+      </div>
+    </aside>
+  );
+}
+
+void BUILTIN_REQ_VIEW_ID;
