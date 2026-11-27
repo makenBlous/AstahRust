@@ -1,18 +1,32 @@
-//! Newline-delimited JSON-RPC 2.0 MCP server (protocol `2024-11-05`).
+//! AstahRust V2 换行分隔 JSON-RPC 2.0 MCP 服务（协议版本 `2024-11-05`）。
 //!
-//! One JSON object per line on stdin, one response per line on stdout.
-//! Content-Length framing is not accepted. Empty lines are ignored.
-//! Notifications (requests without `id`) produce no response.
+//! 本 crate 仅暴露 8 个 V2 批量事务与需求追溯 MCP 工具：
+//! `extract_docx`、`create_project`、`query_project`、`apply_batch`、
+//! `auto_layout`、`validate_project`、`rollback_journal`、`export_diagram`。
+//!
+//! 通信约束：
+//! - `stdin` 每行读取一条独立 JSON-RPC 2.0 请求，`stdout` 每行输出一条响应；
+//! - 空行自动忽略；无 `id` 的通知（如 `notifications/initialized`）不返回响应。
 
 use std::io::{self, BufRead, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use astahrust_model::ProjectFile;
-use astahrust_project::ProjectError;
+use astahrust_diagram::{auto_layout_diagram, export_mermaid, export_svg};
+use astahrust_model::{
+    DiagramKind, JournalActor, ProjectDocument, RelationKind, RequirementCategory,
+    RequirementStatus, SemanticKind, ValidationSeverity,
+};
+use astahrust_project::{
+    apply_batch, compute_traceability, create_project, extract_docx, load_project,
+    rollback_journal, save_project_atomic, validate_rules, BatchOp, ProjectError,
+};
 use serde_json::{json, Value};
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
+const SERVER_NAME: &str = "astahrust";
+const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// 启动标准输入/输出（stdio）换行分隔 JSON-RPC 2.0 MCP 服务循环。
 pub fn serve_stdio() -> io::Result<()> {
     let stdin = io::stdin();
     let mut reader = stdin.lock();
@@ -34,6 +48,7 @@ pub fn serve_stdio() -> io::Result<()> {
     }
 }
 
+/// 解析并分派单行 JSON-RPC 2.0 请求；对于通知类消息返回 `None`。
 pub fn dispatch_line(line: &str) -> Option<String> {
     let request: Value = match serde_json::from_str(line) {
         Ok(value) => value,
@@ -51,170 +66,395 @@ pub fn dispatch_line(line: &str) -> Option<String> {
             ));
         }
     }
+
     let id = request.get("id").cloned();
     let Some(method) = request.get("method").and_then(Value::as_str) else {
-        return Some(error_response(id.as_ref().unwrap_or(&Value::Null), -32600, "Invalid Request"));
+        return Some(error_response(
+            id.as_ref().unwrap_or(&Value::Null),
+            -32600,
+            "Invalid Request",
+        ));
     };
     let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
+
     match method {
-        "initialize" => Some(ok_response(id.as_ref().unwrap_or(&Value::Null), initialize_result())),
+        "initialize" => Some(ok_response(
+            id.as_ref().unwrap_or(&Value::Null),
+            initialize_result(),
+        )),
         "notifications/initialized" | "initialized" => None,
+        other if other.starts_with("notifications/") => None,
         "ping" => id.map(|id| ok_response(&id, json!({}))),
         "tools/list" => id.map(|id| ok_response(&id, json!({ "tools": tool_specs() }))),
         "tools/call" => id.map(|id| ok_response(&id, call_tool_result(&params))),
-        other if other.starts_with("notifications/") => None,
         _ => id.map(|id| error_response(&id, -32601, "Method not found")),
     }
 }
 
+/// 直接按工具名称与 JSON 参数调用对应的 V2 MCP 工具。
+///
+/// 该函数同时被 `tools/call` 处理器和集成测试直接复用。
 pub fn call_tool(name: &str, arguments: &Value) -> Result<Value, String> {
     let empty = json!({});
-    let arguments = if arguments.is_null() { &empty } else { arguments };
+    let args = if arguments.is_null() { &empty } else { arguments };
+    if !args.is_object() {
+        return Err("工具参数必须为 JSON 对象".to_string());
+    }
+
     match name {
-        "extract_docx" => {
-            let path = path_arg(arguments)?;
-            let text = astahrust_project::extract_docx(&path).map_err(message)?;
-            Ok(json!({ "text": text }))
-        }
-        "create_project" => {
-            let path = path_arg(arguments)?;
-            let name = string_arg(arguments, "name")?;
-            let project = astahrust_project::create_project(&path, &name).map_err(message)?;
+        "extract_docx" => handle_extract_docx(args),
+        "create_project" => handle_create_project(args),
+        "query_project" => handle_query_project(args),
+        "apply_batch" => handle_apply_batch(args),
+        "auto_layout" => handle_auto_layout(args),
+        "validate_project" => handle_validate_project(args),
+        "rollback_journal" => handle_rollback_journal(args),
+        "export_diagram" => handle_export_diagram(args),
+        other => Err(format!("未知工具 `{other}`")),
+    }
+}
+
+fn handle_extract_docx(args: &Value) -> Result<Value, String> {
+    let path = path_arg(args)?;
+    let docx = extract_docx(&path).map_err(project_err)?;
+    let sections: Vec<Value> = docx
+        .sections
+        .into_iter()
+        .map(|sec| {
+            json!({
+                "heading": sec.heading,
+                "level": sec.level,
+                "body": sec.body,
+            })
+        })
+        .collect();
+    let clauses = serde_json::to_value(&docx.clauses).map_err(|e| e.to_string())?;
+    Ok(json!({
+        "markdown": docx.markdown,
+        "sections": sections,
+        "clauses": clauses,
+    }))
+}
+
+fn handle_create_project(args: &Value) -> Result<Value, String> {
+    let path = path_arg(args)?;
+    let name = required_string_arg(args, "name")?;
+    let description = optional_string_arg(args, "description")?.unwrap_or_default();
+    let doc = create_project(&path, &name, &description).map_err(project_err)?;
+    Ok(json!({
+        "path": path_text(args),
+        "id": doc.id,
+        "name": doc.name,
+        "description": doc.description,
+        "schema_version": doc.schema_version,
+    }))
+}
+
+fn handle_query_project(args: &Value) -> Result<Value, String> {
+    let path = path_arg(args)?;
+    let scope = required_string_arg(args, "scope")?;
+    let diagram_id = optional_string_arg(args, "diagram_id")?;
+    let kind = optional_string_arg(args, "kind")?;
+    let element_id = optional_string_arg(args, "element_id")?;
+    let requirement_id = optional_string_arg(args, "requirement_id")?;
+
+    let doc = load_project(&path).map_err(project_err)?;
+    query_project_doc(
+        &doc,
+        &scope,
+        diagram_id.as_deref(),
+        kind.as_deref(),
+        element_id.as_deref(),
+        requirement_id.as_deref(),
+    )
+}
+
+fn query_project_doc(
+    doc: &ProjectDocument,
+    scope: &str,
+    diagram_id: Option<&str>,
+    kind: Option<&str>,
+    element_id: Option<&str>,
+    requirement_id: Option<&str>,
+) -> Result<Value, String> {
+    match scope {
+        "summary" => {
+            let report = compute_traceability(doc);
+            let diagrams: Vec<Value> = doc
+                .diagrams
+                .values()
+                .map(|diag| {
+                    json!({
+                        "id": diag.id,
+                        "name": diag.name,
+                        "kind": diag.kind,
+                        "level": diag.level,
+                        "node_count": diag.nodes.len(),
+                        "edge_count": diag.edges.len(),
+                    })
+                })
+                .collect();
             Ok(json!({
-                "path": path_text(arguments),
-                "name": project.name,
+                "id": doc.id,
+                "name": doc.name,
+                "description": doc.description,
+                "schema_version": doc.schema_version,
+                "next_seq": doc.next_seq,
+                "package_count": doc.packages.len(),
+                "source_document_count": doc.source_documents.len(),
+                "glossary_count": doc.glossary.len(),
+                "requirement_count": doc.requirements.len(),
+                "element_count": doc.elements.len(),
+                "relation_count": doc.relations.len(),
+                "diagram_count": doc.diagrams.len(),
+                "journal_count": doc.journal.len(),
+                "active_diagram_id": doc.active_diagram_id,
+                "open_diagram_ids": doc.open_diagram_ids,
+                "diagrams": diagrams,
+                "metrics": report.metrics,
             }))
         }
-        "open_project" => {
-            let path = path_arg(arguments)?;
-            let project = astahrust_project::load_project(&path).map_err(message)?;
-            serde_json::to_value(project).map_err(|err| err.to_string())
+        "packages" => Ok(json!({ "packages": doc.packages })),
+        "elements" => {
+            let kind_filter: Option<SemanticKind> = match kind {
+                Some(raw) => Some(parse_serde_enum(raw, "kind")?),
+                None => None,
+            };
+            let elements: Vec<_> = doc
+                .elements
+                .values()
+                .filter(|el| element_id.map_or(true, |eid| el.id == eid))
+                .filter(|el| kind_filter.map_or(true, |k| el.kind == k))
+                .filter(|el| {
+                    requirement_id.map_or(true, |rid| el.requirement_ids.iter().any(|r| r == rid))
+                })
+                .collect();
+            Ok(json!({ "elements": elements }))
         }
-        "add_diagram" => {
-            let path = path_arg(arguments)?;
-            let kind = string_arg(arguments, "kind")?;
-            let name = string_arg(arguments, "name")?;
-            if astahrust_model::DiagramKind::parse(&kind).is_none() {
-                return Err(format!("unknown diagram kind {kind}"));
+        "relations" => {
+            let kind_filter: Option<RelationKind> = match kind {
+                Some(raw) => Some(parse_serde_enum(raw, "kind")?),
+                None => None,
+            };
+            let relations: Vec<_> = doc
+                .relations
+                .values()
+                .filter(|rel| kind_filter.map_or(true, |k| rel.kind == k))
+                .filter(|rel| {
+                    element_id.map_or(true, |eid| rel.source_id == eid || rel.target_id == eid)
+                })
+                .collect();
+            Ok(json!({ "relations": relations }))
+        }
+        "diagram" => {
+            if let Some(did) = diagram_id {
+                let diag = doc
+                    .diagrams
+                    .get(did)
+                    .ok_or_else(|| format!("未找到图表 `{did}`"))?;
+                Ok(json!({ "diagram": diag }))
+            } else {
+                let kind_filter: Option<DiagramKind> = match kind {
+                    Some(raw) => Some(
+                        DiagramKind::parse(raw)
+                            .ok_or_else(|| format!("未知图表类型 `{raw}`"))?,
+                    ),
+                    None => None,
+                };
+                let diagrams: Vec<_> = doc
+                    .diagrams
+                    .values()
+                    .filter(|d| kind_filter.map_or(true, |k| d.kind == k))
+                    .collect();
+                Ok(json!({ "diagrams": diagrams }))
             }
-            let id = with_project(&path, |project| {
-                astahrust_project::add_diagram(project, &kind, &name)
-            })?;
-            Ok(json!({
-                "path": path_text(arguments),
-                "id": id,
-                "diagram_id": id,
-            }))
         }
-        "add_node" => {
-            let path = path_arg(arguments)?;
-            let diagram_id = string_arg(arguments, "diagram_id")?;
-            let name = string_arg(arguments, "name")?;
-            let semantic = string_arg(arguments, "semantic")?;
-            let x = number_arg(arguments, "x")?;
-            let y = number_arg(arguments, "y")?;
-            let id = with_project(&path, |project| {
-                astahrust_project::add_node(project, &diagram_id, &name, &semantic, x, y)
-            })?;
-            Ok(json!({
-                "path": path_text(arguments),
-                "id": id,
-                "node_id": id,
-            }))
+        "sources" => {
+            let sources: Vec<_> = doc.source_documents.values().collect();
+            Ok(json!({ "sources": sources }))
         }
-        "add_edge" => {
-            let path = path_arg(arguments)?;
-            let diagram_id = string_arg(arguments, "diagram_id")?;
-            let source = string_arg(arguments, "source")?;
-            let target = string_arg(arguments, "target")?;
-            let label = string_arg(arguments, "label")?;
-            let id = with_project(&path, |project| {
-                astahrust_project::add_edge(project, &diagram_id, &source, &target, &label)
-            })?;
-            Ok(json!({
-                "path": path_text(arguments),
-                "id": id,
-                "edge_id": id,
-            }))
+        "glossary" => {
+            let glossary: Vec<_> = doc.glossary.values().collect();
+            Ok(json!({ "glossary": glossary }))
         }
-        "set_label" => {
-            let path = path_arg(arguments)?;
-            let diagram_id = string_arg(arguments, "diagram_id")?;
-            let element_id = string_arg(arguments, "element_id")?;
-            let kind = string_arg(arguments, "kind")?;
-            let label = string_arg(arguments, "label")?;
-            with_project(&path, |project| {
-                astahrust_project::set_label(project, &diagram_id, &element_id, &kind, &label)
-            })?;
-            Ok(json!({ "path": path_text(arguments), "ok": true }))
+        "requirements" => {
+            let cat_filter: Option<RequirementCategory> = kind
+                .and_then(|raw| serde_json::from_value(Value::String(raw.to_string())).ok());
+            let status_filter: Option<RequirementStatus> = kind
+                .and_then(|raw| serde_json::from_value(Value::String(raw.to_string())).ok());
+            if let Some(raw) = kind {
+                if cat_filter.is_none() && status_filter.is_none() {
+                    return Err(format!("未知需求类别或状态 `{raw}`"));
+                }
+            }
+            let requirements: Vec<_> = doc
+                .requirements
+                .values()
+                .filter(|req| requirement_id.map_or(true, |rid| req.id == rid || req.code == rid))
+                .filter(|req| cat_filter.map_or(true, |c| req.category == c))
+                .filter(|req| status_filter.map_or(true, |s| req.status == s))
+                .collect();
+            Ok(json!({ "requirements": requirements }))
         }
-        "delete_element" => {
-            let path = path_arg(arguments)?;
-            let diagram_id = string_arg(arguments, "diagram_id")?;
-            let element_id = string_arg(arguments, "element_id")?;
-            let kind = string_arg(arguments, "kind")?;
-            with_project(&path, |project| {
-                astahrust_project::delete_element(project, &diagram_id, &element_id, &kind)
-            })?;
-            Ok(json!({ "path": path_text(arguments), "ok": true }))
+        "traceability" => {
+            let mut report = compute_traceability(doc);
+            if let Some(rid) = requirement_id {
+                report
+                    .rows
+                    .retain(|row| row.requirement_id == rid || row.code == rid);
+            }
+            serde_json::to_value(report).map_err(|e| e.to_string())
         }
-        "layout_diagram" => {
-            let path = path_arg(arguments)?;
-            let diagram_id = string_arg(arguments, "diagram_id")?;
-            with_project(&path, |project| astahrust_project::layout_diagram(project, &diagram_id))?;
-            Ok(json!({ "path": path_text(arguments), "ok": true }))
-        }
-        other => Err(format!("unknown tool {other}")),
+        other => Err(format!("不支持的查询 scope `{other}`")),
     }
 }
 
-fn with_project<T>(
-    path: &Path,
-    mutate: impl FnOnce(&mut ProjectFile) -> Result<T, ProjectError>,
-) -> Result<T, String> {
-    let mut project = astahrust_project::load_project(path).map_err(message)?;
-    let value = mutate(&mut project).map_err(message)?;
-    astahrust_project::save_project(path, &project).map_err(message)?;
-    Ok(value)
+fn handle_apply_batch(args: &Value) -> Result<Value, String> {
+    let path = path_arg(args)?;
+    let summary = required_string_arg(args, "summary")?;
+    let ops_val = args
+        .get("ops")
+        .ok_or_else(|| "缺少必需参数 `ops`".to_string())?;
+    let ops: Vec<BatchOp> = serde_json::from_value(ops_val.clone())
+        .map_err(|err| format!("`ops` 反序列化失败: {err}"))?;
+    let result = apply_batch(&path, JournalActor::Agent, &summary, ops).map_err(project_err)?;
+    serde_json::to_value(result).map_err(|e| e.to_string())
 }
 
-fn message(err: ProjectError) -> String {
-    err.message
+fn handle_auto_layout(args: &Value) -> Result<Value, String> {
+    let path = path_arg(args)?;
+    let diagram_id = required_string_arg(args, "diagram_id")?;
+    let preserve_pinned = match args.get("preserve_pinned") {
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("参数 `preserve_pinned` 必须为布尔值".to_string()),
+        None => true,
+    };
+
+    let mut doc = load_project(&path).map_err(project_err)?;
+    auto_layout_diagram(&mut doc, &diagram_id, preserve_pinned)?;
+    let sha256 = save_project_atomic(&path, &doc).map_err(project_err)?;
+    let node_count = doc
+        .diagrams
+        .get(&diagram_id)
+        .map_or(0, |diag| diag.nodes.len());
+    Ok(json!({
+        "path": path_text(args),
+        "diagram_id": diagram_id,
+        "preserve_pinned": preserve_pinned,
+        "node_count": node_count,
+        "sha256": sha256,
+    }))
 }
 
-fn path_arg(arguments: &Value) -> Result<PathBuf, String> {
-    let text = string_arg(arguments, "path")?;
-    if text.is_empty() {
-        return Err("missing path".to_string());
+fn handle_validate_project(args: &Value) -> Result<Value, String> {
+    let path = path_arg(args)?;
+    let doc = load_project(&path).map_err(project_err)?;
+    let issues = validate_rules(&doc);
+    let report = compute_traceability(&doc);
+    let error_count = issues
+        .iter()
+        .filter(|i| i.severity == ValidationSeverity::Error)
+        .count();
+    let warning_count = issues
+        .iter()
+        .filter(|i| i.severity == ValidationSeverity::Warning)
+        .count();
+    let info_count = issues
+        .iter()
+        .filter(|i| i.severity == ValidationSeverity::Info)
+        .count();
+    Ok(json!({
+        "issue_count": issues.len(),
+        "error_count": error_count,
+        "warning_count": warning_count,
+        "info_count": info_count,
+        "issues": issues,
+        "metrics": report.metrics,
+    }))
+}
+
+fn handle_rollback_journal(args: &Value) -> Result<Value, String> {
+    let path = path_arg(args)?;
+    let journal_id = optional_string_arg(args, "journal_id")?;
+    let doc = rollback_journal(&path, journal_id.as_deref()).map_err(project_err)?;
+    Ok(json!({
+        "path": path_text(args),
+        "restored_journal_count": doc.journal.len(),
+        "next_seq": doc.next_seq,
+        "source_document_count": doc.source_documents.len(),
+        "glossary_count": doc.glossary.len(),
+        "requirement_count": doc.requirements.len(),
+        "element_count": doc.elements.len(),
+        "relation_count": doc.relations.len(),
+        "diagram_count": doc.diagrams.len(),
+    }))
+}
+
+fn handle_export_diagram(args: &Value) -> Result<Value, String> {
+    let path = path_arg(args)?;
+    let diagram_id = required_string_arg(args, "diagram_id")?;
+    let format = required_string_arg(args, "format")?;
+    let doc = load_project(&path).map_err(project_err)?;
+    let content = match format.as_str() {
+        "svg" => export_svg(&doc, &diagram_id)?,
+        "mermaid" => export_mermaid(&doc, &diagram_id)?,
+        other => return Err(format!("不支持的导出格式 `{other}`（仅支持 `svg` 或 `mermaid`）")),
+    };
+    Ok(json!({
+        "format": format,
+        "diagram_id": diagram_id,
+        "content": content,
+    }))
+}
+
+fn project_err(err: ProjectError) -> String {
+    err.to_string()
+}
+
+fn parse_serde_enum<T: serde::de::DeserializeOwned>(raw: &str, field: &str) -> Result<T, String> {
+    serde_json::from_value(Value::String(raw.to_string()))
+        .map_err(|_| format!("非法的 `{field}` 枚举值 `{raw}`"))
+}
+
+fn path_arg(args: &Value) -> Result<PathBuf, String> {
+    let raw = required_string_arg(args, "path")?;
+    if raw.trim().is_empty() {
+        return Err("参数 `path` 不能为空".to_string());
     }
-    Ok(PathBuf::from(text))
+    Ok(PathBuf::from(raw))
 }
 
-fn path_text(arguments: &Value) -> String {
-    arguments.get("path").and_then(Value::as_str).unwrap_or_default().to_string()
+fn path_text(args: &Value) -> String {
+    args.get("path")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
 }
 
-fn string_arg(arguments: &Value, key: &str) -> Result<String, String> {
-    match arguments.get(key) {
-        Some(Value::String(value)) => Ok(value.clone()),
-        Some(_) => Err(format!("{key} must be a string")),
-        None => Err(format!("missing {key}")),
+fn required_string_arg(args: &Value, key: &str) -> Result<String, String> {
+    match args.get(key) {
+        Some(Value::String(s)) => Ok(s.clone()),
+        Some(_) => Err(format!("参数 `{key}` 必须为字符串")),
+        None => Err(format!("缺少必需参数 `{key}`")),
     }
 }
 
-fn number_arg(arguments: &Value, key: &str) -> Result<f64, String> {
-    match arguments.get(key) {
-        Some(value) => value.as_f64().ok_or_else(|| format!("{key} must be a number")),
-        None => Err(format!("missing {key}")),
+fn optional_string_arg(args: &Value, key: &str) -> Result<Option<String>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(format!("参数 `{key}` 必须为字符串")),
     }
 }
 
 fn initialize_result() -> Value {
     json!({
         "protocolVersion": PROTOCOL_VERSION,
-        "capabilities": { "tools": { "listChanged": false } },
-        "serverInfo": { "name": "astahrust", "version": env!("CARGO_PKG_VERSION") },
-        "instructions": "Mutating tools load the project at path, apply one change, and save. Unknown diagram kinds fail and do not write the file."
+        "capabilities": { "tools": {} },
+        "serverInfo": {
+            "name": SERVER_NAME,
+            "version": SERVER_VERSION,
+        }
     })
 }
 
@@ -222,117 +462,167 @@ fn tool_specs() -> Vec<Value> {
     vec![
         tool(
             "extract_docx",
-            "Extract plain text from a .docx file. Returns {\"text\":\"...\"}.",
+            "解析 .docx 需求文档，提取保留标题/列表/表格的 Markdown、章节结构以及带稳定 SRC-xx 编号和词性标注的 SourceClause 条款切片。",
             json!({
                 "type": "object",
-                "properties": { "path": { "type": "string", "description": "Path to the .docx file." } },
-                "required": ["path"]
+                "properties": {
+                    "path": { "type": "string", "description": ".docx 文件路径。" }
+                },
+                "required": ["path"],
+                "additionalProperties": false
             }),
         ),
         tool(
             "create_project",
-            "Create a project file at path and save it. Returns {\"path\",\"name\"}.",
+            "创建空的 AstahRust V2 项目工程文件（schema_version = 2）并原子写入磁盘。",
             json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Project file path to create." },
-                    "name": { "type": "string", "description": "Project name." }
+                    "path": { "type": "string", "description": "目标项目 JSON 文件路径。" },
+                    "name": { "type": "string", "description": "项目名称。" },
+                    "description": { "type": "string", "description": "可选项目简介。" }
                 },
-                "required": ["path", "name"]
+                "required": ["path", "name"],
+                "additionalProperties": false
             }),
         ),
         tool(
-            "open_project",
-            "Load a project file and return its JSON (version, name, diagrams).",
-            json!({
-                "type": "object",
-                "properties": { "path": { "type": "string", "description": "Project file path." } },
-                "required": ["path"]
-            }),
-        ),
-        tool(
-            "add_diagram",
-            "Add a diagram and save. kind is class, use-case, sequence, communication, activity, state-machine, component, deployment, composite-structure, requirement, mind-map, data-flow, entity-relationship, timing, or matrix. Unknown kinds fail and do not write. Returns {\"path\",\"id\",\"diagram_id\"}.",
+            "query_project",
+            "按 scope 只读查询 V2 项目工程信息（summary / packages / elements / relations / diagram / sources / glossary / requirements / traceability）。",
             json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string" },
-                    "kind": { "type": "string" },
-                    "name": { "type": "string" }
+                    "path": { "type": "string", "description": "项目 JSON 文件路径。" },
+                    "scope": {
+                        "type": "string",
+                        "enum": [
+                            "summary",
+                            "packages",
+                            "elements",
+                            "relations",
+                            "diagram",
+                            "sources",
+                            "glossary",
+                            "requirements",
+                            "traceability"
+                        ],
+                        "description": "查询范围。"
+                    },
+                    "diagram_id": { "type": "string", "description": "可选图表 ID（scope=diagram 时定位单张图表）。" },
+                    "kind": { "type": "string", "description": "可选类型过滤（元素/关系/图表/需求类别或状态）。" },
+                    "element_id": { "type": "string", "description": "可选语义元素 ID 过滤。" },
+                    "requirement_id": { "type": "string", "description": "可选需求 ID 或编号过滤。" }
                 },
-                "required": ["path", "kind", "name"]
+                "required": ["path", "scope"],
+                "additionalProperties": false
             }),
         ),
         tool(
-            "add_node",
-            "Add a node to a diagram and save. Returns {\"path\",\"id\",\"node_id\"}.",
+            "apply_batch",
+            "以整批原子事务提交一组强类型 BatchOp（支持 $ref 临时变量、需求基线、confirm_requirement、provision_ooad_member 及图表投影），校验全部引用不变量并记录可回滚日志。",
             json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string" },
-                    "diagram_id": { "type": "string" },
-                    "name": { "type": "string" },
-                    "semantic": { "type": "string" },
-                    "x": { "type": "number" },
-                    "y": { "type": "number" }
+                    "path": { "type": "string", "description": "项目 JSON 文件路径。" },
+                    "summary": { "type": "string", "description": "本次事务变更摘要（写入 JournalEntry）。" },
+                    "ops": {
+                        "type": "array",
+                        "description": "强类型 BatchOp 操作指令列表。",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "op": {
+                                    "type": "string",
+                                    "enum": [
+                                        "upsert_package",
+                                        "delete_package",
+                                        "upsert_source_document",
+                                        "delete_source_document",
+                                        "upsert_glossary_term",
+                                        "delete_glossary_term",
+                                        "upsert_requirement",
+                                        "confirm_requirement",
+                                        "provision_ooad_member",
+                                        "delete_requirement",
+                                        "upsert_element",
+                                        "delete_element",
+                                        "upsert_relation",
+                                        "delete_relation",
+                                        "create_diagram",
+                                        "update_diagram",
+                                        "delete_diagram",
+                                        "add_node_presentation",
+                                        "update_node_presentation",
+                                        "remove_node_presentation",
+                                        "add_edge_presentation",
+                                        "update_edge_presentation",
+                                        "remove_edge_presentation"
+                                    ]
+                                }
+                            },
+                            "required": ["op"]
+                        }
+                    }
                 },
-                "required": ["path", "diagram_id", "name", "semantic", "x", "y"]
+                "required": ["path", "summary", "ops"],
+                "additionalProperties": false
             }),
         ),
         tool(
-            "add_edge",
-            "Add an edge between two nodes on a diagram and save. Returns {\"path\",\"id\",\"edge_id\"}.",
+            "auto_layout",
+            "对指定图表执行分图种确定性自动布局并原子保存，默认保护人工已锁定（pinned=true）节点坐标。",
             json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string" },
-                    "diagram_id": { "type": "string" },
-                    "source": { "type": "string" },
-                    "target": { "type": "string" },
-                    "label": { "type": "string" }
+                    "path": { "type": "string", "description": "项目 JSON 文件路径。" },
+                    "diagram_id": { "type": "string", "description": "目标图表 ID。" },
+                    "preserve_pinned": { "type": "boolean", "description": "是否保留 pinned 节点原坐标，默认 true。" }
                 },
-                "required": ["path", "diagram_id", "source", "target", "label"]
+                "required": ["path", "diagram_id"],
+                "additionalProperties": false
             }),
         ),
         tool(
-            "set_label",
-            "Set a node name or edge label and save. kind is node or edge.",
+            "validate_project",
+            "校验项目引用不变量、全量 10 类正反向工程与追溯规则码，并附带四级覆盖率漏斗指标。",
             json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string" },
-                    "diagram_id": { "type": "string" },
-                    "element_id": { "type": "string" },
-                    "kind": { "type": "string", "enum": ["node", "edge"] },
-                    "label": { "type": "string" }
+                    "path": { "type": "string", "description": "项目 JSON 文件路径。" }
                 },
-                "required": ["path", "diagram_id", "element_id", "kind", "label"]
+                "required": ["path"],
+                "additionalProperties": false
             }),
         ),
         tool(
-            "delete_element",
-            "Delete a node or edge and save. kind is node or edge. Deleting a node also deletes edges that used it.",
+            "rollback_journal",
+            "将项目工程文档回滚至指定事务日志（或最近一次批提交）执行前的快照状态。",
             json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string" },
-                    "diagram_id": { "type": "string" },
-                    "element_id": { "type": "string" },
-                    "kind": { "type": "string", "enum": ["node", "edge"] }
+                    "path": { "type": "string", "description": "项目 JSON 文件路径。" },
+                    "journal_id": { "type": "string", "description": "可选目标日志 ID；省略时回滚最近一条日志。" }
                 },
-                "required": ["path", "diagram_id", "element_id", "kind"]
+                "required": ["path"],
+                "additionalProperties": false
             }),
         ),
         tool(
-            "layout_diagram",
-            "Lay out a diagram, write node coordinates, and save.",
+            "export_diagram",
+            "将指定图表导出为自包含工程矢量 SVG 或标准 Mermaid 文本。",
             json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string" },
-                    "diagram_id": { "type": "string" }
+                    "path": { "type": "string", "description": "项目 JSON 文件路径。" },
+                    "diagram_id": { "type": "string", "description": "目标图表 ID。" },
+                    "format": {
+                        "type": "string",
+                        "enum": ["svg", "mermaid"],
+                        "description": "导出格式：svg 或 mermaid。"
+                    }
                 },
-                "required": ["path", "diagram_id"]
+                "required": ["path", "diagram_id", "format"],
+                "additionalProperties": false
             }),
         ),
     ]
@@ -348,18 +638,26 @@ fn tool(name: &str, description: &str, input_schema: Value) -> Value {
 
 fn call_tool_result(params: &Value) -> Value {
     let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-    let arguments = params.get("arguments").filter(|value| !value.is_null()).cloned().unwrap_or_else(|| json!({}));
-    match call_tool(name, &arguments) {
-        Ok(value) => tool_content(&serde_json::to_string(&value).unwrap_or_else(|err| err.to_string()), false),
-        Err(message) => tool_content(&message, true),
-    }
-}
+    let arguments = params
+        .get("arguments")
+        .filter(|value| !value.is_null())
+        .cloned()
+        .unwrap_or_else(|| json!({}));
 
-fn tool_content(text: &str, is_error: bool) -> Value {
-    json!({
-        "content": [{ "type": "text", "text": text }],
-        "isError": is_error,
-    })
+    match call_tool(name, &arguments) {
+        Ok(value) => {
+            let text = serde_json::to_string_pretty(&value).unwrap_or_else(|e| e.to_string());
+            json!({
+                "content": [{ "type": "text", "text": text }],
+                "structuredContent": value,
+                "isError": false,
+            })
+        }
+        Err(message) => json!({
+            "content": [{ "type": "text", "text": message }],
+            "isError": true,
+        }),
+    }
 }
 
 fn ok_response(id: &Value, result: Value) -> String {
@@ -368,166 +666,27 @@ fn ok_response(id: &Value, result: Value) -> String {
         "id": id,
         "result": result,
     }))
-    .unwrap_or_else(|_| error_response(id, -32603, "failed to encode response"))
+    .unwrap_or_else(|_| error_response(id, -32603, "Failed to encode response"))
 }
 
 fn error_response(id: &Value, code: i64, message: &str) -> String {
-    format!(
-        r#"{{"jsonrpc":"2.0","id":{},"error":{{"code":{code},"message":{}}}}}"#,
-        json_id(id),
-        serde_json::to_string(message).unwrap_or_else(|_| "\"error\"".to_string())
-    )
+    serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": normalize_id(id),
+        "error": {
+            "code": code,
+            "message": message,
+        }
+    }))
+    .unwrap_or_else(|_| {
+        r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"Internal error"}}"#
+            .to_string()
+    })
 }
 
-fn json_id(id: &Value) -> String {
+fn normalize_id(id: &Value) -> Value {
     match id {
-        Value::Null => "null".to_string(),
-        Value::String(text) => serde_json::to_string(text).unwrap_or_else(|_| "null".to_string()),
-        Value::Number(number) => number.to_string(),
-        _ => "null".to_string(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn temp_dir(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("astahrust-mcp-{}-{label}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn lists_protocol_tools() {
-        let response = dispatch_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).unwrap();
-        let value: Value = serde_json::from_str(&response).unwrap();
-        assert_eq!(value["id"], 1);
-        let names: Vec<&str> = value["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|tool| tool["name"].as_str().unwrap())
-            .collect();
-        assert_eq!(
-            names,
-            vec![
-                "extract_docx",
-                "create_project",
-                "open_project",
-                "add_diagram",
-                "add_node",
-                "add_edge",
-                "set_label",
-                "delete_element",
-                "layout_diagram",
-            ]
-        );
-        let init = dispatch_line(
-            r#"{"jsonrpc":"2.0","id":"a","method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#,
-        )
-        .unwrap();
-        let init: Value = serde_json::from_str(&init).unwrap();
-        assert_eq!(init["result"]["protocolVersion"], PROTOCOL_VERSION);
-        assert!(dispatch_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
-    }
-
-    #[test]
-    fn unknown_diagram_kind_returns_error_and_does_not_write() {
-        let dir = temp_dir("kind");
-        let missing = dir.join("missing.astahrust.json");
-        let missing_args = json!({
-            "path": missing.to_str().unwrap(),
-            "kind": "not-a-kind",
-            "name": "Nope",
-        });
-        let err = call_tool("add_diagram", &missing_args).unwrap_err();
-        assert!(err.contains("unknown diagram kind"), "{err}");
-        assert!(!missing.exists(), "unknown kind must not create {missing:?}");
-
-        let existing = dir.join("shop.astahrust.json");
-        call_tool(
-            "create_project",
-            &json!({ "path": existing.to_str().unwrap(), "name": "Shop" }),
-        )
-        .unwrap();
-        let before = std::fs::read(&existing).unwrap();
-        let err = call_tool(
-            "add_diagram",
-            &json!({
-                "path": existing.to_str().unwrap(),
-                "kind": "not-a-kind",
-                "name": "Nope",
-            }),
-        )
-        .unwrap_err();
-        assert!(err.contains("unknown diagram kind"), "{err}");
-        assert_eq!(std::fs::read(&existing).unwrap(), before);
-
-        let framed = dispatch_line(&format!(
-            r#"{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{{"name":"add_diagram","arguments":{}}}}}"#,
-            missing_args
-        ))
-        .unwrap();
-        let framed: Value = serde_json::from_str(&framed).unwrap();
-        assert_eq!(framed["result"]["isError"], true);
-        assert!(!missing.exists());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn add_node_then_layout_persists_coordinates() {
-        let dir = temp_dir("layout");
-        let path = dir.join("shop.astahrust.json");
-        let path_text = path.to_str().unwrap();
-        call_tool("create_project", &json!({ "path": path_text, "name": "Shop" })).unwrap();
-        let diagram = call_tool(
-            "add_diagram",
-            &json!({ "path": path_text, "kind": "class", "name": "Model" }),
-        )
-        .unwrap();
-        let diagram_id = diagram["diagram_id"].as_str().unwrap();
-        let first = call_tool(
-            "add_node",
-            &json!({
-                "path": path_text,
-                "diagram_id": diagram_id,
-                "name": "Order",
-                "semantic": "class",
-                "x": 10.0,
-                "y": 20.0,
-            }),
-        )
-        .unwrap();
-        call_tool(
-            "add_node",
-            &json!({
-                "path": path_text,
-                "diagram_id": diagram_id,
-                "name": "Line",
-                "semantic": "class",
-                "x": 5.0,
-                "y": 6.0,
-            }),
-        )
-        .unwrap();
-        let loaded = astahrust_project::load_project(&path).unwrap();
-        assert_eq!(loaded.diagrams[0].nodes[0].x, 10.0);
-        assert_eq!(loaded.diagrams[0].nodes[0].y, 20.0);
-
-        call_tool(
-            "layout_diagram",
-            &json!({ "path": path_text, "diagram_id": diagram_id }),
-        )
-        .unwrap();
-        let loaded = astahrust_project::load_project(&path).unwrap();
-        assert_eq!(loaded.diagrams[0].nodes[0].id, first["node_id"].as_str().unwrap());
-        assert_eq!(loaded.diagrams[0].nodes[0].name, "Order");
-        assert_eq!(loaded.diagrams[0].nodes[0].x, 0.0);
-        assert_eq!(loaded.diagrams[0].nodes[0].y, 0.0);
-        assert_eq!(loaded.diagrams[0].nodes[1].x, 220.0);
-        assert_eq!(loaded.diagrams[0].nodes[1].y, 0.0);
-        let _ = std::fs::remove_dir_all(&dir);
+        Value::String(_) | Value::Number(_) => id.clone(),
+        _ => Value::Null,
     }
 }

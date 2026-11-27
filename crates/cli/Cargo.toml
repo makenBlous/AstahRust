@@ -13,3 +13,7 @@ astahrust-diagram = { path = "../diagram" }
 astahrust-model = { path = "../model" }
 astahrust-mcp = { path = "../mcp" }
 astahrust-project = { path = "../project" }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"

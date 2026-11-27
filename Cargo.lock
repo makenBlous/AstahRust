@@ -64,6 +64,8 @@ dependencies = [
  "astahrust-mcp",
  "astahrust-model",
  "astahrust-project",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -93,9 +95,12 @@ dependencies = [
 name = "astahrust-mcp"
 version = "0.1.0"
 dependencies = [
+ "astahrust-diagram",
  "astahrust-model",
  "astahrust-project",
+ "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

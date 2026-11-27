@@ -1,653 +1,396 @@
+//! AstahRust V2 精简命令行入口。
+//!
+//! 仅保留 5 个核心工程子命令：
+//! - `mcp`：启动换行分隔 JSON-RPC 2.0 stdio MCP 服务；
+//! - `validate`：校验项目引用不变量、10 类静态规则码与 4 级覆盖率指标；
+//! - `layout`：执行分图种确定性自动布局并原子写盘；
+//! - `export`：导出矢量 SVG 或标准 Mermaid 文本至标准输出；
+//! - `docx`：解析 `.docx` 文档输出结构化章节、Markdown 与条款切片 JSON。
+
 use std::env;
-use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-use astahrust_model::{Class, Model, Package};
-use astahrust_project::{ExtractedGraph, GraphValue};
+use astahrust_diagram::{auto_layout_diagram, export_mermaid, export_svg};
+use astahrust_model::ValidationSeverity;
+use astahrust_project::{
+    compute_traceability, extract_docx, load_project, save_project_atomic, validate_rules,
+};
+use serde_json::json;
 
 fn main() -> ExitCode {
-    let mut args = env::args().skip(1);
-    let Some(command) = args.next() else {
-        eprintln!("usage: astahrust <open|xml|diagrams|layout|elements|svg|graph> <file.asta>");
-        eprintln!("       astahrust save <file.asta> <out.json>");
-        eprintln!("       astahrust plugins <plugin-dir>");
-        eprintln!("       astahrust files <app-dir>");
-        eprintln!("       astahrust mcp");
-        return ExitCode::from(2);
-    };
-    if command == "mcp" {
-        if args.next().is_some() {
-            eprintln!("usage: astahrust mcp");
-            return ExitCode::from(2);
-        }
-        return match astahrust_mcp::serve_stdio() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("{error}");
-                ExitCode::from(1)
-            }
-        };
-    }
-    let Some(path) = args.next() else {
-        eprintln!("usage: astahrust {command} <file.asta>");
-        return ExitCode::from(2);
-    };
-    let extra = args.next();
-    if args.next().is_some() {
-        eprintln!("usage: astahrust {command} <file.asta>");
+    let args: Vec<String> = env::args().skip(1).collect();
+    run_cli(&args)
+}
+
+fn run_cli(args: &[String]) -> ExitCode {
+    if args.is_empty() {
+        print_usage();
         return ExitCode::from(2);
     }
-    if command == "files" {
-        return match astahrust_project::extract_install(Path::new(&path)) {
-            Ok(extract) => {
-                println!("files {}", extract.files.len());
-                println!("jar_entries {}", extract.jar_entries.len());
-                println!("classes {}", extract.classes.len());
-                let methods_with_code = extract.classes.iter().flat_map(|class| &class.methods).filter(|method| {
-                    method.split(",code=").nth(1).is_some_and(|size| size != "0")
-                }).count();
-                println!("methods_with_code {methods_with_code}");
-                println!("texts {}", extract.texts.len());
-                println!("jimage_names {}", extract.jimage_names.len());
-                ExitCode::SUCCESS
-            }
-            Err(error) => {
-                eprintln!("{error}");
-                ExitCode::from(1)
-            }
-        };
+
+    let cmd = args[0].as_str();
+    if matches!(cmd, "-h" | "--help" | "help") {
+        print_usage();
+        return ExitCode::SUCCESS;
     }
-    if command == "plugins" {
-        return match astahrust_project::read_plugins(Path::new(&path)) {
-            Ok(plugins) => {
-                for plugin in plugins {
-                    println!("plugin {} {} {}", plugin.file_name, plugin.symbolic_name, plugin.version);
+
+    match cmd {
+        "mcp" => {
+            if args.len() != 1 {
+                eprintln!("用法错误: astahrust mcp 不接受额外参数");
+                return ExitCode::from(2);
+            }
+            match astahrust_mcp::serve_stdio() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("MCP 服务运行失败: {err}");
+                    ExitCode::from(1)
                 }
-                ExitCode::SUCCESS
             }
-            Err(error) => {
-                eprintln!("{error}");
-                ExitCode::from(1)
+        }
+        "validate" => {
+            if args.len() != 2 {
+                eprintln!("用法: astahrust validate <project.json>");
+                return ExitCode::from(2);
             }
-        };
-    }
-    if command == "save" {
-        let Some(out) = extra else {
-            eprintln!("usage: astahrust save <file.asta> <out.json>");
-            return ExitCode::from(2);
-        };
-        let model = match astahrust_project::open_asta(Path::new(&path)) {
-            Ok(model) => model,
-            Err(error) => {
-                eprintln!("{error}");
-                return ExitCode::from(1);
+            match execute_validate(Path::new(&args[1])) {
+                Ok((output, has_error)) => {
+                    println!("{output}");
+                    if has_error {
+                        ExitCode::from(1)
+                    } else {
+                        ExitCode::SUCCESS
+                    }
+                }
+                Err(err) => {
+                    eprintln!("{err}");
+                    ExitCode::from(1)
+                }
             }
-        };
-        let graph = match astahrust_project::open_graph(Path::new(&path)) {
-            Ok(graph) => graph,
-            Err(error) => {
-                eprintln!("{error}");
-                return ExitCode::from(1);
+        }
+        "layout" => match parse_layout_args(&args[1..]) {
+            Ok((path, diagram_id, preserve_pinned)) => {
+                match execute_layout(Path::new(&path), &diagram_id, preserve_pinned) {
+                    Ok(output) => {
+                        println!("{output}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        eprintln!("{err}");
+                        ExitCode::from(1)
+                    }
+                }
             }
-        };
-        return match std::fs::write(&out, model_json_with_graph(&model, &graph)) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("{error}");
-                ExitCode::from(1)
-            }
-        };
-    }
-    if extra.is_some() {
-        eprintln!("usage: astahrust {command} <file.asta>");
-        return ExitCode::from(2);
-    }
-
-    if command == "graph" {
-        return match astahrust_project::open_graph(Path::new(&path)) {
-            Ok(graph) => {
-                print_graph(&graph);
-                ExitCode::SUCCESS
-            }
-            Err(error) => {
-                eprintln!("{error}");
-                ExitCode::from(1)
-            }
-        };
-    }
-
-    let model = match command.as_str() {
-        "open" | "xml" | "diagrams" | "layout" | "elements" | "svg" => match astahrust_project::open_asta(Path::new(&path)) {
-            Ok(model) => model,
-            Err(error) => {
-                eprintln!("{error}");
-                return ExitCode::from(1);
+            Err(msg) => {
+                eprintln!("{msg}");
+                ExitCode::from(2)
             }
         },
+        "export" => match parse_export_args(&args[1..]) {
+            Ok((path, diagram_id, format)) => {
+                match execute_export(Path::new(&path), &diagram_id, &format) {
+                    Ok(content) => {
+                        print!("{content}");
+                        if !content.ends_with('\n') {
+                            println!();
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        eprintln!("{err}");
+                        ExitCode::from(1)
+                    }
+                }
+            }
+            Err(msg) => {
+                eprintln!("{msg}");
+                ExitCode::from(2)
+            }
+        },
+        "docx" => {
+            if args.len() != 2 {
+                eprintln!("用法: astahrust docx <file.docx>");
+                return ExitCode::from(2);
+            }
+            match execute_docx(Path::new(&args[1])) {
+                Ok(output) => {
+                    println!("{output}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("{err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         other => {
-            eprintln!("unknown command {other}");
-            return ExitCode::from(2);
+            eprintln!("未知子命令 `{other}`");
+            print_usage();
+            ExitCode::from(2)
         }
-    };
+    }
+}
 
-    match command.as_str() {
-        "open" => print_model(&model),
-        "xml" => {
-            let stdout = io::stdout();
-            let mut out = stdout.lock();
-            if let Err(error) = write_xml(&mut out, &model) {
-                eprintln!("{error}");
-                return ExitCode::from(1);
-            }
+fn print_usage() {
+    eprintln!(
+        "AstahRust V2 建模工作台 CLI\n\n\
+        用法:\n  \
+          astahrust mcp\n  \
+          astahrust validate <project.json>\n  \
+          astahrust layout <project.json> <diagram_id> [--no-preserve-pinned]\n  \
+          astahrust export <project.json> <diagram_id> [--format svg|mermaid]\n  \
+          astahrust docx <file.docx>"
+    );
+}
+
+fn parse_layout_args(rest: &[String]) -> Result<(String, String, bool), String> {
+    if rest.len() < 2 || rest.len() > 3 {
+        return Err("用法: astahrust layout <project.json> <diagram_id> [--no-preserve-pinned]".to_string());
+    }
+    let mut preserve_pinned = true;
+    if let Some(flag) = rest.get(2) {
+        if flag == "--no-preserve-pinned" {
+            preserve_pinned = false;
+        } else {
+            return Err(format!("未知选项 `{flag}`"));
         }
-        "diagrams" => print_diagrams(&model),
-        "layout" => print!("{}", astahrust_diagram::class_diagram_text(&model)),
-        "elements" => print_elements(&model),
-        "svg" => print!("{}", astahrust_diagram::figures_svg(&model)),
-        _ => unreachable!(),
     }
-    ExitCode::SUCCESS
+    Ok((rest[0].clone(), rest[1].clone(), preserve_pinned))
 }
 
-fn print_model(model: &Model) {
-    println!("model {}", model.name);
-    for package in &model.packages {
-        print_package(package);
-    }
-    for class in &model.classes {
-        print_class(class);
-    }
-    for association in &model.associations {
-        println!("association {}", association.name);
-    }
-}
-
-fn print_package(package: &Package) {
-    println!("package {}", package.name);
-    for child in &package.packages {
-        print_package(child);
-    }
-    for class in &package.classes {
-        print_class(class);
-    }
-}
-
-fn print_class(class: &Class) {
-    println!("class {}", class.name);
-    for attribute in &class.attributes {
-        println!(
-            "attribute {} {} {} {}",
-            class.name, attribute.name, attribute.type_expression, attribute.visibility
+fn parse_export_args(rest: &[String]) -> Result<(String, String, String), String> {
+    if rest.len() < 2 {
+        return Err(
+            "用法: astahrust export <project.json> <diagram_id> [--format svg|mermaid]"
+                .to_string(),
         );
     }
-    for operation in &class.operations {
-        println!(
-            "operation {} {} {} {}",
-            class.name, operation.name, operation.return_type, operation.visibility
-        );
-    }
-    for nested in &class.nested {
-        print_class(nested);
-    }
-}
-
-fn print_elements(model: &Model) {
-    if model.elements.is_empty() {
-        println!("elements 0");
-        return;
-    }
-    for element in &model.elements {
-        if element.detail.is_empty() {
-            println!("element {} {}", element.kind, element.name);
+    let path = rest[0].clone();
+    let diagram_id = rest[1].clone();
+    let mut format = "svg".to_string();
+    let mut idx = 2;
+    while idx < rest.len() {
+        let arg = rest[idx].as_str();
+        if arg == "--format" {
+            let Some(val) = rest.get(idx + 1) else {
+                return Err("`--format` 缺少格式参数（svg 或 mermaid）".to_string());
+            };
+            format = val.clone();
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--format=") {
+            format = val.to_string();
+            idx += 1;
         } else {
-            println!("element {} {} {}", element.kind, element.name, element.detail);
+            return Err(format!("未知选项 `{arg}`"));
         }
     }
-    for fact in &model.facts {
-        if fact.detail.is_empty() {
-            println!("fact {} {}", fact.class_name, fact.name);
-        } else {
-            println!("fact {} {} {}", fact.class_name, fact.name, fact.detail);
-        }
+    if format != "svg" && format != "mermaid" {
+        return Err(format!("不支持的导出格式 `{format}`（仅支持 svg 或 mermaid）"));
+    }
+    Ok((path, diagram_id, format))
+}
+
+fn execute_validate(path: &Path) -> Result<(String, bool), String> {
+    let doc = load_project(path).map_err(|e| e.to_string())?;
+    let issues = validate_rules(&doc);
+    let report = compute_traceability(&doc);
+    let error_count = issues
+        .iter()
+        .filter(|i| i.severity == ValidationSeverity::Error)
+        .count();
+    let warning_count = issues
+        .iter()
+        .filter(|i| i.severity == ValidationSeverity::Warning)
+        .count();
+    let info_count = issues
+        .iter()
+        .filter(|i| i.severity == ValidationSeverity::Info)
+        .count();
+    let payload = json!({
+        "issue_count": issues.len(),
+        "error_count": error_count,
+        "warning_count": warning_count,
+        "info_count": info_count,
+        "issues": issues,
+        "metrics": report.metrics,
+    });
+    let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+    Ok((text, error_count > 0))
+}
+
+fn execute_layout(
+    path: &Path,
+    diagram_id: &str,
+    preserve_pinned: bool,
+) -> Result<String, String> {
+    let mut doc = load_project(path).map_err(|e| e.to_string())?;
+    auto_layout_diagram(&mut doc, diagram_id, preserve_pinned)?;
+    let sha256 = save_project_atomic(path, &doc).map_err(|e| e.to_string())?;
+    let node_count = doc.diagrams.get(diagram_id).map_or(0, |d| d.nodes.len());
+    let payload = json!({
+        "diagram_id": diagram_id,
+        "preserve_pinned": preserve_pinned,
+        "node_count": node_count,
+        "sha256": sha256,
+    });
+    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())
+}
+
+fn execute_export(path: &Path, diagram_id: &str, format: &str) -> Result<String, String> {
+    let doc = load_project(path).map_err(|e| e.to_string())?;
+    match format {
+        "svg" => export_svg(&doc, diagram_id),
+        "mermaid" => export_mermaid(&doc, diagram_id),
+        other => Err(format!("不支持的导出格式 `{other}`")),
     }
 }
 
-fn print_diagrams(model: &Model) {
-    let diagrams = astahrust_diagram::diagrams_in(model);
-    if diagrams.is_empty() {
-        println!("diagrams 0");
-        return;
-    }
-    for diagram in diagrams {
-        println!("diagram {} {}", diagram.kind, diagram.name);
-    }
-}
-
-fn write_xml(out: &mut impl Write, model: &Model) -> io::Result<()> {
-    writeln!(out, r#"<?xml version="1.0" encoding="UTF-8"?>"#)?;
-    writeln!(out, r#"<model name="{}">"#, escape_xml(&model.name))?;
-    for package in &model.packages {
-        write_package(out, package, 1)?;
-    }
-    for class in &model.classes {
-        write_class(out, class, 1)?;
-    }
-    for association in &model.associations {
-        write_indent(out, 1)?;
-        writeln!(
-            out,
-            r#"<association name="{}"/>"#,
-            escape_xml(&association.name)
-        )?;
-    }
-    for diagram in &model.diagrams {
-        write_indent(out, 1)?;
-        writeln!(
-            out,
-            r#"<diagram kind="{}" name="{}"/>"#,
-            diagram.kind,
-            escape_xml(&diagram.name)
-        )?;
-    }
-    for element in &model.elements {
-        write_indent(out, 1)?;
-        writeln!(
-            out,
-            r#"<element kind="{}" name="{}" detail="{}"/>"#,
-            element.kind,
-            escape_xml(&element.name),
-            escape_xml(&element.detail)
-        )?;
-    }
-    writeln!(out, "</model>")?;
-    Ok(())
-}
-
-fn write_package(out: &mut impl Write, package: &Package, level: usize) -> io::Result<()> {
-    write_indent(out, level)?;
-    writeln!(out, r#"<package name="{}">"#, escape_xml(&package.name))?;
-    for child in &package.packages {
-        write_package(out, child, level + 1)?;
-    }
-    for class in &package.classes {
-        write_class(out, class, level + 1)?;
-    }
-    write_indent(out, level)?;
-    writeln!(out, "</package>")?;
-    Ok(())
-}
-
-fn write_class(out: &mut impl Write, class: &Class, level: usize) -> io::Result<()> {
-    write_indent(out, level)?;
-    writeln!(out, r#"<class name="{}">"#, escape_xml(&class.name))?;
-    for attribute in &class.attributes {
-        write_indent(out, level + 1)?;
-        writeln!(
-            out,
-            r#"<attribute name="{}" type="{}" visibility="{}"/>"#,
-            escape_xml(&attribute.name),
-            escape_xml(&attribute.type_expression),
-            escape_xml(&attribute.visibility)
-        )?;
-    }
-    for operation in &class.operations {
-        write_indent(out, level + 1)?;
-        writeln!(
-            out,
-            r#"<operation name="{}" return="{}" visibility="{}"/>"#,
-            escape_xml(&operation.name),
-            escape_xml(&operation.return_type),
-            escape_xml(&operation.visibility)
-        )?;
-    }
-    for nested in &class.nested {
-        write_class(out, nested, level + 1)?;
-    }
-    write_indent(out, level)?;
-    writeln!(out, "</class>")?;
-    Ok(())
-}
-
-fn write_indent(out: &mut impl Write, level: usize) -> io::Result<()> {
-    for _ in 0..level {
-        write!(out, "  ")?;
-    }
-    Ok(())
-}
-
-fn print_graph(graph: &ExtractedGraph) {
-    for node in &graph.nodes {
-        println!("node {} {}", node.index, node.class_name);
-        for field in &node.fields {
-            println!("  {} {}", field.name, render_value(&field.value));
-        }
-    }
-}
-
-fn render_value(value: &GraphValue) -> String {
-    match value {
-        GraphValue::Null => "null".to_string(),
-        GraphValue::Bool(value) => {
-            if *value {
-                "true".to_string()
-            } else {
-                "false".to_string()
-            }
-        }
-        GraphValue::Int(value) => value.to_string(),
-        GraphValue::Float(value) => value.to_string(),
-        GraphValue::Text(value) => collapse_newlines(value),
-        GraphValue::Ref(index) => format!("ref {index}"),
-        GraphValue::List(items) => format!("list {}", items.len()),
-        GraphValue::Map(entries) => {
-            let mut rendered = String::from("map");
-            for (key, value) in entries {
-                rendered.push(' ');
-                rendered.push_str(key);
-                rendered.push('=');
-                rendered.push_str(&render_value(value));
-            }
-            rendered
-        }
-        GraphValue::Enum { label, .. } => format!("enum {label}"),
-    }
-}
-
-fn collapse_newlines(text: &str) -> String {
-    let mut collapsed = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\r' {
-            if chars.peek() == Some(&'\n') {
-                chars.next();
-            }
-            collapsed.push(' ');
-        } else if ch == '\n' {
-            collapsed.push(' ');
-        } else {
-            collapsed.push(ch);
-        }
-    }
-    collapsed
-}
-
-fn model_json_with_graph(model: &Model, graph: &ExtractedGraph) -> String {
-    let mut json = astahrust_model::extract_json(model);
-    if json.ends_with("\n}\n") {
-        json.truncate(json.len() - 3);
-        json.push_str(",\n");
-    }
-    json.push_str("  \"graph\": [\n");
-    for (index, node) in graph.nodes.iter().enumerate() {
-        if index > 0 {
-            json.push_str(",\n");
-        }
-        json.push_str("    {\"index\": ");
-        json.push_str(&node.index.to_string());
-        json.push_str(", \"class_name\": \"");
-        json.push_str(&json_escape(&node.class_name));
-        json.push_str("\", \"fields\": [");
-        for (field_index, field) in node.fields.iter().enumerate() {
-            if field_index > 0 {
-                json.push_str(", ");
-            }
-            json.push_str("{\"name\": \"");
-            json.push_str(&json_escape(&field.name));
-            json.push_str("\", \"value\": ");
-            json.push_str(&graph_value_json(&field.value));
-            json.push('}');
-        }
-        json.push_str("]}");
-    }
-    json.push_str("\n  ]\n}\n");
-    json
-}
-
-fn graph_value_json(value: &GraphValue) -> String {
-    match value {
-        GraphValue::Null => "null".to_string(),
-        GraphValue::Bool(value) => {
-            if *value {
-                "true".to_string()
-            } else {
-                "false".to_string()
-            }
-        }
-        GraphValue::Int(value) => value.to_string(),
-        GraphValue::Float(value) => json_float(*value),
-        GraphValue::Text(value) => format!("\"{}\"", json_escape(value)),
-        GraphValue::Ref(index) => format!("{{\"ref\": {index}}}"),
-        GraphValue::List(items) => {
-            let rendered = items.iter().map(graph_value_json).collect::<Vec<_>>().join(", ");
-            format!("[{rendered}]")
-        }
-        GraphValue::Map(entries) => {
-            let rendered = entries
-                .iter()
-                .map(|(key, value)| {
-                    format!(
-                        "{{\"key\": \"{}\", \"value\": {}}}",
-                        json_escape(key),
-                        graph_value_json(value)
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("{{\"map\": [{rendered}]}}")
-        }
-        GraphValue::Enum { class_name, label } => format!(
-            "{{\"enum\": \"{}\", \"class_name\": \"{}\"}}",
-            json_escape(label),
-            json_escape(class_name)
-        ),
-    }
-}
-
-fn json_float(value: f64) -> String {
-    if value.is_finite() {
-        value.to_string()
-    } else {
-        "null".to_string()
-    }
-}
-
-fn json_escape(text: &str) -> String {
-    let mut escaped = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '\\' => escaped.push_str("\\\\"),
-            '"' => escaped.push_str("\\\""),
-            '\n' => escaped.push_str("\\n"),
-            '\r' => escaped.push_str("\\r"),
-            '\t' => escaped.push_str("\\t"),
-            c if c.is_control() => escaped.push_str(&format!("\\u{:04x}", c as u32)),
-            _ => escaped.push(ch),
-        }
-    }
-    escaped
-}
-
-fn escape_xml(text: &str) -> String {
-    let mut escaped = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '&' => escaped.push_str("&amp;"),
-            '<' => escaped.push_str("&lt;"),
-            '>' => escaped.push_str("&gt;"),
-            '"' => escaped.push_str("&quot;"),
-            '\'' => escaped.push_str("&apos;"),
-            _ => escaped.push(ch),
-        }
-    }
-    escaped
+fn execute_docx(path: &Path) -> Result<String, String> {
+    let docx = extract_docx(path).map_err(|e| e.to_string())?;
+    let sections: Vec<_> = docx
+        .sections
+        .into_iter()
+        .map(|s| {
+            json!({
+                "heading": s.heading,
+                "level": s.level,
+                "body": s.body,
+            })
+        })
+        .collect();
+    let payload = json!({
+        "markdown": docx.markdown,
+        "sections": sections,
+        "clauses": docx.clauses,
+    });
+    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        collapse_newlines, escape_xml, json_escape, model_json_with_graph, render_value, write_xml,
-    };
-    use astahrust_model::{
-        Association, Attribute, Class, Diagram, DiagramKind, Element, ElementKind, Figure, Model,
-        Operation, Package,
-    };
-    use astahrust_project::{ExtractedGraph, GraphField, GraphNode, GraphValue};
+    use super::*;
+    use astahrust_model::{DiagramKind, DiagramLevel, JournalActor, SemanticKind};
+    use astahrust_project::{apply_batch, create_project, BatchOp};
+    use serde_json::Value;
 
     #[test]
-    fn escapes_xml_text() {
-        assert_eq!(escape_xml("plain"), "plain");
-        assert_eq!(escape_xml(""), "");
-        assert_eq!(
-            escape_xml(r#"a&b<c>d"e'f"#),
-            "a&amp;b&lt;c&gt;d&quot;e&apos;f"
-        );
+    fn cli_parses_layout_and_export_flags() {
+        let (p, d, preserve) =
+            parse_layout_args(&["a.json".into(), "diag-1".into()]).unwrap();
+        assert_eq!(p, "a.json");
+        assert_eq!(d, "diag-1");
+        assert!(preserve);
+
+        let (_, _, preserve) = parse_layout_args(&[
+            "a.json".into(),
+            "diag-1".into(),
+            "--no-preserve-pinned".into(),
+        ])
+        .unwrap();
+        assert!(!preserve);
+        assert!(parse_layout_args(&["a.json".into()]).is_err());
+
+        let (_, _, fmt) = parse_export_args(&["a.json".into(), "diag-1".into()]).unwrap();
+        assert_eq!(fmt, "svg");
+        let (_, _, fmt) = parse_export_args(&[
+            "a.json".into(),
+            "diag-1".into(),
+            "--format".into(),
+            "mermaid".into(),
+        ])
+        .unwrap();
+        assert_eq!(fmt, "mermaid");
+        let (_, _, fmt) =
+            parse_export_args(&["a.json".into(), "diag-1".into(), "--format=svg".into()]).unwrap();
+        assert_eq!(fmt, "svg");
+        assert!(parse_export_args(&[
+            "a.json".into(),
+            "diag-1".into(),
+            "--format".into(),
+            "png".into()
+        ])
+        .is_err());
     }
 
     #[test]
-    fn xml_document_escapes_text_and_has_no_dtd() {
-        let model = Model {
-            name: "M&<>".into(),
-            packages: vec![Package {
-                name: "P<1>".into(),
-                classes: vec![Class {
-                    name: "C&".into(),
-                    attributes: vec![Attribute {
-                        name: "a\"".into(),
-                        type_expression: "T'".into(),
-                        visibility: "public".into(),
-                    }],
-                    operations: vec![Operation {
-                        name: "op".into(),
-                        return_type: "void".into(),
-                        visibility: "private".into(),
-                    }],
-                    ..Class::default()
-                }],
-                ..Package::default()
-            }],
-            classes: vec![Class {
-                name: "Top".into(),
-                ..Class::default()
-            }],
-            associations: vec![Association {
-                name: "A>B".into(),
-                ends: Vec::new(),
-            }],
-            ..Model::default()
-        };
+    fn cli_validate_layout_export_work_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("demo.json");
+        create_project(&proj, "Demo", "desc").unwrap();
 
-        let mut buf = Vec::new();
-        write_xml(&mut buf, &model).unwrap();
-        let xml = String::from_utf8(buf).unwrap();
-
-        assert!(xml.starts_with(r#"<?xml version="1.0" encoding="UTF-8"?>"#));
-        assert!(!xml.contains("<!DOCTYPE"));
-        assert!(xml.contains(r#"<model name="M&amp;&lt;&gt;">"#));
-        assert!(xml.contains(r#"<package name="P&lt;1&gt;">"#));
-        assert!(xml.contains(r#"<class name="C&amp;">"#));
-        assert!(xml.contains(
-            r#"<attribute name="a&quot;" type="T&apos;" visibility="public"/>"#
-        ));
-        assert!(xml.contains(r#"<operation name="op" return="void" visibility="private"/>"#));
-        assert!(xml.contains(r#"<class name="Top">"#));
-        assert!(xml.contains(r#"<association name="A&gt;B"/>"#));
-        assert!(!xml.contains("M&<>"));
-    }
-
-    #[test]
-    fn collapses_text_newlines_and_renders_graph_values() {
-        assert_eq!(collapse_newlines("a\r\nb\nc\rd"), "a b c d");
-        assert_eq!(collapse_newlines("a\n\nb"), "a  b");
-        assert_eq!(render_value(&GraphValue::Null), "null");
-        assert_eq!(render_value(&GraphValue::Bool(true)), "true");
-        assert_eq!(render_value(&GraphValue::Bool(false)), "false");
-        assert_eq!(render_value(&GraphValue::Int(-4)), "-4");
-        assert_eq!(render_value(&GraphValue::Float(1.5)), "1.5");
-        assert_eq!(render_value(&GraphValue::Text("a\nb".into())), "a b");
-        assert_eq!(render_value(&GraphValue::Ref(3)), "ref 3");
-        assert_eq!(
-            render_value(&GraphValue::List(vec![GraphValue::Int(1), GraphValue::Int(2)])),
-            "list 2"
-        );
-        assert_eq!(render_value(&GraphValue::List(vec![])), "list 0");
-        assert_eq!(
-            render_value(&GraphValue::Map(vec![
-                ("parent".into(), GraphValue::Ref(1)),
-                ("label".into(), GraphValue::Text("x\ny".into())),
-            ])),
-            "map parent=ref 1 label=x y"
-        );
-        assert_eq!(
-            render_value(&GraphValue::Enum {
-                class_name: "Visibility".into(),
-                label: "public".into(),
-            }),
-            "enum public"
-        );
-    }
-
-    #[test]
-    fn save_json_appends_graph_without_dropping_existing_sections() {
-        let model = Model {
-            name: "Sample".into(),
-            diagrams: vec![Diagram {
-                name: "Class Diagram".into(),
-                kind: DiagramKind::Class,
-            }],
-            elements: vec![Element {
-                kind: ElementKind::Comment,
-                name: "note".into(),
-                detail: "a\"b".into(),
-            }],
-            figures: vec![Figure {
-                kind: "node".into(),
-                id: "f1".into(),
-                name: "Box".into(),
-                x: 1.0,
-                y: 2.0,
-                width: 3.0,
-                height: 4.0,
-                points: Vec::new(),
-            }],
-            ..Model::default()
-        };
-        let graph = ExtractedGraph {
-            nodes: vec![
-                GraphNode {
-                    index: 0,
-                    class_name: "Empty".into(),
-                    fields: Vec::new(),
+        let res = apply_batch(
+            &proj,
+            JournalActor::Agent,
+            "seed class diagram",
+            vec![
+                BatchOp::UpsertElement {
+                    ref_id: Some("$c1".into()),
+                    id: None,
+                    kind: SemanticKind::Class,
+                    name: "Account".into(),
+                    logical_name: None,
+                    package_id: None,
+                    code: None,
+                    stereotypes: Vec::new(),
+                    description: String::new(),
+                    attributes: Vec::new(),
+                    operations: Vec::new(),
+                    columns: Vec::new(),
+                    enum_literals: Vec::new(),
+                    state_behaviors: None,
+                    requirement_ids: Vec::new(),
+                    agent_added: true,
                 },
-                GraphNode {
-                    index: 2,
-                    class_name: "A\"B\\C".into(),
-                    fields: vec![GraphField {
-                        name: "line\nname".into(),
-                        value: GraphValue::Text("say \"hi\"\nnext".into()),
-                    }],
+                BatchOp::CreateDiagram {
+                    ref_id: Some("$d1".into()),
+                    id: None,
+                    kind: DiagramKind::Class,
+                    name: "Domain".into(),
+                    level: DiagramLevel::L1,
+                    owner_package_id: None,
+                    owner_element_id: None,
+                    parent_diagram_id: None,
+                    agent_added: true,
+                },
+                BatchOp::AddNodePresentation {
+                    ref_id: None,
+                    id: None,
+                    diagram_id: "$d1".into(),
+                    element_id: Some("$c1".into()),
+                    custom_title: None,
+                    custom_guard: None,
+                    custom_else: None,
+                    node_type: "class".into(),
+                    x: 10.0,
+                    y: 20.0,
+                    w: None,
+                    h: None,
+                    pinned: false,
+                    parent_node_id: None,
+                    view: None,
                 },
             ],
-        };
-        let json = model_json_with_graph(&model, &graph);
-        assert!(json.contains("\"diagrams\""));
-        assert!(json.contains("\"elements\""));
-        assert!(json.contains("\"figures\""));
-        assert!(json.contains("\"facts\""));
-        assert!(json.contains("Class Diagram"));
-        assert!(json.contains("\"kind\": \"comment\""));
-        assert!(json.contains("\"id\": \"f1\""));
-        assert!(json.contains("\"index\": 0, \"class_name\": \"Empty\", \"fields\": []"));
-        assert!(json.contains(&format!(
-            "\"class_name\": \"{}\"",
-            json_escape("A\"B\\C")
-        )));
-        assert!(json.contains(&format!("\"name\": \"{}\"", json_escape("line\nname"))));
-        assert!(json.contains(&format!(
-            "\"value\": \"{}\"",
-            json_escape("say \"hi\"\nnext")
-        )));
-        assert!(json.trim_end().ends_with('}'));
-        assert!(!json.contains("\n}\n,"));
+        )
+        .unwrap();
+        let diag_id = &res.created_ids["$d1"];
+
+        let (val_json, has_err) = execute_validate(&proj).unwrap();
+        assert!(!has_err);
+        let parsed: Value = serde_json::from_str(&val_json).unwrap();
+        assert!(parsed["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["code"] == "DES-ORPHAN-01"));
+
+        let layout_json = execute_layout(&proj, diag_id, true).unwrap();
+        let layout_val: Value = serde_json::from_str(&layout_json).unwrap();
+        assert_eq!(layout_val["node_count"], 1);
+
+        let svg = execute_export(&proj, diag_id, "svg").unwrap();
+        assert!(svg.contains("<svg"));
+        let mermaid = execute_export(&proj, diag_id, "mermaid").unwrap();
+        assert!(mermaid.contains("class Account"));
     }
 }
