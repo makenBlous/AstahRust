@@ -1,0 +1,12 @@
+/target
+/_unpacked
+/_tools
+/_extracted
+/_staruml_unpacked
+/_staruml_extracted
+/.omc
+/*.exe
+.env
+node_modules/
+apps/canvas/dist/
+apps/canvas/src-tauri/gen/
