@@ -1,0 +1,404 @@
+use astahrust_model::{
+    parse_member_dsl, AcceptanceCriterion, AttributeDef, ClauseKind, DiagramDocument, DiagramKind,
+    DiagramLevel, EdgePresentation, EdgeRouteStyle, NodePresentation, OoadExtraction,
+    OoadMemberKind, OoadMemberRef, OoadObjectRef, OperationDef, PackageNode, ParameterDef,
+    ParsedMember, ProjectDocument, RelationEnd, RelationKind, RequirementCategory,
+    RequirementPriority, RequirementSpec, RequirementStatus, SemanticElement, SemanticKind,
+    SemanticRelation, SourceClause, SourceDocument, SourceFormat, Visibility, SCHEMA_VERSION,
+};
+
+#[test]
+fn diagram_kind_all_label_parse_and_serde_roundtrip() {
+    assert_eq!(DiagramKind::ALL.len(), 15);
+    let expected_labels = [
+        "class",
+        "use-case",
+        "sequence",
+        "communication",
+        "activity",
+        "state-machine",
+        "component",
+        "deployment",
+        "composite-structure",
+        "requirement",
+        "mind-map",
+        "data-flow",
+        "entity-relationship",
+        "timing",
+        "matrix",
+    ];
+    for (kind, expected) in DiagramKind::ALL.iter().zip(expected_labels.iter()) {
+        assert_eq!(kind.label(), *expected);
+        assert_eq!(DiagramKind::parse(expected), Some(*kind));
+        assert_eq!(DiagramKind::parse(&expected.replace('-', "_")), Some(*kind));
+        let json = serde_json::to_string(kind).expect("serialize DiagramKind");
+        assert_eq!(json, format!("\"{expected}\""));
+        let decoded: DiagramKind = serde_json::from_str(&json).expect("deserialize DiagramKind");
+        assert_eq!(decoded, *kind);
+    }
+    assert_eq!(DiagramKind::parse("er"), Some(DiagramKind::EntityRelationship));
+    assert_eq!(DiagramKind::parse("unknown-kind"), None);
+}
+
+#[test]
+fn allocate_id_never_reuses_deleted_ids_and_skips_collisions() {
+    let mut doc = ProjectDocument::new("proj-1", "Demo", "desc");
+    assert_eq!(doc.schema_version, SCHEMA_VERSION);
+    assert_eq!(SCHEMA_VERSION, 2);
+
+    let id1 = doc.allocate_id("el");
+    let id2 = doc.allocate_id("el");
+    assert_ne!(id1, id2);
+
+    let mut el = SemanticElement::minimal(id1.clone(), SemanticKind::Class, "Order");
+    el.agent_added = true;
+    doc.elements.insert(id1.clone(), el);
+
+    // 预占位下一个 seq，验证 allocate_id 自动跳过冲突
+    let next_candidate = format!("el-{}", doc.next_seq + 1);
+    doc.elements.insert(
+        next_candidate.clone(),
+        SemanticElement::minimal(next_candidate.clone(), SemanticKind::Class, "Item"),
+    );
+    let id3 = doc.allocate_id("el");
+    assert_ne!(id3, next_candidate);
+
+    // 删除 id1 后再分配，绝不复用 id1
+    assert!(doc.delete_element_cascade(&id1));
+    let id4 = doc.allocate_id("el");
+    assert_ne!(id4, id1);
+    assert_ne!(id4, id2);
+    assert_ne!(id4, id3);
+}
+
+#[test]
+fn remove_node_from_diagram_preserves_semantic_element_and_other_diagrams() {
+    let mut doc = build_sample_project();
+    assert!(doc.validate_invariants().is_ok());
+
+    // 从 d1 移出 n1（同时清理连接到它的边 e1）
+    assert!(doc.remove_node_from_diagram("d1", "n1"));
+    assert!(!doc.remove_node_from_diagram("d1", "n1"));
+
+    // 语义实体 el1 依然存在，d2 上的投影 n3 依然存在
+    assert!(doc.elements.contains_key("el1"));
+    assert!(doc.relations.contains_key("rel1"));
+    assert!(doc.diagrams["d1"].nodes.iter().all(|n| n.id != "n1"));
+    assert!(doc.diagrams["d1"].edges.is_empty());
+    assert_eq!(doc.diagrams["d2"].nodes.len(), 1);
+    assert!(doc.validate_invariants().is_ok());
+}
+
+#[test]
+fn delete_element_cascade_cleans_all_diagrams_relations_and_traceability() {
+    let mut doc = build_sample_project();
+    assert!(doc.validate_invariants().is_ok());
+
+    assert!(doc.delete_element_cascade("el1"));
+    assert!(!doc.delete_element_cascade("el1"));
+
+    // 语义元素与关联关系全部清理
+    assert!(!doc.elements.contains_key("el1"));
+    assert!(!doc.relations.contains_key("rel1"));
+
+    // 两张图上的节点与边均被级联清理，owner_element_id 置空
+    assert!(doc.diagrams["d1"].nodes.iter().all(|n| n.id != "n1"));
+    assert!(doc.diagrams["d1"].edges.is_empty());
+    assert!(doc.diagrams["d2"].nodes.is_empty());
+    assert_eq!(doc.diagrams["d2"].owner_element_id, None);
+
+    // 验收标准与 OOAD 指针也被清理，且整库仍满足不变量
+    let req = &doc.requirements["req1"];
+    assert!(req.acceptance_criteria[0].verified_by_element_ids.is_empty());
+    assert!(req.acceptance_criteria[0].verified_by_relation_ids.is_empty());
+    assert_eq!(req.ooad.objects[0].element_id, None);
+    assert_eq!(req.ooad.behaviors[0].target_element_id, None);
+    assert_eq!(req.ooad.attributes[0].target_element_id, None);
+
+    assert!(doc.validate_invariants().is_ok());
+}
+
+#[test]
+fn validation_rejects_package_cycles_and_diagram_cycles() {
+    let mut doc = ProjectDocument::new("proj-1", "CycleTest", "");
+    doc.packages.push(PackageNode {
+        id: "pkg-a".into(),
+        name: "A".into(),
+        parent_id: Some("pkg-b".into()),
+    });
+    doc.packages.push(PackageNode {
+        id: "pkg-b".into(),
+        name: "B".into(),
+        parent_id: Some("pkg-a".into()),
+    });
+
+    let mut d1 = DiagramDocument::empty("d1", DiagramKind::Class, "D1", DiagramLevel::L1);
+    d1.parent_diagram_id = Some("d2".into());
+    let mut d2 = DiagramDocument::empty("d2", DiagramKind::Sequence, "D2", DiagramLevel::L1);
+    d2.parent_diagram_id = Some("d1".into());
+    doc.diagrams.insert("d1".into(), d1);
+    doc.diagrams.insert("d2".into(), d2);
+
+    let errs = doc.validate_invariants().expect_err("cycles must fail");
+    assert!(errs.iter().any(|e| e.contains("包层级")));
+    assert!(errs.iter().any(|e| e.contains("图表父子层级")));
+}
+
+#[test]
+fn validation_rejects_dangling_refs_and_duplicate_req_codes() {
+    let mut doc = build_sample_project();
+
+    // 悬空 source_clause_ids、ooad.element_id、requirement_ids 与重复 RequirementSpec.code
+    doc.requirements
+        .get_mut("req1")
+        .unwrap()
+        .source_clause_ids
+        .push("missing-clause".into());
+    doc.requirements.get_mut("req1").unwrap().ooad.objects.push(OoadObjectRef {
+        term: "Ghost".into(),
+        target: "Ghost".into(),
+        kind: SemanticKind::Class,
+        element_id: Some("missing-el".into()),
+    });
+    doc.elements
+        .get_mut("el1")
+        .unwrap()
+        .requirement_ids
+        .push("missing-req".into());
+    doc.requirements.insert(
+        "req2".into(),
+        RequirementSpec {
+            id: "req2".into(),
+            code: "FR-01".into(), // 与 req1 重复
+            category: RequirementCategory::Functional,
+            priority: RequirementPriority::P1,
+            status: RequirementStatus::Assumption,
+            title: "Dup".into(),
+            description: String::new(),
+            probe_dimension: None,
+            gap_note: None,
+            source_clause_ids: vec![],
+            acceptance_criteria: vec![],
+            ooad: OoadExtraction::default(),
+            stakeholder: None,
+        },
+    );
+
+    let errs = doc.validate_invariants().expect_err("dangling & dup code must fail");
+    assert!(errs.iter().any(|e| e.contains("missing-clause")));
+    assert!(errs.iter().any(|e| e.contains("missing-el")));
+    assert!(errs.iter().any(|e| e.contains("missing-req")));
+    assert!(errs.iter().any(|e| e.contains("FR-01")));
+}
+
+#[test]
+fn parse_member_dsl_handles_attributes_operations_and_errors() {
+    assert_eq!(
+        parse_member_dsl("-status: OrderStatus[1] = Pending").unwrap(),
+        ParsedMember::Attribute(AttributeDef {
+            visibility: Visibility::Private,
+            name: "status".into(),
+            data_type: "OrderStatus".into(),
+            multiplicity: Some("1".into()),
+            default_value: Some("Pending".into()),
+        })
+    );
+
+    assert_eq!(
+        parse_member_dsl("#items: List<Item>[0..*]").unwrap(),
+        ParsedMember::Attribute(AttributeDef {
+            visibility: Visibility::Protected,
+            name: "items".into(),
+            data_type: "List<Item>".into(),
+            multiplicity: Some("0..*".into()),
+            default_value: None,
+        })
+    );
+
+    assert_eq!(
+        parse_member_dsl("~title").unwrap(),
+        ParsedMember::Attribute(AttributeDef {
+            visibility: Visibility::Package,
+            name: "title".into(),
+            data_type: "String".into(),
+            multiplicity: None,
+            default_value: None,
+        })
+    );
+
+    assert_eq!(
+        parse_member_dsl("+placeOrder(userId: String, meta: Map<String, Int>): Order").unwrap(),
+        ParsedMember::Operation(OperationDef {
+            visibility: Visibility::Public,
+            name: "placeOrder".into(),
+            params: vec![
+                ParameterDef {
+                    name: "userId".into(),
+                    data_type: "String".into(),
+                },
+                ParameterDef {
+                    name: "meta".into(),
+                    data_type: "Map<String, Int>".into(),
+                },
+            ],
+            return_type: "Order".into(),
+        })
+    );
+
+    assert_eq!(
+        parse_member_dsl("reset()").unwrap(),
+        ParsedMember::Operation(OperationDef {
+            visibility: Visibility::Public,
+            name: "reset".into(),
+            params: vec![],
+            return_type: "void".into(),
+        })
+    );
+
+    assert!(parse_member_dsl("   ").is_err());
+    assert!(parse_member_dsl("+()").is_err());
+    assert!(parse_member_dsl("+foo(a: ): Int").is_err());
+    assert!(parse_member_dsl("-age: Int[").is_err());
+}
+
+fn build_sample_project() -> ProjectDocument {
+    let mut doc = ProjectDocument::new("proj-1", "OrderSystem", "V2 Test");
+    doc.packages.push(PackageNode {
+        id: "pkg-domain".into(),
+        name: "domain".into(),
+        parent_id: None,
+    });
+    doc.source_documents.insert(
+        "src1".into(),
+        SourceDocument {
+            id: "src1".into(),
+            title: "SRS".into(),
+            format: SourceFormat::SrsMarkdown,
+            raw_path: None,
+            imported_at: "2026-11-27T00:00:00Z".into(),
+            clauses: vec![SourceClause {
+                id: "cl1".into(),
+                code: "SRC-01".into(),
+                kind: ClauseKind::Paragraph,
+                section: "1.1".into(),
+                text: "用户下单创建订单".into(),
+                ignored: false,
+                annotations: vec![],
+            }],
+        },
+    );
+    doc.requirements.insert(
+        "req1".into(),
+        RequirementSpec {
+            id: "req1".into(),
+            code: "FR-01".into(),
+            category: RequirementCategory::Functional,
+            priority: RequirementPriority::P0,
+            status: RequirementStatus::Confirmed,
+            title: "创建订单".into(),
+            description: "用户可提交订单".into(),
+            probe_dimension: None,
+            gap_note: None,
+            source_clause_ids: vec!["cl1".into()],
+            acceptance_criteria: vec![AcceptanceCriterion {
+                id: "ac1".into(),
+                code: "AC-01".into(),
+                description: "订单落库成功".into(),
+                verified_by_element_ids: vec!["el1".into()],
+                verified_by_relation_ids: vec!["rel1".into()],
+            }],
+            ooad: OoadExtraction {
+                objects: vec![OoadObjectRef {
+                    term: "订单".into(),
+                    target: "Order".into(),
+                    kind: SemanticKind::Class,
+                    element_id: Some("el1".into()),
+                }],
+                behaviors: vec![OoadMemberRef {
+                    term: "下单".into(),
+                    member_dsl: "+placeOrder(): Order".into(),
+                    target_element_id: Some("el1".into()),
+                    member_name: "placeOrder".into(),
+                    kind: OoadMemberKind::Method,
+                }],
+                attributes: vec![OoadMemberRef {
+                    term: "状态".into(),
+                    member_dsl: "-status: String".into(),
+                    target_element_id: Some("el1".into()),
+                    member_name: "status".into(),
+                    kind: OoadMemberKind::Attribute,
+                }],
+                metrics: vec![],
+            },
+            stakeholder: None,
+        },
+    );
+
+    let mut el1 = SemanticElement::minimal("el1", SemanticKind::Class, "Order");
+    el1.package_id = Some("pkg-domain".into());
+    el1.requirement_ids.push("req1".into());
+    let mut el2 = SemanticElement::minimal("el2", SemanticKind::Class, "OrderItem");
+    el2.package_id = Some("pkg-domain".into());
+    doc.elements.insert("el1".into(), el1);
+    doc.elements.insert("el2".into(), el2);
+
+    doc.relations.insert(
+        "rel1".into(),
+        SemanticRelation {
+            id: "rel1".into(),
+            kind: RelationKind::Composition,
+            name: "items".into(),
+            source_id: "el1".into(),
+            target_id: "el2".into(),
+            stereotype: None,
+            guard: None,
+            effect: None,
+            source_end: RelationEnd::default(),
+            target_end: RelationEnd::default(),
+        },
+    );
+
+    let mut d1 = DiagramDocument::empty("d1", DiagramKind::Class, "Domain", DiagramLevel::L1);
+    d1.nodes.push(NodePresentation::for_element(
+        "n1",
+        "el1",
+        "class",
+        10.0,
+        20.0,
+    ));
+    d1.nodes.push(NodePresentation::for_element(
+        "n2",
+        "el2",
+        "class",
+        260.0,
+        20.0,
+    ));
+    d1.edges.push(EdgePresentation {
+        id: "e1".into(),
+        relation_id: Some("rel1".into()),
+        kind: RelationKind::Composition,
+        source_node_id: "n1".into(),
+        target_node_id: "n2".into(),
+        label: "items".into(),
+        style: EdgeRouteStyle::Orthogonal,
+        waypoints: vec![],
+        y_offset: None,
+        source_label: None,
+        target_label: None,
+    });
+
+    let mut d2 = DiagramDocument::empty("d2", DiagramKind::StateMachine, "OrderState", DiagramLevel::L2);
+    d2.owner_element_id = Some("el1".into());
+    d2.parent_diagram_id = Some("d1".into());
+    d2.nodes.push(NodePresentation::for_element(
+        "n3",
+        "el1",
+        "class",
+        40.0,
+        40.0,
+    ));
+
+    doc.diagrams.insert("d1".into(), d1);
+    doc.diagrams.insert("d2".into(), d2);
+    doc
+}

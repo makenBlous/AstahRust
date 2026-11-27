@@ -1,0 +1,11 @@
+[package]
+name = "astahrust-project"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+astahrust-model = { path = "../model" }
+serde_json = "1"
+sha2 = "0.10"
+zip = { version = "2", default-features = false, features = ["deflate"] }

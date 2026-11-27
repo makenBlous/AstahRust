@@ -1,0 +1,10 @@
+[package]
+name = "astahrust-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+astahrust-model = { path = "../model" }
+astahrust-project = { path = "../project" }
+serde_json = "1"

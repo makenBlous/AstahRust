@@ -1,0 +1,15 @@
+[package]
+name = "astahrust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "astahrust"
+path = "src/main.rs"
+
+[dependencies]
+astahrust-diagram = { path = "../diagram" }
+astahrust-model = { path = "../model" }
+astahrust-mcp = { path = "../mcp" }
+astahrust-project = { path = "../project" }

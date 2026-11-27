@@ -1,0 +1,10 @@
+{
+  "identifier": "default",
+  "description": "建模窗口可以读写项目，并打开文件对话框",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    "dialog:allow-open",
+    "dialog:allow-save"
+  ]
+}
