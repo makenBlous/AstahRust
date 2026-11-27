@@ -3,81 +3,194 @@ name: architecture-design
 description: "Use when the human asks for 架构设计 from a .docx or an existing project, or asks to rename, add, or rewire that architecture. This is not the request for a standalone 时序图, 活动图, 状态机, 组件图, or 部署图."
 ---
 
-# 架构设计
+# 系统架构设计（多层级组件、部署与内部结构协同）
 
-先抽出这一次的正文，再只建架构所需要的图。节点名和边所连接的对象只能来自 `extract_docx` 返回的 `text`，或人在对话里说出的原词。stdio 协议不在这里重写，见 `plugin/modeling/SKILL.md`。
+架构设计用于将系统级非功能需求（`NFR`：高并发、容灾隔离、安全边界、服务拆分）及核心功能模块规划为分层多视图架构，覆盖 `component`（组件图）、`deployment`（部署图）与 `composite-structure`（组合结构图）。
+
+工具调用契约见 `plugin/modeling/SKILL.md`，单纯绘制组件与部署图亦可参考 `plugin/component-deployment-design/SKILL.md`。**严禁手改 JSON**。
 
 ## 何时使用
 
-- 人要求做架构设计，或要求改已有架构图上的名字、节点、连线。
-- 正文在讲软件构件，以及构件之间的依赖。
-- 正文点名了机器或环境时，才加部署图。
-- 正文描述了某一个构件的内部部件时，才加组合结构图。
+- 人类要求完成系统或子系统的架构设计、服务边界划分、构件依赖梳理、部署拓扑或构件内部端口装配。
+- 需求基线中包含吞吐、隔离、异步解耦、容灾与部署约束等 `NFR`。
 
-人只要求时序图、活动图、状态机、组件图或部署图，而没有要求架构设计时，不要用本技能建图。组件图加部署图用 `component-deployment-design`。不要一次建满 15 种图。
+## 架构视图选型与分层映射
 
-## 工具与词汇
+AstahRust V2 支持 15 种标准图表，架构设计按正文实际需要选用以下三种图种（一般归属 `level: "L2"` 或 `"L1"`）：
 
-宿主已经注册同名工具时，直接调用，参数名不要改。否则按 `plugin/modeling/SKILL.md` 启动 stdio。不要另造传输格式，不要往 stdout 写日志。
+| 架构视角 | `DiagramKind` | 核心 `SemanticKind` | 核心 `RelationKind` |
+| :--- | :--- | :--- | :--- |
+| 模块拆分与契约依赖 | `component` | `component`、`interface`、`port`、`service` | `realization`、`dependency`、`association` |
+| 运行节点与物理部署 | `deployment` | `node`、`artifact`、`component` | `dependency`、`association` |
+| 构件内部装配与端口连接 | `composite-structure` | `component`、`port`、`class`、`service` | `composition`、`dependency`、`association` |
 
-只用这些工具：`extract_docx`、`create_project`、`open_project`、`add_diagram`、`add_node`、`add_edge`、`set_label`、`delete_element`、`layout_diagram`。没有单独的保存工具。不要发明导出、打开画布或改坐标的工具。
+## 架构建模硬约束
 
-`add_diagram` 的 `kind` 只能是：`class`、`use-case`、`sequence`、`communication`、`activity`、`state-machine`、`component`、`deployment`、`composite-structure`、`requirement`、`mind-map`、`data-flow`、`entity-relationship`、`timing`、`matrix`。本技能只用 `component`、`deployment`、`composite-structure`。没有 `architecture` 这一种。
+1. **接口必须被实现（防 `UML-INT-02`）**：凡在架构中定义 `interface` 暴露服务契约，必须建立提供方 `component` 或 `service` 到该 `interface` 的 `realization` 关系。
+2. **跨图语义同源**：部署图与组合结构图中引用的构件，必须复用组件图中已创建的 `component` `SemanticElement.id` 添加 `NodePresentation`，严禁为部署图再建一套同名重复 `component`。
+3. **NFR 追溯闭环**：每个核心构件、端口与运行节点必须绑定所属 `NFR` / `FR` 的 `requirement_ids`（防 `DES-ORPHAN-01`），并将高可用/性能类 `AcceptanceCriterion.verified_by_element_ids` 关联至对应架构节点或网关构件。
+4. **构件内部细化挂载**：仅当正文描述了某构件内部部件装配时，才创建 `kind: "composite-structure"` 并设置 `owner_element_id` 指向该构件及 `parent_diagram_id` 指向上层组件图。
 
-`semantic` 只能是：`actor`、`use-case`、`class`、`entity`、`process`、`datastore`、`component`、`node`、`state`、`requirement`。不要自造。
+## 批量事务 JSON 示例
 
-`set_label` 和 `delete_element` 的 `kind` 只能是 `node` 或 `edge`。这不是图种。
+```json
+{
+  "path": "<项目绝对路径.json>",
+  "summary": "构建系统组件架构与服务部署拓扑",
+  "ops": [
+    {
+      "op": "upsert_element",
+      "ref_id": "$el_iface_lock",
+      "kind": "interface",
+      "name": "IQuotaLockService",
+      "package_id": "<pkg_arch_id>",
+      "requirement_ids": ["<req_nfr_id>"]
+    },
+    {
+      "op": "upsert_element",
+      "ref_id": "$el_comp_booking",
+      "kind": "component",
+      "name": "BookingGatewayComponent",
+      "logical_name": "预约接入网关",
+      "package_id": "<pkg_arch_id>",
+      "requirement_ids": ["<req_fr_id>", "<req_nfr_id>"]
+    },
+    {
+      "op": "upsert_element",
+      "ref_id": "$el_comp_sched",
+      "kind": "component",
+      "name": "ScheduleCoreComponent",
+      "logical_name": "排班锁号核心组件",
+      "package_id": "<pkg_arch_id>",
+      "requirement_ids": ["<req_nfr_id>"]
+    },
+    {
+      "op": "upsert_element",
+      "ref_id": "$el_node_k8s",
+      "kind": "node",
+      "name": "OutpatientClusterNode",
+      "logical_name": "门诊高可用计算节点",
+      "package_id": "<pkg_arch_id>",
+      "requirement_ids": ["<req_nfr_id>"]
+    },
+    {
+      "op": "upsert_relation",
+      "ref_id": "$rel_real",
+      "kind": "realization",
+      "name": "提供锁号接口",
+      "source_id": "$el_comp_sched",
+      "target_id": "$el_iface_lock"
+    },
+    {
+      "op": "upsert_relation",
+      "ref_id": "$rel_dep",
+      "kind": "dependency",
+      "name": "RPC 调用",
+      "source_id": "$el_comp_booking",
+      "target_id": "$el_iface_lock"
+    },
+    {
+      "op": "upsert_relation",
+      "ref_id": "$rel_deploy",
+      "kind": "dependency",
+      "name": "部署于",
+      "stereotype": "deploy",
+      "source_id": "$el_comp_sched",
+      "target_id": "$el_node_k8s"
+    },
+    {
+      "op": "create_diagram",
+      "ref_id": "$diag_comp",
+      "kind": "component",
+      "name": "L2_系统组件架构图",
+      "level": "L2",
+      "owner_package_id": "<pkg_arch_id>"
+    },
+    {
+      "op": "add_node_presentation",
+      "ref_id": "$n_c_book",
+      "diagram_id": "$diag_comp",
+      "element_id": "$el_comp_booking",
+      "node_type": "component",
+      "x": 0.0,
+      "y": 0.0
+    },
+    {
+      "op": "add_node_presentation",
+      "ref_id": "$n_c_iface",
+      "diagram_id": "$diag_comp",
+      "element_id": "$el_iface_lock",
+      "node_type": "interface",
+      "x": 0.0,
+      "y": 0.0
+    },
+    {
+      "op": "add_node_presentation",
+      "ref_id": "$n_c_sched",
+      "diagram_id": "$diag_comp",
+      "element_id": "$el_comp_sched",
+      "node_type": "component",
+      "x": 0.0,
+      "y": 0.0
+    },
+    {
+      "op": "add_edge_presentation",
+      "diagram_id": "$diag_comp",
+      "relation_id": "$rel_real",
+      "kind": "realization",
+      "source_node_id": "$n_c_sched",
+      "target_node_id": "$n_c_iface",
+      "label": "提供"
+    },
+    {
+      "op": "add_edge_presentation",
+      "diagram_id": "$diag_comp",
+      "relation_id": "$rel_dep",
+      "kind": "dependency",
+      "source_node_id": "$n_c_book",
+      "target_node_id": "$n_c_iface",
+      "label": "调用"
+    },
+    {
+      "op": "create_diagram",
+      "ref_id": "$diag_dep",
+      "kind": "deployment",
+      "name": "L2_物理部署拓扑图",
+      "level": "L2",
+      "owner_package_id": "<pkg_arch_id>"
+    },
+    {
+      "op": "add_node_presentation",
+      "ref_id": "$n_d_node",
+      "diagram_id": "$diag_dep",
+      "element_id": "$el_node_k8s",
+      "node_type": "node",
+      "x": 0.0,
+      "y": 0.0
+    },
+    {
+      "op": "add_node_presentation",
+      "ref_id": "$n_d_sched",
+      "diagram_id": "$diag_dep",
+      "element_id": "$el_comp_sched",
+      "node_type": "component",
+      "x": 0.0,
+      "y": 0.0
+    },
+    {
+      "op": "add_edge_presentation",
+      "diagram_id": "$diag_dep",
+      "relation_id": "$rel_deploy",
+      "kind": "dependency",
+      "source_node_id": "$n_d_sched",
+      "target_node_id": "$n_d_node",
+      "label": "<<deploy>>"
+    }
+  ]
+}
+```
 
-`add_edge` 的 `source` / `target` 必须是该图上已有的 `node_id`。未知图种会失败，且文件保持不变。失败就告诉人并停止。不要改 JSON 补救，也不要换一个自造的 `kind` 或 `semantic` 再试。
+## 布局与终验
 
-## 步骤
-
-1. `extract_docx`，参数 `path` 为人给出的 `.docx` 绝对路径。失败就停止。不要按文件名猜测正文。
-2. 只根据返回的 `text` 列出构件。没有构件就不要建图，先问人。文件名、目录名、上一份文档和训练记忆都不是名字来源。
-3. 人指定了项目路径就用该路径，且必须以 `.json` 结尾。否则放在该 `.docx` 的同目录。文件名和 `name` 来自正文标题或人的原话；没有就问人。路径已存在时只用 `open_project`。`create_project` 会写成空项目，覆盖等于删图。
-4. `add_diagram`，`kind` 为 `component`。图名用正文或人的原词。记下 `diagram_id`。
-5. 每个构件 `add_node`，`semantic` 为 `component`，`x` 和 `y` 传 `0`。记下 `node_id`。
-6. 正文表明构件之间有依赖时，`add_edge`，`label` 为 `依赖`。方向以正文为准：谁依赖谁不清楚就问人，不要猜。正文没写的依赖不要连。
-7. 正文点名了机器或环境（含服务器、主机，以及被称作环境的运行位置）时，再 `add_diagram`，`kind` 为 `deployment`。机器和环境的 `semantic` 为 `node`。被部署的构件若要出现在这张图上，`semantic` 仍为 `component`。`label` 为 `部署`：被部署的一端指向运行位置。没点名机器或环境，就不要建部署图，也不要发明机器名。
-8. 只有正文描述了某一个构件的内部部件时，才为该构件 `add_diagram`，`kind` 为 `composite-structure`。部件用正文原名，`semantic` 为 `component`。部件之间的边仍然只写 `依赖` 或 `部署`，且必须是正文表明的关系。不要为每个构件都建一张组合结构图。
-9. 每张新建的图，在节点和边都添加完之后，调用一次 `layout_diagram`。不要每加一个元素就布局。
-10. 把项目绝对路径告诉人，并说明请在画布中打开这一份文件。列出图种和显示名。不要声称画布已经打开。
-
-人要求修改时，继续调用 MCP。本次会话没有 id 时，先 `open_project`，用返回 JSON 里的 id。改名用 `set_label`。加元素用 `add_node` 或 `add_edge`。删除用 `delete_element`。没有修改端点的工具：先删边再 `add_edge`。人没要求整理布局时，不要调用 `layout_diagram`。人拖过的坐标必须留下。
-
-## 映射表
-
-| 正文里有什么 | `kind` | `semantic` | 边 `label` |
-| --- | --- | --- | --- |
-| 软件构件 | `component` | `component` | 有依赖才写 `依赖` |
-| 点名的机器或环境 | `deployment` | `node` | 部署关系写 `部署` |
-| 部署图上的被部署构件 | `deployment` | `component` | `部署` |
-| 某一个构件的内部部件 | `composite-structure` | `component` | 只写 `依赖` 或 `部署` |
-
-边的 `label` 只使用 `依赖` 或 `部署`。不要写成 depend、deploy、调用、包含。正文没有对应关系时，不要为了填表而加边。
-
-## 常见错误
-
-- 还没调用 `extract_docx` 就起名，或用文件名里的词当节点名。
-- 自造图种 `architecture`，或自造 `semantic`。
-- 正文没点名机器或环境，仍建部署图，并补上「服务器」「生产环境」。
-- 每个构件都建组合结构图，尽管正文没写内部部件。
-- 把类、用例或状态放到组件图或部署图上。
-- 边标签用英文，或使用 `依赖` / `部署` 以外的词。
-- 方向不清楚仍连线。
-- 手改项目 JSON。
-- 建图过程中多次 `layout_diagram`，或人拖过之后又布局。
-- 声称画布已经打开。MCP 不打开画布。
-
-## 合理化表
-
-| 借口 | 现实 |
-| --- | --- |
-| 架构图当然要有部署 | 正文没点名机器或环境，就不要建 `deployment`。 |
-| 组合结构更完整 | 只有正文描述了某一个构件的内部部件，才用 `composite-structure`。 |
-| 依赖关系按常识都有 | 正文没表明的依赖不要连。方向不清就问人。 |
-| 类也是架构的一部分 | 本技能不在这些图上放 `class`。 |
-| 手改 JSON 更快 | 画布和 MCP 读同一份文件。手改会丢 id，也会绕过校验。 |
-| 再布局一次更整齐 | 除非人明确说整理布局，否则不要再调用 `layout_diagram`。 |
-| 15 种图都建更完整 | 本技能只建上面三种里正文需要的那些。 |
-| 示例里的构件可以直接用 | 名字只能来自本次 `text` 或人的原话。 |
+- 为新建的各架构图分别执行 `auto_layout(path, diagram_id, preserve_pinned=true)`；
+- 执行 `validate_project` 与 `query_project(scope="traceability")` 确认所有接口均已实现且无孤儿构件或未投影元素。

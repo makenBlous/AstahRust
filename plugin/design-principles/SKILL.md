@@ -3,85 +3,111 @@ name: design-principles
 description: "Use when the user asks to review, apply, or repair 六大设计原则, including 单一职责, 开闭, 里氏替换, 接口隔离, 依赖倒置, and 迪米特."
 ---
 
-# 六大设计原则
+# 六大面向对象设计原则审查与重构
 
-审查当前类图，并在正文或人的原话支撑得住时用 MCP 改图。只讲原则、不改模型，等于没做。协议见 `plugin/modeling/SKILL.md`。类盒整串的写法见 `plugin/class-diagram-design/SKILL.md`。
+本技能用于基于领域类图与需求基线审查 **单一职责（SRP）、开闭（OCP）、里氏替换（LSP）、接口隔离（ISP）、依赖倒置（DIP）与迪米特法则（LoD）**，并通过 `apply_batch` 对语义类、接口及关系进行原子重构。
 
-这六条是：单一职责、开闭、里氏替换、接口隔离、依赖倒置、迪米特。合成复用不是其中一条，不要当成第七条去改图。不要顺手套用 23 种设计模式。
+工具调用契约见 `plugin/modeling/SKILL.md`，类与接口结构规范见 `plugin/class-diagram-design/SKILL.md`。**严禁手改 JSON**。
 
 ## 何时使用
 
-- 人要求按六大设计原则审查或修改当前类图。
-- 人点名上面六条中的一条，要求对照类图或需求检查。
+- 人类要求按六大设计原则审校当前类图或组件模型。
+- 发现类过于臃肿、高层直接依赖低层实现、接口胖大或继承体系违反可替换性时执行重构。
 
-人没给项目路径时，先要路径。没有 `.docx` 时，人的原话就是正文。
+## 六大原则结构化判定与重构矩阵
 
-## 步骤
+先调用 `query_project(path, scope="elements")`、`query_project(path, scope="relations")` 与 `query_project(path, scope="diagram", kind="class")` 读取当前结构化 `attributes` / `operations` 与关系图：
 
-1. 人给了 `.docx` 就先 `extract_docx`。已有项目必须 `open_project`。类型名、职责名、抽象名只从这次 `text` 或人的原话里取。
-2. 找到 `kind` 为 `class` 的图。一张都没有就停止，说明当前没有类图。不要 `add_diagram`，也不要新建一张图来写批注。
-3. 对照下表。图上能看见的违反，和正文写明的违反，都要处理。
-4. 改模型只用 MCP：`set_label`、`add_edge`、`delete_element`，以及下表允许的 `add_node`。重接边时先删后加。`set_label` 改节点时，`label` 仍是整段类盒，不要写成「违反某某原则」。
-5. 正文或人没有给出新类型名时，不要 `add_node`。把疑点写进回复，一句一条，指出缺的是哪个名字。
-6. 这一轮只改已有图时，不要调用 `layout_diagram`。人拖过的坐标必须留下。
-7. 回复先列改过的节点 id、边 id 和新类盒，再列未改动的疑点。给出项目绝对路径。不要声称画布已经打开。
+| 原则 | 缺陷信号 | 结构化重构动作（`apply_batch`） |
+| :--- | :--- | :--- |
+| **单一职责（SRP）** | 同一 `class` 的 `attributes` 或 `operations` 跨多个独立变化维度 | 通过 `upsert_element` 拆分出新 `class`/`service`（继承对应 `requirement_ids`），更新原类移除分离职责，建立 `association` / `dependency` 并补充图投影 |
+| **开闭原则（OCP）** | 核心业务类随新增策略/渠道不断修改分支操作 | 抽象出 `interface` 或 `abstract_class`，各变体通过 `realization` / `generalization` 扩展，高层仅依赖抽象 |
+| **里氏替换（LSP）** | 子类与父类存在 `generalization`，但语义上破坏父类契约或退化方法 | `delete_relation` 移除不当继承，改用 `composition` / `aggregation` 委托或重新抽象公共接口 |
+| **接口隔离（ISP）** | 单个 `interface` 暴露过多方法，调用方只使用其中子集 | 拆分为多个职责内聚的细粒度 `interface`，确保每个新接口都被对应实现类 `realization`（防 `UML-INT-02`） |
+| **依赖倒置（DIP）** | 高层 `service`/`class` 直接 `dependency` 指向具体低层实现类 | 新增或复用 `interface`，将高层出向 `dependency` 改指接口，低层实现类建立 `realization` 指向该接口 |
+| **迪米特法则（LoD）** | 类 `A` 跨越中间对象 `B` 直接依赖陌生对象 `C` | 将耦合操作收拢至 `B`，移除 `A -> C` 的 `dependency` 关系及边投影 |
 
-支撑得住的拆分或依赖倒置，必须先改图，再用一两句说明。不要先写讲义。
+## 重构硬约束
 
-## 判定
+1. **名称必须有领域依据**：新抽象与拆分类的命名须贴合正文与 `GlossaryTerm`，禁止命中 `forbidden_synonyms`（防 `GLS-DRIFT-01`）。
+2. **禁止制造孤儿设计或未实现接口**：拆分或新建的每个类型必须绑定 `requirement_ids`（防 `DES-ORPHAN-01`），每个 `interface` 必须有至少一条 `realization` 关系（防 `UML-INT-02`）。
+3. **保护人工布局**：在已有类图增删节点或连线后，若人类已拖拽固定位置，不得覆盖 `pinned: true` 节点坐标。
 
-| 原则 | 怎样算已经违反 | 允许改模型的条件 | MCP |
-| --- | --- | --- | --- |
-| 单一职责 | 同一个类盒里的属性或操作，分属正文已经分开叙述的两件职责 | 两件职责都有名字，名字来自正文或人 | `add_node`（`semantic` 为 `class`，`name` 为类盒）。`set_label` 把原类盒收成剩余职责。正文写了二者的关系再 `add_edge`。正文仍点名的类不要删 |
-| 开闭 | 正文写明每增加一种变体就要修改已有类型的操作 | 变体已被点名，且稳定抽象也有名字 | 抽象尚不在图上才 `add_node`。变体到抽象的边 label 为 `继承`。`set_label` 从被修改的类型上拿掉按变体分支的操作。没有抽象名就问人，不要自造 |
-| 里氏替换 | 已有 label 为 `继承` 的边，但正文写明子类不能替代父类，或子类类盒去掉了父类仍要求的操作 | 不需要新类型名 | `delete_element` 删掉这条边。正文写了实际关系词就 `add_edge`，否则不再连。`set_label` 恢复被改坏的类盒 |
-| 接口隔离 | 一个类型的操作被正文分给不同调用方，调用方只用其中一组 | 收窄后的类型名来自正文或人 | `add_node` 窄类型，`set_label` 挪操作。调用方到它实际用的类型，边 label 为 `依赖` |
-| 依赖倒置 | 高层类型连到具体低层类型，而双方都应依赖的抽象已经被点名 | 抽象名来自正文或人；两端都已在图上时，只改边也算支撑得住 | 删掉指向具体类的那条边。`add_edge`，label 为 `依赖`，target 为抽象。仅当正文把具体类写成该抽象的一种时，再加 label 为 `继承` 的边 |
-| 迪米特 | 类型 A 的边或操作越过邻居 B，直接使用正文称为陌生人的 C | 正文写明 A 只应通过 B，且 B 已被点名 | 删掉 A 到 C 的边。B 还没有对应操作时，`set_label` 把该操作写入 B 的类盒。A 到 B 的边按正文关系词保留或补上。不要为此另造类 |
+## 批量重构 JSON 示例（应用依赖倒置 DIP）
 
-名字必须是正文或人已经使用的名词。不要加「服务」「管理器」「Helper」后缀，不要加 `I` 前缀。
+```json
+{
+  "path": "<项目绝对路径.json>",
+  "summary": "应用依赖倒置原则：抽取 INotificationGateway 接口解除高层服务对短信实现的直接依赖",
+  "ops": [
+    {
+      "op": "upsert_element",
+      "ref_id": "$el_iface",
+      "kind": "interface",
+      "name": "INotificationGateway",
+      "package_id": "<pkg_l1_id>",
+      "operations": [
+        {
+          "visibility": "public",
+          "name": "notifyPatient",
+          "params": [{ "name": "appointmentId", "data_type": "String" }],
+          "return_type": "void"
+        }
+      ],
+      "requirement_ids": ["<req_fr_id>"]
+    },
+    {
+      "op": "upsert_relation",
+      "ref_id": "$rel_real",
+      "kind": "realization",
+      "name": "implements",
+      "source_id": "<sms_service_id>",
+      "target_id": "$el_iface"
+    },
+    {
+      "op": "delete_relation",
+      "id": "<old_direct_dep_rel_id>"
+    },
+    {
+      "op": "upsert_relation",
+      "ref_id": "$rel_dip",
+      "kind": "dependency",
+      "name": "依赖抽象网关",
+      "source_id": "<booking_service_id>",
+      "target_id": "$el_iface"
+    },
+    {
+      "op": "add_node_presentation",
+      "ref_id": "$n_iface",
+      "diagram_id": "<class_diagram_id>",
+      "element_id": "$el_iface",
+      "node_type": "interface",
+      "x": 0.0,
+      "y": 0.0
+    },
+    {
+      "op": "add_edge_presentation",
+      "diagram_id": "<class_diagram_id>",
+      "relation_id": "$rel_real",
+      "kind": "realization",
+      "source_node_id": "<sms_node_id>",
+      "target_node_id": "$n_iface",
+      "label": "implements"
+    },
+    {
+      "op": "add_edge_presentation",
+      "diagram_id": "$diag_id_if_new_else_existing_class_diag>",
+      "relation_id": "$rel_dip",
+      "kind": "dependency",
+      "source_node_id": "<booking_node_id>",
+      "target_node_id": "$n_iface",
+      "label": "依赖抽象网关"
+    }
+  ]
+}
+```
 
-图上显得臃肿，但正文没有两件分开的职责名：只报告疑点，不拆。依赖倒置缺抽象名：只报告疑点，不造接口。
+## 自检与交付
 
-## 工具
-
-不要发明工具。`kind` 为 `class` 只在图已经存在时沿用；只改已有节点的显示名时，不要新建图。
-
-| 工具 | 本技能里的用法 |
-| --- | --- |
-| `extract_docx` | 有 `.docx` 时先取 `text` |
-| `open_project` | 审查必须先打开当前项目 |
-| `add_node` | 仅当新类型名来自正文或人 |
-| `add_edge` | 支撑得住的新关系 |
-| `set_label` | 改类盒整串，或改边的关系词。`kind` 只能是 `node` 或 `edge` |
-| `delete_element` | 删掉不能成立的 `继承`，或删掉要重接的边 |
-| `create_project` | 不用。没有项目就停止 |
-| `add_diagram` | 不用 |
-| `layout_diagram` | 不用 |
-
-`add_node` 的 `x`、`y` 传 `0`。不要为了新节点去布局整张图。
-
-## 常见错误
-
-- 写完六条定义就结束，没有一次 MCP 调用。
-- 正文没有拆分名，仍然 `add_node`。
-- 把「违反单一职责」写进 `node.name`。
-- 为依赖倒置自造 `I` 开头的接口。
-- 用策略、观察者等模式名充当抽象。
-- 审查时另建一张类图。
-- 只改了标签，又调用 `layout_diagram`。
-- 手改项目 JSON。
-- 把迪米特做成删掉全部关联。
-
-## 红线
-
-| 借口 | 现实 |
-| --- | --- |
-| 先讲清原则，人再决定改不改 | 支撑得住的拆分和依赖倒置，这一轮就要改图。疑点才只报告。 |
-| 这个类太大，应该拆 | 正文或人没给出两个职责名，就不添加类。 |
-| 补一个抽象接口更符合依赖倒置 | 抽象名不在正文里，也不在人的原话里，就不添加。 |
-| 批注写在类名后面，人看得懂 | `set_label` 会替换显示名。类盒里不写原则名称。 |
-| 顺手画成策略模式更完整 | 本技能不引入模式角色。 |
-| 合成复用也是设计原则 | 这里只处理规定的六条。 |
-| 手改 JSON 改一条边更快 | 没有改端点的工具。先删边，再 `add_edge`。 |
-| 加了节点，应该布局一次 | 人可能已经拖过。本技能不布局。 |
+- 提交后执行 `validate_project` 确认 `UML-INT-02`、`DES-ORPHAN-01` 与 `GLS-DRIFT-01` 为 0；
+- 在回复中说明每项原则的诊断依据、实际修改的元素/关系 ID 及项目绝对路径。

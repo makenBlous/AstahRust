@@ -3,119 +3,135 @@ name: class-diagram-design
 description: "Use when the user asks to draw, update, or explain a 类图, including types, attributes, operations, inheritance, or associations taken from a Word file or from the user's own names."
 ---
 
-# 类图
+# 类图设计（L1 结构化领域建模）
 
-类图只画这一次正文或人点名的类型。协议、选图和禁止手改 JSON 见 `plugin/modeling/SKILL.md`。本篇只规定类盒和类图上的边。
+类图用于在第 2 阶（`level: "L1"`）构建系统的静态领域结构。在 AstahRust V2 中，属性与操作通过结构化的 `attributes` 与 `operations` 数组直接存储，**彻底废除竖线分隔符字符串拼接协议**；同时全面支持真实 `SemanticKind`（`class`、`interface`、`abstract_class`、`enum`、`service`、`value_object`）与规范关系。
 
-人没要求审查原则或套用模式时，不要转去另外两篇。原则见 `plugin/design-principles/SKILL.md`，模式见 `plugin/design-patterns/SKILL.md`。
+工具调用契约与准备闸门见 `plugin/modeling/SKILL.md`，设计原则见 `plugin/design-principles/SKILL.md`，GoF 模式见 `plugin/design-patterns/SKILL.md`。
 
 ## 何时使用
 
-- 人要求画、改或读类图。
-- 正文里有被点名的类型、字段或操作，而选图结果是类图。
-- 人要求把属性、操作、继承或关联画出来。
+- 人类要求绘制、修改或分析类图，或将需求基线中的 `ooad.objects`、`ooad.attributes`、`ooad.behaviors` 落地为领域模型。
+- 需要表达类型之间的泛化、实现、组合、聚合、关联或依赖关系。
 
-人不给 `.docx`、也没有已有项目路径时，先要路径。不要凭文件名猜类型。
+## 结构化类型与成员契约
 
-## 类盒
+### 1. 真实 `SemanticKind` 选型
+- `class`：核心领域实体与业务类（含状态与行为）；
+- `interface`：契约接口（注意：`validate_project` 的 `UML-INT-02` 规则要求每个接口必须至少被一个类/服务/组件通过 `realization` 实现）；
+- `abstract_class`：抽象基类；
+- `enum`：枚举值类型，配合 `enum_literals: string[]` 声明枚举项；
+- `value_object`：不可变值对象；
+- `service`：无状态领域服务或应用服务。
 
-画布只显示节点的 `name` 和边的 `label`。节点除位置外只有 `name` 和 `semantic`，没有属性栏、操作栏或第二套标签。属性或操作若不写进 `name`，图上就没有。
+### 2. 结构化 `attributes` 与 `operations`
+- **禁止将属性/方法拼进 `name`**！`name` 只保留类型名（如 `Appointment`），中文领域名可填在 `logical_name`；
+- **`attributes`**：`{ visibility: "public" | "private" | "protected" | "package", name, data_type, multiplicity?, default_value? }`；
+- **`operations`**：`{ visibility, name, params: [{ name, data_type }], return_type }`；
+- **成员级快速补建**：当需要基于需求 OOAD 缺口补充单个属性或方法时，优先使用 `apply_batch` 的 `provision_ooad_member` 配合 `member_dsl`（如 `+ cancelSlot(reason: String): void`）。
 
-`add_node` 的 `name`，以及之后对节点调用 `set_label` 时的 `label`，都是下面这一整串。JSON 的名字是一个字符串，分格用 ` | `，不要换行。
+### 3. 语义关系与多重性（`RelationKind`）
+- `generalization`：继承/泛化（`source_id` 为子类，`target_id` 为父类）；
+- `realization`：接口实现（`source_id` 为实现类/服务，`target_id` 为接口）；
+- `composition` / `aggregation`：组合（强整体-部分生命周期）/ 聚合（弱包含）；
+- `association`：关联关系，支持在 `source_end` / `target_end` 设置 `role`、`multiplicity`（如 `"0..*"`, `"1"`）、`navigable`；
+- `dependency`：使用/依赖关系。
 
-形状样品（这些词禁止写入项目）：
+## 批量事务 JSON 示例
 
-`Order | id: string; total: number | place(): void`
-
-| 段 | 写什么 | 怎么连 |
-| --- | --- | --- |
-| 类型名 | 正文或人给出的类型名，原词 | 第一段，不要加竖线 |
-| 属性 | 该类型自己的字段 | 段内用 `; `。每项是 `名: 类型`；正文没写类型就只写名 |
-| 操作 | 该类型自己的行为 | 段内用 `; `。每项是 `名(参数): 返回类型`；参数之间用 `, ` |
-
-三段之间是空格、竖线、空格。操作名和 `(` 之间没有空格。缺段时用下面的整串，不要照抄里面的「类型名」「名」：
-
-```text
-类型名
-类型名 | 名: 类型
-类型名 | | 名()
-类型名 | 名: 类型; 名: 类型 | 名(): 返回类型
+```json
+{
+  "path": "<项目绝对路径.json>",
+  "summary": "构建 L1 领域类图（含结构化属性、操作与接口实现）",
+  "ops": [
+    {
+      "op": "upsert_element",
+      "ref_id": "$el_iface",
+      "kind": "interface",
+      "name": "INotificationGateway",
+      "package_id": "<pkg_l1_id>",
+      "operations": [
+        {
+          "visibility": "public",
+          "name": "notifyPatient",
+          "params": [{ "name": "appointmentId", "data_type": "String" }],
+          "return_type": "void"
+        }
+      ],
+      "requirement_ids": ["<req_fr_id>"]
+    },
+    {
+      "op": "upsert_element",
+      "ref_id": "$el_cls",
+      "kind": "class",
+      "name": "Appointment",
+      "logical_name": "预约单",
+      "package_id": "<pkg_l1_id>",
+      "attributes": [
+        { "visibility": "private", "name": "id", "data_type": "Long" },
+        { "visibility": "private", "name": "status", "data_type": "AppointmentStatus" }
+      ],
+      "operations": [
+        {
+          "visibility": "public",
+          "name": "cancelSlot",
+          "params": [{ "name": "reason", "data_type": "String" }],
+          "return_type": "void"
+        }
+      ],
+      "requirement_ids": ["<req_fr_id>", "<req_br_id>"]
+    },
+    {
+      "op": "upsert_relation",
+      "ref_id": "$rel_dep",
+      "kind": "dependency",
+      "name": "通知",
+      "source_id": "$el_cls",
+      "target_id": "$el_iface"
+    },
+    {
+      "op": "create_diagram",
+      "ref_id": "$diag_cls",
+      "kind": "class",
+      "name": "L1_核心领域类图",
+      "level": "L1",
+      "owner_package_id": "<pkg_l1_id>"
+    },
+    {
+      "op": "add_node_presentation",
+      "ref_id": "$n_iface",
+      "diagram_id": "$diag_cls",
+      "element_id": "$el_iface",
+      "node_type": "interface",
+      "x": 0.0,
+      "y": 0.0
+    },
+    {
+      "op": "add_node_presentation",
+      "ref_id": "$n_cls",
+      "diagram_id": "$diag_cls",
+      "element_id": "$el_cls",
+      "node_type": "class",
+      "x": 0.0,
+      "y": 0.0
+    },
+    {
+      "op": "add_edge_presentation",
+      "diagram_id": "$diag_cls",
+      "relation_id": "$rel_dep",
+      "kind": "dependency",
+      "source_node_id": "$n_cls",
+      "target_node_id": "$n_iface",
+      "label": "通知"
+    }
+  ]
+}
 ```
 
-只有类型时不要补空段。有属性、没有操作时不要补第三段。没有属性、有操作时保留空的属性段，避免把操作读成字段。
+## 工程规范与校验闭环
 
-类型词、参数名、返回类型都用正文里的词。正文没写，就不要补 `string`、`number`、`void`，也不要补 `+`、`-`、`#` 或 `<<interface>>`。正文把某个类型叫做接口时，类型名就用正文的叫法，`semantic` 仍是 `class`。
-
-`set_label` 会替换整个显示名。改一个字段时，先保留另外两段，再把整串写回去。不要再调一次 `set_label` 把节点改成纯类型名。
-
-回复里用表格重列类型名、属性、操作，并与写入的 `name` 一致。图上已经有的内容，回复里再列一遍，便于人核对；只写在回复里、不写入 `name`，等于没画。
-
-## 边
-
-关联是边，不是属性段里的一项。泛化和依赖也是边。不要把字段列表或操作列表写进 `label`。
-
-| 正文里的关系 | source | target | label |
-| --- | --- | --- | --- |
-| 继承、泛化、是一种、父类/子类 | 子类的 `node_id` | 父类的 `node_id` | `继承` |
-| 依赖、使用但不持有 | 依赖方的 `node_id` | 被依赖方的 `node_id` | `依赖` |
-| 关联、包含、持有、实现等其它关系 | 按正文方向 | 另一端 | 正文里的那个关系词 |
-| 正文没写关系词 | — | — | 不画这条边 |
-
-两个类相似，不是继承。正文没写父类，就不画父类，也不要为了整齐发明一个。
-
-字段的类型若只是正文里的基本词（字符串、数字、日期、布尔之类），留在属性段，不要为这个词建节点。字段的类型若是另一个被点名的类型，画边，不要在属性段再写一遍。
-
-## 步骤
-
-1. 人给了 `.docx` 就先 `extract_docx`。失败就报告并停止。没有 `text` 之前不建节点。
-2. 只保留正文或人点名的类型。没点名的类不画，包括控制器、管理器、基类、工具类。
-3. 项目路径和「已有文件不得 `create_project`」按 `plugin/modeling/SKILL.md`。图的 `kind` 只能是 `class`。图的 `name` 用正文标题；没有标题就用人对这张图的叫法。
-4. 类型节点：`add_node`，`semantic` 为 `class`，`x` 和 `y` 先传 `0`，`name` 用类盒整串。记下 `node_id`。后续只用 id，不用显示名当 id。
-5. `add_edge`。`source` 和 `target` 必须是本图已有的 `node_id`。
-6. 这一轮新建了类图时，对该图调用一次 `layout_diagram`。人没要求整理时不要再调用。只改名或改边时不要布局。
-7. 把项目绝对路径交给人，说明请在画布中打开这一份文件。列出图名、每个类盒、每条边的两端和标签。不要声称画布已经打开。
-
-已有项目要改类盒或边时，先 `open_project`，用返回的 `diagrams[].id`、`nodes[].id`、`edges[].id`。改类盒用 `set_label`（`kind` 为 `node`，`label` 为整串类盒）。改关系词用 `set_label`（`kind` 为 `edge`）。重接没有改端点的工具：`delete_element` 删边，再 `add_edge`。
-
-## 工具
-
-不要发明工具。没有 `save`、`add_attribute`、`add_operation`、`add_note`。调用方式见 `plugin/modeling/SKILL.md`。
-
-| 工具 | 本技能里的用法 |
-| --- | --- |
-| `extract_docx` | 先取 `text` |
-| `create_project` | 仅当路径不存在 |
-| `open_project` | 路径已存在，或要改已有图 |
-| `add_diagram` | `kind` 为 `class` |
-| `add_node` | `semantic` 为 `class`，`name` 为类盒整串 |
-| `add_edge` | 关联、`继承`、`依赖` |
-| `set_label` | `kind` 只能是 `node` 或 `edge` |
-| `delete_element` | 删错边或删错节点；删节点会带走它的边 |
-| `layout_diagram` | 新建类图后一次 |
-
-## 常见错误
-
-- 节点 `name` 只写类型名，属性只出现在回复里。
-- 用 `set_label` 把已经写好的类盒覆盖成纯类型名。
-- 把属性或操作写进边的 `label`。
-- 关联已经画了边，又在属性段重复该类型。
-- 正文没出现的类也画上。
-- 自造 `string`、`number`、`void`，或加上 `+` / `-`。
-- `kind` 写成 `class-diagram`、`uml` 或 `class_diagram`。
-- 类型的 `semantic` 写成 `interface`、`type` 或 `entity`。人要的是 ER 图时，按 modeling 选图，不要把本技能套上去。
-- 手改项目 JSON。
-- 新建类图后多次调用 `layout_diagram`。
-- 把形状样品里的 `Order`、`id`、`place` 写进项目。
-
-## 红线
-
-| 借口 | 现实 |
-| --- | --- |
-| 属性该放在单独字段里 | 节点没有这个字段。不写进 `name`，画布上看不见。 |
-| 先 `set_label` 成类型名，属性记在回复里 | `set_label` 写的就是显示名。类型名会盖掉类盒。 |
-| 属性和操作写在边标签上更像 UML | 边标签只放关系。关联才是边。 |
-| 两个类差不多，补一个父类 | 正文没点名的类不画。 |
-| 示例里的 Order 可以占位 | 名字只能来自这一次正文或人的原话。 |
-| 手改 JSON 更快 | 手改会丢 id，也会绕过校验。 |
-| 再建一张类图更全 | 正文没有第二张类图的需要，就只改已有的那张。 |
-| 布局两次更整齐 | 新建后一次。人拖过的坐标不要再排。 |
+1. **术语同源**：所有类名、属性名、方法名必须对齐 `GlossaryTerm`，禁止命中 `forbidden_synonyms`（防 `GLS-DRIFT-01`）。
+2. **需求追溯必填**：每个类型必须绑定 `requirement_ids`（防 `DES-ORPHAN-01`），严禁出现脱离需求的孤儿类。
+3. **跨图复用**：若同一类需出现在时序图（生命线）或挂载状态机子图（`owner_element_id`），复用同一个 `SemanticElement.id`，严禁新建同名类。
+4. **视图选项**：可通过 `NodePresentation.view` 控制 `show_attributes`、`show_operations`、`hide_private` 等渲染细节。
+5. **布局与终验**：新建图表后调用 `auto_layout(path, diagram_id, preserve_pinned=true)`；修改已有图表时默认保留人类 `pinned` 坐标；提交后调用 `validate_project` 与 `query_project(scope="traceability")` 核验 `UML-INT-02` 与 `missing_ooad_members`。

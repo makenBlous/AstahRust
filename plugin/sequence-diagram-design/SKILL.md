@@ -3,75 +3,122 @@ name: sequence-diagram-design
 description: "Use when the human asks for a 时序图, or for participants and the order of their messages, from a .docx or an existing project. This is not a request for 架构设计, 活动图, 状态机, 组件图, or 部署图."
 ---
 
-# 时序图
+# 时序图设计（L1 交互互证与组合片段）
 
-先抽出这一次的正文，再按正文已经表明的顺序画消息。节点是参与者。正文没表明的消息不要补。顺序不清楚就问人，不要猜一条序列。stdio 协议见 `plugin/modeling/SKILL.md`。
+时序图位于 **第 2 阶（`level: "L1"`）**，用于将 L0 用例细化为参与者、领域服务与类之间的时序消息交互，并将功能需求中的异常边界与 `AcceptanceCriterion` 消化为 `alt` / `opt` 组合片段。
 
-## 何时使用
+工具调用契约与准备闸门见 `plugin/modeling/SKILL.md`，**严禁手改 JSON**。
 
-- 人要求画时序图，或要求改已有时序图上的参与者、消息、名字。
-- 正文写了参与者，以及他们之间有先后的消息。
+## 核心规则
 
-人要的是架构设计、活动图、状态机、组件图或部署图时，不要用本技能建图。交互但不强调时间顺序时，不要改画 `communication` 来回避提问；人要的是时序图，顺序不清就问。不要一次建满 15 种图。
+1. **挂载下钻**：时序图通常作为某 L0 `use_case` 的细化子图创建，在 `create_diagram` 中设置 `kind: "sequence"`、`level: "L1"`、`owner_element_id: "<use_case_id>"`、`parent_diagram_id: "<l0_diagram_id>"`。
+2. **生命线选型与跨图复用**：
+   - 发起交互的人类角色或外部系统，直接复用 L0 用例图已有的 `actor` `SemanticElement.id`（`node_type: "actor"`），实现跨图语义同源；
+   - 参与交互的系统组件/领域对象生命线使用 `kind: "lifeline"` 创建（命名可采用 `"实例名: 类名"` 格式如 `"挂号服务: BookingService"`）并绑定 `requirement_ids`。
+3. **组合片段（`combined_fragment`）消化异常 AC**：
+   - 使用 `SemanticKind::CombinedFragment`（如 `name: "alt"` 或 `"opt"`）并在 `add_node_presentation` 设置 `node_type: "combined_fragment"`、`custom_guard`（主条件）与 `custom_else`（备选/异常分支）；
+   - 将对应 `AcceptanceCriterion.verified_by_element_ids` 绑定到该组合片段或相关消息关系，完成 L4 验收印证。
+4. **三种消息类型（`RelationKind`）**：
+   - `sync-message`：同步调用消息；
+   - `async-message`：异步事件/队列消息；
+   - `return-message`：返回消息；
+   - `apply_batch` 中 `add_edge_presentation` 的顺序即时间先后顺序，`auto_layout` 会自动分配递增的 `y_offset` 并包裹 `combined_fragment` 边界。
+5. **反哺类图方法**：若时序消息 `submitBooking()`、`lockQuota()` 揭示了接收方类上缺失的操作方法，立即通过 `apply_batch` 的 `provision_ooad_member` 补齐目标类的方法，保持类图与时序图严格互证。
 
-## 工具与词汇
+## 批量事务 JSON 示例
 
-宿主已经注册同名工具时，直接调用，参数名不要改。否则按 `plugin/modeling/SKILL.md` 启动 stdio。不要另造传输格式，不要往 stdout 写日志。
+```json
+{
+  "path": "<项目绝对路径.json>",
+  "summary": "创建挂载于用例的 L1 时序图（含跨图复用生命线与 alt 组合片段）",
+  "ops": [
+    {
+      "op": "upsert_element",
+      "ref_id": "$el_cf_alt",
+      "kind": "combined_fragment",
+      "name": "alt",
+      "package_id": "<pkg_l1_id>",
+      "requirement_ids": ["<req_fr1_id>"]
+    },
+    {
+      "op": "upsert_relation",
+      "ref_id": "$rel_msg1",
+      "kind": "sync-message",
+      "name": "submitBooking(scheduleId)",
+      "source_id": "<existing_actor_id>",
+      "target_id": "<existing_class_id>"
+    },
+    {
+      "op": "upsert_relation",
+      "ref_id": "$rel_msg2",
+      "kind": "return-message",
+      "name": "appointmentReceipt",
+      "source_id": "<existing_class_id>",
+      "target_id": "<existing_actor_id>"
+    },
+    {
+      "op": "create_diagram",
+      "ref_id": "$diag_seq",
+      "kind": "sequence",
+      "name": "L1_在线预约挂号时序图",
+      "level": "L1",
+      "owner_package_id": "<pkg_l1_id>",
+      "owner_element_id": "<use_case_id>",
+      "parent_diagram_id": "<l0_diagram_id>"
+    },
+    {
+      "op": "add_node_presentation",
+      "ref_id": "$n_actor",
+      "diagram_id": "$diag_seq",
+      "element_id": "<existing_actor_id>",
+      "node_type": "lifeline",
+      "x": 0.0,
+      "y": 0.0
+    },
+    {
+      "op": "add_node_presentation",
+      "ref_id": "$n_cls",
+      "diagram_id": "$diag_seq",
+      "element_id": "<existing_class_id>",
+      "node_type": "lifeline",
+      "x": 0.0,
+      "y": 0.0
+    },
+    {
+      "op": "add_node_presentation",
+      "ref_id": "$n_alt",
+      "diagram_id": "$diag_seq",
+      "element_id": "$el_cf_alt",
+      "node_type": "combined_fragment",
+      "custom_guard": "号源充足",
+      "custom_else": "无号返回候补提示",
+      "x": 0.0,
+      "y": 0.0
+    },
+    {
+      "op": "add_edge_presentation",
+      "diagram_id": "$diag_seq",
+      "relation_id": "$rel_msg1",
+      "kind": "sync-message",
+      "source_node_id": "$n_actor",
+      "target_node_id": "$n_cls",
+      "label": "submitBooking(scheduleId)"
+    },
+    {
+      "op": "add_edge_presentation",
+      "diagram_id": "$diag_seq",
+      "relation_id": "$rel_msg2",
+      "kind": "return-message",
+      "source_node_id": "$n_cls",
+      "target_node_id": "$n_actor",
+      "label": "appointmentReceipt"
+    }
+  ]
+}
+```
 
-只用这些工具：`extract_docx`、`create_project`、`open_project`、`add_diagram`、`add_node`、`add_edge`、`set_label`、`delete_element`、`layout_diagram`。没有单独的保存工具，也没有 `add_message`。消息就是 `add_edge`。
+## 布局与终验
 
-`add_diagram` 的 `kind` 只能是：`class`、`use-case`、`sequence`、`communication`、`activity`、`state-machine`、`component`、`deployment`、`composite-structure`、`requirement`、`mind-map`、`data-flow`、`entity-relationship`、`timing`、`matrix`。本技能的图种是 `sequence`。不要用 `timing` 代替时序图。
-
-`semantic` 只能是：`actor`、`use-case`、`class`、`entity`、`process`、`datastore`、`component`、`node`、`state`、`requirement`。没有 `participant` 或 `lifeline`。
-
-`set_label` 和 `delete_element` 的 `kind` 只能是 `node` 或 `edge`。这不是图种。
-
-`add_edge` 的 `source` / `target` 必须是该图上已有的 `node_id`。调用顺序就是消息顺序。失败就告诉人并停止。不要改 JSON 补救。
-
-## 步骤
-
-1. `extract_docx`，参数 `path` 为人给出的 `.docx` 绝对路径。失败就停止。不要按文件名猜测正文。
-2. 从 `text` 列出参与者和消息。名字只能来自这次的 `text` 或人的原话。文件名、目录名、上一份文档和训练记忆都不是名字来源。
-3. 只画正文表明的消息，或正文已经能推出的消息。推不出的不要加，包括确认、日志、错误返回，除非正文写了这些。消息用正文里的词，不要另起一个名字。谁发给谁、或几条消息的先后确定不了时，先问人，不要猜一条序列。不要先按常识连上再改。
-4. 人指定了项目路径就用该路径，且必须以 `.json` 结尾。否则放在该 `.docx` 的同目录。文件名和 `name` 来自正文标题或人的原话；没有就问人。路径已存在时只用 `open_project`。`create_project` 会写成空项目，覆盖等于删图。
-5. `add_diagram`，`kind` 为 `sequence`。图名用正文或人的原词。记下 `diagram_id`。
-6. 每个参与者 `add_node`，`x` 和 `y` 传 `0`。人、角色、外部系统用 `actor`。软件构件用 `component`。正文把它写成带属性的类型时用 `class`。不要自造 `semantic`。记下 `node_id`。
-7. 按正文顺序逐条 `add_edge`。`source` 是发送方的 `node_id`，`target` 是接收方的 `node_id`。`label` 用正文里的消息原词，不要改写成英文或技能自己的「请求」「响应」。正文表明有这条消息但没给词时，问人，不要留一个空标签充数，也不要编一个名字。
-8. 节点和按顺序添加的边都完成之后，调用一次 `layout_diagram`。不要每加一条消息就布局。
-9. 把项目绝对路径告诉人，并说明请在画布中打开这一份文件。列出图种和显示名。不要声称画布已经打开。
-
-人要求修改时，继续调用 MCP。本次会话没有 id 时，先 `open_project`。改名用 `set_label`。加参与者或消息用 `add_node` 或 `add_edge`。删消息用 `delete_element`。要调整消息顺序时，没有重排工具：按正文顺序删掉需重排的边，再按新顺序 `add_edge`。不要手改 JSON。人没要求整理布局时，不要调用 `layout_diagram`。
-
-## 映射表
-
-| 正文里有什么 | 画成 | `semantic` 或 `label` |
-| --- | --- | --- |
-| 人、角色、外部系统 | 参与者节点 | `actor` |
-| 软件构件 | 参与者节点 | `component` |
-| 被写成带属性的类型 | 参与者节点 | `class` |
-| 一条已表明先后的消息 | 一条边，调用顺序即消息顺序 | `label` 为正文原词 |
-| 顺序或收发方不清楚 | 不连线 | 问人，不要猜 |
-
-## 常见错误
-
-- 还没抽出 `text` 就按文件名或常见业务补参与者。
-- 自造 `semantic`：`participant`、`lifeline`、`message`。
-- 正文只写了参与者，却补上登录、确认、异常等消息。
-- 正文写了消息，但先后不清，仍按「先请求再响应」排好。
-- 用 `communication` 或 `timing` 代替 `sequence`。
-- `label` 写成 request、response，或改写正文用词。
-- 边的调用顺序和正文顺序不一致，指望布局去排序。布局不决定消息顺序。
-- 手改 JSON，或人拖过之后又 `layout_diagram`。
-
-## 合理化表
-
-| 借口 | 现实 |
-| --- | --- |
-| 有请求就一定有响应 | 正文没表明、也推不出的消息不要加。 |
-| 顺序可以按常识排 | 顺序不清就问人。猜出来的序列不是时序图。 |
-| 先连上再问也一样 | 边的调用顺序就是消息顺序。猜错再删，仍然是先猜了。 |
-| 通信图不需要顺序 | 人要的是时序图。不要改图种来跳过提问。 |
-| 空标签可以以后再填 | 没给消息词就问人。不要编「请求」「响应」。 |
-| 手改 JSON 能调整顺序 | 没有重排工具。删边再按顺序 `add_edge`。不要手改 JSON。 |
-| 再布局一次消息会按时间排好 | `layout_diagram` 只写坐标。人没说整理布局就不要再调用。 |
-| 示例里的角色可以直接用 | 名字只能来自本次 `text` 或人的原话。 |
+- 全部生命线、组合片段和按先后顺序排列的消息提交后，调用一次 `auto_layout(path, diagram_id, preserve_pinned=true)`；
+- 如需插入或重排消息顺序，在 `apply_batch` 中调整或通过 `update_edge_presentation` 更新 `y_offset`；
+- 调用 `validate_project` 与 `query_project(scope="traceability")` 确认时序图参与者及组合片段已计入 `FR` 闭环与 `AC` 印证。

@@ -3,100 +3,127 @@ name: design-patterns
 description: "Use when the user asks which of the 23 种设计模式 or which GoF pattern a requirement actually needs, or asks to apply, select, or refuse those patterns."
 ---
 
-# 设计模式
+# 23 种 GoF 设计模式判定与落地
 
-只应用正文真正需要的 GoF 模式，而且一个变化最多一个。23 种都画上去，就是错的。零个是合法结果。
+本技能用于评估业务需求中是否存在真实的扩展变化点，按需从 23 种 GoF 设计模式中精准选型，并通过 `apply_batch` 将标准类/接口/关系结构落入 L1 类图。**不需要模式时显式拒绝过度设计（零模式是合法结果）**。
 
-形状、意图和边标签以 `plugin/design-patterns/references/gof.md` 为准。落图前先读它。类盒整串见 `plugin/class-diagram-design/SKILL.md`。协议见 `plugin/modeling/SKILL.md`。不要凭记忆补第 24 种，也不要改表里的边标签。
+落图前请先查阅 `plugin/design-patterns/references/gof.md`，类图结构化字段见 `plugin/class-diagram-design/SKILL.md`，工具契约见 `plugin/modeling/SKILL.md`。**严禁手改 JSON**。
 
-## 何时使用
+## 选型四步法
 
-- 人问需求需要哪一种，或哪几种，23 种设计模式 / GoF。
-- 人要求把已经判定需要的模式画进类图，或要求不要用某个模式。
+1. **提取真实变化点**：通过 `query_project(scope="requirements")` 审视需求原文中的扩展点（可替换算法、多渠道通知、复杂对象分步构建、状态驱动行为切换、跨接口适配、责任链审批等）。没有真实变化点的普通 CRUD 严禁硬套模式。
+2. **对照意图与误判表筛选**：以 `plugin/design-patterns/references/gof.md` 的「意图」列对齐问题本质，每个变化点最多选用一种最简模式。
+3. **领域命名替换角色槽位**：GoF 参考表中的「策略 / 上下文 / 具体策略」仅为角色槽位，落图时必须替换为对齐 `GlossaryTerm` 的真实业务命名（如 `INotificationStrategy` / `SmsNotifyStrategy`），并绑定 `requirement_ids`（防 `DES-ORPHAN-01`）。
+4. **使用真实语义与关系落图**：
+   - 抽象角色使用 `interface` 或 `abstract_class`；
+   - 实现与继承分别使用 `realization` 与 `generalization`（确保每个接口都有实现类，防 `UML-INT-02`）；
+   - 上下文持有或使用抽象角色使用 `association` / `composition` / `dependency`。
 
-人只要求画类图、没提设计模式时，不要使用本技能。人只要求六大设计原则时，改用 `plugin/design-principles/SKILL.md`。
+## 常见误判排查
 
-## 步骤
+| 表面信号 | 常见误判 | 精确区分 |
+| :--- | :--- | :--- |
+| 有多个 `if/else` 分支 | 直接套策略模式 | 仅当算法族需独立扩展替换且上下文稳定时用 **策略（Strategy）**；若随内部生命周期迁移切换行为，用 **状态（State）** |
+| 存在一个转发类 | 混淆适配器与代理 | 接口不兼容需转换用 **适配器（Adapter）**；接口相同仅做鉴权/缓存/限流控制用 **代理（Proxy）** |
+| 需要发通知 | 过度引入观察者 | 仅当一对多松耦合订阅、增删订阅者不影响发布方时用 **观察者（Observer）** |
+| 需要唯一对象 | 强行写单例类 | 业务数据唯一不等同于内存单例；现代服务由容器托管生命周期即可 |
 
-1. 读 `plugin/design-patterns/references/gof.md`。
-2. 人给了 `.docx` 就先 `extract_docx`。已有项目就 `open_project`。没有正文也没有项目，先要路径。不要凭文件名选模式。
-3. 从正文逐句摘必须由结构承担的变化：要更换的算法、要通知的多方、要隔离的构造、要挡住的子系统、要叠加的职责、要解释的文法。句子里没有的变化，不算需求。
-4. 用参考表的意图列对齐，不要用类名或单个关键词对齐。对照下面的误判表淘汰。
-5. 每个变化只留一个模式。选出的集合必须是正文最少够用的集合。一个都不需要，就停止，不要建模式图。
-6. 把正文或人已经点名的类型填进形状表的角色。角色名不是类名。对不上名字的角色，问人，这一轮不画。两端都没有真实类名的边，不画。
-7. 需要新类图时 `add_diagram`，`kind` 为 `class`。类型的 `semantic` 为 `class`。`name` 用类盒整串，不要用 English 角色名。边标签用参考表；同一对类型正文已有关系词时，用正文的词，不要再画一条重复边。
-8. 这一轮新建了类图时，`layout_diagram` 一次。只改已有图时不要布局。
-9. 回复列出：采用的模式、对应的正文原句、考虑过但拒绝的模式、项目绝对路径。不要声称画布已经打开。没有改项目时，不要编一个路径。
+## 批量事务 JSON 示例（策略模式落图）
 
-## 误判
+```json
+{
+  "path": "<项目绝对路径.json>",
+  "summary": "在 L1 类图落地 Strategy 模式支持多渠道候补通知",
+  "ops": [
+    {
+      "op": "upsert_element",
+      "ref_id": "$el_strategy",
+      "kind": "interface",
+      "name": "IWaitlistNotifyStrategy",
+      "package_id": "<pkg_l1_id>",
+      "operations": [
+        {
+          "visibility": "public",
+          "name": "sendWaitlistAlert",
+          "params": [{ "name": "patientId", "data_type": "Long" }],
+          "return_type": "void"
+        }
+      ],
+      "requirement_ids": ["<req_fr_id>"]
+    },
+    {
+      "op": "upsert_element",
+      "ref_id": "$el_sms",
+      "kind": "class",
+      "name": "SmsWaitlistStrategy",
+      "package_id": "<pkg_l1_id>",
+      "operations": [
+        {
+          "visibility": "public",
+          "name": "sendWaitlistAlert",
+          "params": [{ "name": "patientId", "data_type": "Long" }],
+          "return_type": "void"
+        }
+      ],
+      "requirement_ids": ["<req_fr_id>"]
+    },
+    {
+      "op": "upsert_relation",
+      "ref_id": "$rel_real",
+      "kind": "realization",
+      "name": "implements",
+      "source_id": "$el_sms",
+      "target_id": "$el_strategy"
+    },
+    {
+      "op": "upsert_relation",
+      "ref_id": "$rel_ctx",
+      "kind": "association",
+      "name": "使用通知策略",
+      "source_id": "<existing_waitlist_service_id>",
+      "target_id": "$el_strategy"
+    },
+    {
+      "op": "add_node_presentation",
+      "ref_id": "$n_strat",
+      "diagram_id": "<class_diagram_id>",
+      "element_id": "$el_strategy",
+      "node_type": "interface",
+      "x": 0.0,
+      "y": 0.0
+    },
+    {
+      "op": "add_node_presentation",
+      "ref_id": "$n_sms",
+      "diagram_id": "<class_diagram_id>",
+      "element_id": "$el_sms",
+      "node_type": "class",
+      "x": 0.0,
+      "y": 0.0
+    },
+    {
+      "op": "add_edge_presentation",
+      "diagram_id": "<class_diagram_id>",
+      "relation_id": "$rel_real",
+      "kind": "realization",
+      "source_node_id": "$n_sms",
+      "target_node_id": "$n_strat",
+      "label": "implements"
+    },
+    {
+      "op": "add_edge_presentation",
+      "diagram_id": "<class_diagram_id>",
+      "relation_id": "$rel_ctx",
+      "kind": "association",
+      "source_node_id": "<existing_waitlist_service_node_id>",
+      "target_node_id": "$n_strat",
+      "label": "使用通知策略"
+    }
+  ]
+}
+```
 
-| 正文里有 | 还不够 | 还要看到 |
-| --- | --- | --- |
-| 创建、工厂 | 有一个负责 new 的类 | 调用方不能依赖具体产品类，且产品和创建者都被点名 |
-| 只有一个 | 某个东西在业务上唯一 | 正文要求这个类型自己保证只有一个实例 |
-| 通知 | 某处要发消息 | 一方状态变化要通知多个已被点名的依赖方，且双方不应互相写死 |
-| 分支、if | 有条件判断 | 可互换的算法被点名为类型，上下文不随算法改写 |
-| 状态 | 有一个状态字段 | 状态本身是类型，同一上下文在这些类型之间更换行为 |
-| 附加、包装 | 有额外功能 | 职责要在不改原类型的前提下叠加，且装饰与构件都被点名 |
-| 两个接口 | 有两种叫法 | 已有类型不能改，调用方要的是另一个已被点名的接口 |
-| 中间人 | 有转发 | 中间人与真实对象接口相同，目的是控制访问，不是转换接口 |
-| 入口 | 有一个门面类 | 它要挡住一组已被点名的子系统类型 |
-| 请求 | 有一次调用 | 请求本身要成为类型，以便排队、记录或撤销 |
-| 父类 | 有继承 | 父类固定步骤顺序，子类只填步骤，且正文写了这个顺序 |
-| 树 | 有上下级 | 部分与整体要被调用方一致对待，且构件、叶子、组合都被点名 |
+## 终验与汇报
 
-策略和状态同时像时：换的是算法且上下文稳定，用策略；换的是生命周期中的状态类型，用状态。不要两个都画。适配器和代理同时像时：接口不同用适配器；接口相同且要控制访问，用代理。
-
-## 落图
-
-参考表里的「创建者」「策略」「上下文」是角色槽，不是节点名。节点名只能是正文或人的原话。
-
-| 表里的箭头 | `add_edge` |
-| --- | --- |
-| `A —继承→ B` | source 为 A 的 `node_id`，target 为 B 的 `node_id`，label 为 `继承` |
-| `A —依赖→ B` | source 为 A，target 为 B，label 为 `依赖` |
-| `A —词→ B` | source 为 A，target 为 B，label 为那个词 |
-
-单例若被选中：只保留正文点名的那一个类型，不添加第二个类，不画边。获取实例的操作只有正文写了才放进类盒第三段，不要编 `getInstance`。
-
-没有类图、且这一轮确实要落被点名的类型时，才 `add_diagram`。图的 `name` 用正文标题，不要写成某个模式的 English 名。
-
-## 工具
-
-不要发明工具。不要手改 JSON。
-
-| 工具 | 本技能里的用法 |
-| --- | --- |
-| `extract_docx` | 先取 `text` |
-| `open_project` | 已有项目 |
-| `create_project` | 仅当人要落图且路径还不存在，规则同 modeling |
-| `add_diagram` | 仅当要落图且尚无类图；`kind` 为 `class` |
-| `add_node` | 仅当类型已被正文或人点名 |
-| `add_edge` | 两端都已有 `node_id` |
-| `set_label` | 改类盒整串或改边标签 |
-| `delete_element` | 人要求去掉某个模式时，删掉只为该模式存在、且正文不再需要的边或节点 |
-| `layout_diagram` | 新建类图后一次 |
-
-## 常见错误
-
-- 把 23 种都画上，让人自己删。
-- 用 `Strategy`、`Context`、`ConcreteObserver` 当类名。
-- 正文出现「状态」就画状态模式。
-- 不读 `references/gof.md`，凭记忆画边。
-- 正文不需要模式，仍建一张空的模式图。
-- 角色没有名字，就用角色名占位。
-- 手改项目 JSON。
-- 到反编译目录或第三方建模工具的实现里核对模式。
-
-## 红线
-
-| 借口 | 现实 |
-| --- | --- |
-| 23 种都画上更完整 | 正文不需要的模式就是错的。最多画需要的那些。 |
-| 这个词在模式名里出现过 | 对齐意图，不对齐关键词。误判表不过，就不选。 |
-| 缺的角色先用英文名占位 | 名字只能来自正文或人。没有名字就问，这一轮不画。 |
-| 工厂方法加上抽象工厂更灵活 | 一个变化一个模式。不要叠两种创建型。 |
-| 参考表只是提示，边标签可以换 | 表里的 `继承`、`依赖` 和关系词就是标签。正文对同一对已有关系词时，用正文的词，不另画一条。 |
-| 单例要再画一个客户类 | 表上只有被点名的那一个类型。 |
-| 手改 JSON 能一次写完 23 个类 | 不允许手改。而且不需要的类不能写。 |
-| 新建之后再布局一次更整齐 | 新建类图只布局一次。改已有图时不布局。 |
+- 提交后运行 `validate_project` 确认无未实现接口与孤儿元素；
+- 在回复中明确列出：采用的设计模式、对应的需求条文、显式拒绝的备选模式原因及项目绝对路径。

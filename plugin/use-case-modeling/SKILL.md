@@ -3,65 +3,136 @@ name: use-case-modeling
 description: Use when the human asks for 用例 or a 用例图 from a .docx or from their own wording, including 参与者, 包含, and 扩展. Also when those actors and use cases would otherwise be drawn as a class diagram.
 ---
 
-# 用例建模
+# 用例建模（L0 宏观边界）
 
-## 概述
+用例图处于三阶渐进建模的 **第 1 阶（`level: "L0"`）**，用于界定系统的外部参与者、系统边界与核心业务用例，并为后续 L1 时序子图提供下钻挂载点（`owner_element_id`）。
 
-只建一张用例图：参与者，以及他们要完成的用例。包含和扩展只在正文写明时才连。不要建成类图。
+工具调用契约与准备闸门见 `plugin/modeling/SKILL.md`，**严禁将用例图画成类图，严禁手改 JSON**。
 
-传输、参数名、id 取法只在 `plugin/modeling/SKILL.md`。本技能不另造工具。节点名只取 `extract_docx` 返回的 `text`，或人的原话。没拿到文本之前不建节点。不要手改项目 JSON。
+## 何时使用
 
-`kind` 这一次只用 `use-case`，且只一张。允许的图种仅：`class`、`use-case`、`sequence`、`communication`、`activity`、`state-machine`、`component`、`deployment`、`composite-structure`、`requirement`、`mind-map`、`data-flow`、`entity-relationship`、`timing`、`matrix`。`semantic` 仅：`actor`、`use-case`、`class`、`entity`、`process`、`datastore`、`component`、`node`、`state`、`requirement`。本图只用 `actor` 或 `use-case`。
+- 人类要求建立或调整系统 L0 业务边界、参与者（`actor`）、用例（`use_case`）、系统边界（`system_boundary`）以及 `include` / `extend` 关系。
+- 需求基线中的功能需求（`FR`）需要建立列 2「业务与流程设计（`flow_elements`）」入口。
 
-## 步骤
+## 建模规范
 
-人给了 `.docx` 就先 `extract_docx`。失败则报告并停止，不按文件名猜主题。人只用原话陈述时，用那些原话，跳过 `extract_docx`。两者都没有则停下问人。
+1. **图种与层级**：`create_diagram` 时 `kind: "use-case"`、`level: "L0"`。
+2. **语义元素（`SemanticKind`）**：
+   - `actor`：使用系统的人、业务角色或外部系统（**本系统本身不能画成 `actor`**）；
+   - `use_case`：参与者通过系统达成的完整业务目标，必须绑定所属 `requirement_ids`（防 `DES-ORPHAN-01`）；
+   - `system_boundary`：可选的系统边界框，作为用例节点的 `parent_node_id` 容器。
+3. **语义关系（`RelationKind`）**：
+   - `association`：参与者与用例之间的交互连线；
+   - `include`：基础用例（`source_id`）必经包含子用例（`target_id`）；
+   - `extend`：扩展用例（`source_id`）在特定条件下扩展基础用例（`target_id`）；
+   - 仅当原文或需求明确存在包含或扩展逻辑时才建 `include` / `extend`，方向不清时先向人类确认。
+4. **跨层下钻衔接**：每个核心 `use_case` 的 `SemanticElement.id` 在后续 L1 阶段可直接作为 `sequence` 时序图或 `activity` 活动图的 `owner_element_id`，实现画布双击下钻。
 
-路径用绝对路径，且以 `.json` 结尾。人指定了路径就用该路径；否则与 `.docx` 同目录，文件名来自正文标题。没有标题就问人。图名同样来自正文或人的原话，不用技能名。
+## 批量事务 JSON 示例
 
-1. 路径不存在才 `create_project`。已存在则 `open_project`。`create_project` 会写成空项目。
-2. 还没有用例图时 `add_diagram` 一次，`kind` 为 `use-case`。已有一张则用它的 `diagram_id`，不要再 `add_diagram`。
-3. 每个参与者、每个用例各 `add_node` 一次。`x`、`y` 传 `0`。记下 `node_id`。
-4. `add_edge`。`source`、`target` 只用本图的 `node_id`。
-5. 本步是本次 `add_diagram` 新建的图时，`layout_diagram` 一次。`diagram_id` 来自已有项目时不调用，除非人要求整理布局。
+```json
+{
+  "path": "<项目绝对路径.json>",
+  "summary": "构建 L0 业务边界与用例图",
+  "ops": [
+    {
+      "op": "upsert_element",
+      "ref_id": "$el_actor",
+      "kind": "actor",
+      "name": "患者",
+      "package_id": "<pkg_l0_id>",
+      "requirement_ids": ["<req_fr1_id>"]
+    },
+    {
+      "op": "upsert_element",
+      "ref_id": "$el_uc_main",
+      "kind": "use_case",
+      "name": "在线预约挂号",
+      "package_id": "<pkg_l0_id>",
+      "requirement_ids": ["<req_fr1_id>", "<req_br1_id>"]
+    },
+    {
+      "op": "upsert_element",
+      "ref_id": "$el_uc_auth",
+      "kind": "use_case",
+      "name": "实名身份核验",
+      "package_id": "<pkg_l0_id>",
+      "requirement_ids": ["<req_fr1_id>"]
+    },
+    {
+      "op": "upsert_relation",
+      "ref_id": "$rel_act_uc",
+      "kind": "association",
+      "name": "发起",
+      "source_id": "$el_actor",
+      "target_id": "$el_uc_main"
+    },
+    {
+      "op": "upsert_relation",
+      "ref_id": "$rel_inc",
+      "kind": "include",
+      "name": "include",
+      "source_id": "$el_uc_main",
+      "target_id": "$el_uc_auth"
+    },
+    {
+      "op": "create_diagram",
+      "ref_id": "$diag_uc",
+      "kind": "use-case",
+      "name": "L0_系统业务用例图",
+      "level": "L0",
+      "owner_package_id": "<pkg_l0_id>"
+    },
+    {
+      "op": "add_node_presentation",
+      "ref_id": "$n_actor",
+      "diagram_id": "$diag_uc",
+      "element_id": "$el_actor",
+      "node_type": "actor",
+      "x": 0.0,
+      "y": 0.0
+    },
+    {
+      "op": "add_node_presentation",
+      "ref_id": "$n_uc_main",
+      "diagram_id": "$diag_uc",
+      "element_id": "$el_uc_main",
+      "node_type": "use_case",
+      "x": 0.0,
+      "y": 0.0
+    },
+    {
+      "op": "add_node_presentation",
+      "ref_id": "$n_uc_auth",
+      "diagram_id": "$diag_uc",
+      "element_id": "$el_uc_auth",
+      "node_type": "use_case",
+      "x": 0.0,
+      "y": 0.0
+    },
+    {
+      "op": "add_edge_presentation",
+      "diagram_id": "$diag_uc",
+      "relation_id": "$rel_act_uc",
+      "kind": "association",
+      "source_node_id": "$n_actor",
+      "target_node_id": "$n_uc_main",
+      "label": "发起"
+    },
+    {
+      "op": "add_edge_presentation",
+      "diagram_id": "$diag_uc",
+      "relation_id": "$rel_inc",
+      "kind": "include",
+      "source_node_id": "$n_uc_main",
+      "target_node_id": "$n_uc_auth",
+      "label": "<<include>>"
+    }
+  ]
+}
+```
 
-正文没提包含或扩展，就不要加用例之间的这类边，继续做参与者与用例的边。正文提了包含或扩展，但没写明谁包含谁、谁扩展谁时，停下问人，不要猜方向。不要另建 `class` 或其他 `kind`。
+## 布局与自检
 
-之后改名用 `set_label`，添加用 `add_node` 或 `add_edge`，删除用 `delete_element`。这两个工具的 `kind` 只能是 `node` 或 `edge`。不要再 `layout_diagram`，除非人要求整理布局。
-
-把项目绝对路径、图名、`diagram_id`、节点显示名和边交给人。不要声称画布已打开。
-
-## 对照
-
-| 正文里有什么 | 写入 | 取值 |
-| --- | --- | --- |
-| 人、角色，或被写成参与者的外部系统 | 节点 | `semantic` `actor` |
-| 参与者要完成的一件事 | 节点 | `semantic` `use-case` |
-| 正在建设的本系统 | 不建节点 | 本系统不是参与者 |
-| 参与者做这件用例，正文没有关系词 | 边 | `label` 为空字符串 |
-| 参与者做这件用例，正文有动词 | 边 | `label` 为该动词原词 |
-| 写明 A 包含 B | 边 | `source` 为 A，`target` 为 B，`label` 为正文的包含词 |
-| 写明 B 扩展 A | 边 | `source` 为 B，`target` 为 A，`label` 为正文的扩展词 |
-| 没写包含或扩展 | 不加用例之间的边 | — |
-| 被保存的名词、字段、类 | 不在本技能建图 | 不要 `kind` `class` |
-
-## 常见错误
-
-- 顺手再 `add_diagram` 一张类图、活动图或顺序图。
-- 正文没写包含或扩展，仍画 `include` 或 `extend`。
-- 把用例拆成步骤节点，或把本系统画成 `actor`。
-- `semantic` 用了 `class` 或自造值。
-- 用显示名当 `source` 或 `target`。
-- 已有用例图仍再加一张，或人拖过之后再 `layout_diagram`。
-
-## 借口
-
-| 借口 | 改为 |
-| --- | --- |
-| 名词都在，补一张类图更完整 | 只保留这一张 `use-case` |
-| 用例之间通常都有包含 | 正文写明包含或扩展才连 |
-| 拆成步骤更好懂 | 节点只做正文里的参与者和用例 |
-| 系统边界要有一个 actor | 本系统不建节点 |
-| 包含箭头按习惯画就行 | 正文没写明方向就停下问人；正文根本没提包含或扩展就不加这条边 |
-| 手改 JSON 补一条边更快 | 用 `add_edge`；重接则先 `delete_element` 再 `add_edge` |
-| 人拖完再布局一次更整齐 | 已有图不再 `layout_diagram`，除非人要求整理布局 |
+- 新建用例图后调用 `auto_layout(path, diagram_id, preserve_pinned=true)`；已有图修改时不轻易重排人类固定节点；
+- 调用 `query_project(path, scope="traceability")` 确认所有 `FR` 均在 `flow_elements` 出现，并调用 `validate_project` 排查孤儿节点或术语漂移。
