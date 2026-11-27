@@ -1,15 +1,15 @@
 use astahrust_model::{
     parse_member_dsl, AcceptanceCriterion, AttributeDef, ClauseKind, DiagramDocument, DiagramKind,
-    DiagramLevel, EdgePresentation, EdgeRouteStyle, NodePresentation, OoadExtraction,
-    OoadMemberKind, OoadMemberRef, OoadObjectRef, OperationDef, PackageNode, ParameterDef,
-    ParsedMember, ProjectDocument, RelationEnd, RelationKind, RequirementCategory,
+    DiagramLevel, EdgePresentation, EdgeRouteStyle, ErDisplayMode, NodePresentation,
+    OoadExtraction, OoadMemberKind, OoadMemberRef, OoadObjectRef, OperationDef, PackageNode,
+    ParameterDef, ParsedMember, ProjectDocument, RelationEnd, RelationKind, RequirementCategory,
     RequirementPriority, RequirementSpec, RequirementStatus, SemanticElement, SemanticKind,
     SemanticRelation, SourceClause, SourceDocument, SourceFormat, Visibility, SCHEMA_VERSION,
 };
 
 #[test]
 fn diagram_kind_all_label_parse_and_serde_roundtrip() {
-    assert_eq!(DiagramKind::ALL.len(), 15);
+    assert_eq!(DiagramKind::ALL.len(), 16);
     let expected_labels = [
         "class",
         "use-case",
@@ -26,6 +26,7 @@ fn diagram_kind_all_label_parse_and_serde_roundtrip() {
         "entity-relationship",
         "timing",
         "matrix",
+        "flowchart",
     ];
     for (kind, expected) in DiagramKind::ALL.iter().zip(expected_labels.iter()) {
         assert_eq!(kind.label(), *expected);
@@ -37,6 +38,8 @@ fn diagram_kind_all_label_parse_and_serde_roundtrip() {
         assert_eq!(decoded, *kind);
     }
     assert_eq!(DiagramKind::parse("er"), Some(DiagramKind::EntityRelationship));
+    assert_eq!(DiagramKind::parse("flow_chart"), Some(DiagramKind::Flowchart));
+    assert_eq!(DiagramKind::parse("flow-chart"), Some(DiagramKind::Flowchart));
     assert_eq!(DiagramKind::parse("unknown-kind"), None);
 }
 
@@ -339,6 +342,137 @@ fn validation_allows_self_loop_relations_and_edges() {
 
     doc.diagrams.insert("d_sm".into(), diag);
     assert!(doc.validate_invariants().is_ok());
+}
+
+#[test]
+fn er_conceptual_kinds_and_self_loop_validation_rules() {
+    let mut doc = ProjectDocument::new("proj-er", "ErValidation", "");
+    doc.elements.insert(
+        "ent1".into(),
+        SemanticElement::minimal("ent1", SemanticKind::ErEntity, "Order"),
+    );
+    doc.elements.insert(
+        "ent2".into(),
+        SemanticElement::minimal("ent2", SemanticKind::ErEntity, "ExpressOrder"),
+    );
+    doc.elements.insert(
+        "attr1".into(),
+        SemanticElement::minimal("attr1", SemanticKind::ErAttribute, "orderNo"),
+    );
+    doc.elements.insert(
+        "rel_node".into(),
+        SemanticElement::minimal("rel_node", SemanticKind::ErRelationship, "Places"),
+    );
+    doc.elements.insert(
+        "anc1".into(),
+        SemanticElement::minimal("anc1", SemanticKind::DfdAnchor, "P1"),
+    );
+
+    // 合法的 ER 概念连线、子类型继承与多对多自环（如递归联系）应全部放行
+    for (rid, kind, src, tgt) in [
+        ("r_link", RelationKind::ErLink, "ent1", "attr1"),
+        ("r_rel", RelationKind::ErLink, "ent1", "rel_node"),
+        ("r_sub", RelationKind::ErSubtype, "ent2", "ent1"),
+        ("r_m2m_self", RelationKind::ErManyToMany, "ent1", "ent1"),
+    ] {
+        doc.relations.insert(
+            rid.into(),
+            SemanticRelation {
+                id: rid.into(),
+                kind,
+                name: rid.into(),
+                source_id: src.into(),
+                target_id: tgt.into(),
+                stereotype: None,
+                guard: None,
+                effect: None,
+                source_end: RelationEnd::default(),
+                target_end: RelationEnd::default(),
+            },
+        );
+    }
+
+    let mut diag = DiagramDocument::empty(
+        "d_er_c",
+        DiagramKind::EntityRelationship,
+        "ConceptualER",
+        DiagramLevel::L1,
+    );
+    diag.er_display_mode = ErDisplayMode::Conceptual;
+    diag.nodes = vec![
+        NodePresentation::for_element("n_ent1", "ent1", "er_entity", 40.0, 40.0),
+        NodePresentation::for_element("n_ent2", "ent2", "er_entity", 40.0, 200.0),
+        NodePresentation::for_element("n_attr1", "attr1", "er_attribute", 240.0, 40.0),
+    ];
+    diag.edges = vec![
+        EdgePresentation {
+            id: "e_m2m_self".into(),
+            relation_id: Some("r_m2m_self".into()),
+            kind: RelationKind::ErManyToMany,
+            source_node_id: "n_ent1".into(),
+            target_node_id: "n_ent1".into(),
+            label: "parentOf".into(),
+            style: EdgeRouteStyle::Orthogonal,
+            waypoints: vec![],
+            y_offset: None,
+            source_label: None,
+            target_label: None,
+            source_handle: None,
+            target_handle: None,
+        },
+        EdgePresentation {
+            id: "e_sub".into(),
+            relation_id: Some("r_sub".into()),
+            kind: RelationKind::ErSubtype,
+            source_node_id: "n_ent2".into(),
+            target_node_id: "n_ent1".into(),
+            label: "ISA".into(),
+            style: EdgeRouteStyle::Straight,
+            waypoints: vec![],
+            y_offset: None,
+            source_label: None,
+            target_label: None,
+            source_handle: None,
+            target_handle: None,
+        },
+    ];
+    doc.diagrams.insert("d_er_c".into(), diag);
+    assert!(doc.validate_invariants().is_ok());
+
+    // 禁止 ErSubtype 自环与 ErLink 自连
+    doc.relations.insert(
+        "r_bad_sub".into(),
+        SemanticRelation {
+            id: "r_bad_sub".into(),
+            kind: RelationKind::ErSubtype,
+            name: "bad".into(),
+            source_id: "ent1".into(),
+            target_id: "ent1".into(),
+            stereotype: None,
+            guard: None,
+            effect: None,
+            source_end: RelationEnd::default(),
+            target_end: RelationEnd::default(),
+        },
+    );
+    doc.relations.insert(
+        "r_bad_link".into(),
+        SemanticRelation {
+            id: "r_bad_link".into(),
+            kind: RelationKind::ErLink,
+            name: "bad_link".into(),
+            source_id: "ent1".into(),
+            target_id: "ent1".into(),
+            stereotype: None,
+            guard: None,
+            effect: None,
+            source_end: RelationEnd::default(),
+            target_end: RelationEnd::default(),
+        },
+    );
+    let errs = doc.validate_invariants().expect_err("invalid ER self-loops must fail");
+    assert!(errs.iter().any(|e| e.contains("er-subtype")));
+    assert!(errs.iter().any(|e| e.contains("er-link")));
 }
 
 fn build_sample_project() -> ProjectDocument {

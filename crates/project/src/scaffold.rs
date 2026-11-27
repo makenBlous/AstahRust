@@ -4,7 +4,7 @@
 //! - **OOAD 成员补建**：自动补齐 `missing_ooad_members`；
 //! - **L0 宏观边界**：用例图与缺失的 `UseCase` / `Actor` 节点；
 //! - **L1 领域与交互**：缺失领域类、`Class` 图与带 `alt` 异常分支的下钻 `Sequence` 时序图；
-//! - **L2 状态与物理存储**：状态机图与物理 `EntityRelationship` 表投影及追溯连线。
+//! - **L2 状态与 ER 实体关系模型**：状态机图与 `EntityRelationship` 实体投影及追溯连线。
 
 use std::collections::BTreeSet;
 
@@ -122,7 +122,7 @@ pub fn preview_three_stage_scaffold(
         },
         ScaffoldStagePreview {
             stage: "L2".to_string(),
-            title: "L2 状态机与物理 ER 表".to_string(),
+            title: "L2 状态机与 ER 实体关系模型".to_string(),
             items: l2_items,
         },
     ];
@@ -622,10 +622,10 @@ pub fn apply_three_stage_scaffold(
                         custom_guard: Some("[校验通过]".to_string()),
                         custom_else: Some("[规则拒绝 / 异常回退]".to_string()),
                         node_type: "combined-fragment".to_string(),
-                        x: 90.0,
-                        y: 180.0,
+                        x: 92.0,
+                        y: 156.0,
                         w: Some(460.0),
-                        h: Some(160.0),
+                        h: Some(150.0),
                         pinned: false,
                         parent_node_id: None,
                         view: None,
@@ -656,7 +656,7 @@ pub fn apply_three_stage_scaffold(
                         label: req.title.clone(),
                         style: EdgeRouteStyle::Straight,
                         waypoints: Vec::new(),
-                        y_offset: Some(140.0),
+                        y_offset: Some(200.0),
                         source_label: None,
                         target_label: None,
                         source_handle: None,
@@ -707,14 +707,14 @@ pub fn apply_three_stage_scaffold(
     }
 
     // ------------------------------------------------------------------------
-    // L2: 状态机图与物理 ER 表
+    // L2: 状态机图与 ER 实体关系模型
     // ------------------------------------------------------------------------
     if sel.l2 {
         let er_diag_ref = find_or_create_diagram_op(
             doc,
             DiagramKind::EntityRelationship,
             DiagramLevel::L2,
-            "L2 物理数据模型",
+            "L2 ER 实体关系模型",
             Some(domain_pkg_ref.clone()),
             None,
             None,
@@ -735,17 +735,17 @@ pub fn apply_three_stage_scaffold(
         );
 
         if target_reqs.is_empty() {
-            let tbl_ref = "$el_tbl_core".to_string();
+            let tbl_ref = "$el_er_core".to_string();
             ops.push(BatchOp::UpsertElement {
                 ref_id: Some(tbl_ref.clone()),
                 id: None,
-                kind: SemanticKind::Table,
-                name: "t_domain_record".to_string(),
-                logical_name: Some("领域主表".to_string()),
+                kind: SemanticKind::ErEntity,
+                name: "DomainRecord".to_string(),
+                logical_name: Some("核心领域实体".to_string()),
                 package_id: Some(domain_pkg_ref.clone()),
                 code: None,
                 stereotypes: Vec::new(),
-                description: "L2 初始物理表占位".to_string(),
+                description: "L2 初始 ER 实体占位".to_string(),
                 attributes: Vec::new(),
                 operations: Vec::new(),
                 columns: vec![ColumnDef {
@@ -771,7 +771,7 @@ pub fn apply_three_stage_scaffold(
                 custom_title: None,
                 custom_guard: None,
                 custom_else: None,
-                node_type: "table".to_string(),
+                node_type: "er_entity".to_string(),
                 x: 160.0,
                 y: 120.0,
                 w: Some(220.0),
@@ -818,23 +818,24 @@ pub fn apply_three_stage_scaffold(
             });
         } else {
             for (idx, req) in target_reqs.iter().enumerate() {
-                let existing_tbl = doc.elements.values().find(|el| {
-                    el.kind == SemanticKind::Table && el.requirement_ids.contains(&req.id)
+                let existing_er = doc.elements.values().find(|el| {
+                    matches!(el.kind, SemanticKind::ErEntity | SemanticKind::Table)
+                        && el.requirement_ids.contains(&req.id)
                 });
-                let tbl_ref = if let Some(t) = existing_tbl {
+                let tbl_ref = if let Some(t) = existing_er {
                     t.id.clone()
                 } else {
-                    let r = format!("$el_tbl_{idx}");
+                    let r = format!("$el_er_{idx}");
                     ops.push(BatchOp::UpsertElement {
                         ref_id: Some(r.clone()),
                         id: None,
-                        kind: SemanticKind::Table,
-                        name: format!("t_{}", req.code.to_ascii_lowercase().replace('-', "_")),
-                        logical_name: Some(format!("{} 数据表", req.title)),
+                        kind: SemanticKind::ErEntity,
+                        name: format!("Entity_{}", req.code.replace('-', "_")),
+                        logical_name: Some(format!("{} 实体", req.title)),
                         package_id: Some(domain_pkg_ref.clone()),
                         code: None,
                         stereotypes: Vec::new(),
-                        description: format!("{} 持久化表", req.code),
+                        description: format!("{} ER 实体", req.code),
                         attributes: Vec::new(),
                         operations: Vec::new(),
                         columns: vec![ColumnDef {
@@ -863,7 +864,7 @@ pub fn apply_three_stage_scaffold(
                         custom_title: None,
                         custom_guard: None,
                         custom_else: None,
-                        node_type: "table".to_string(),
+                        node_type: "er_entity".to_string(),
                         x: 120.0 + ((idx % 3) as f64) * 260.0,
                         y: 100.0 + ((idx / 3) as f64) * 180.0,
                         w: Some(220.0),
@@ -1040,8 +1041,8 @@ fn collect_l2_previews(
         out.push(ScaffoldActionPreview {
             stage: "L2".to_string(),
             action: "create_diagram".to_string(),
-            target: "L2 物理数据模型".to_string(),
-            detail: "新建物理 ER 图承载持久化表结构".to_string(),
+            target: "L2 ER 实体关系模型".to_string(),
+            detail: "新建 ER 图承载核心实体关系模型".to_string(),
         });
     }
     if !doc
@@ -1060,16 +1061,16 @@ fn collect_l2_previews(
         if sel.skip_unconfirmed && row.status != RequirementStatus::Confirmed {
             continue;
         }
-        let has_table = row
+        let has_er_entity = row
             .model_db_elements
             .iter()
-            .any(|e| e.kind == SemanticKind::Table);
-        if !has_table {
+            .any(|e| matches!(e.kind, SemanticKind::ErEntity | SemanticKind::Table));
+        if !has_er_entity {
             out.push(ScaffoldActionPreview {
                 stage: "L2".to_string(),
-                action: "create_table".to_string(),
-                target: format!("t_{}", row.code.to_ascii_lowercase().replace('-', "_")),
-                detail: format!("为 {} 生成物理 ER 表与主键约束", row.code),
+                action: "create_er_entity".to_string(),
+                target: format!("Entity_{}", row.code.replace('-', "_")),
+                detail: format!("为 {} 生成 ER 实体节点与主键定义", row.code),
             });
         }
     }

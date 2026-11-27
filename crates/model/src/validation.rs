@@ -6,7 +6,7 @@
 //! 3. 包层级无环、语义元素/关系与父子图引用完整性；
 //! 4. 视图投影（节点、嵌套父节点、边与关系）一致性。
 
-use crate::schema::{ProjectDocument, SCHEMA_VERSION};
+use crate::schema::{ProjectDocument, RelationKind, SCHEMA_VERSION};
 use std::collections::{HashMap, HashSet};
 
 /// 对 [`ProjectDocument`] 执行全量领域引用不变量校验。
@@ -229,6 +229,23 @@ pub fn validate_document_invariants(doc: &ProjectDocument) -> Result<(), Vec<Str
                 rel.id, rel.target_id
             ));
         }
+        if rel.source_id == rel.target_id {
+            match rel.kind {
+                RelationKind::ErSubtype => {
+                    errors.push(format!(
+                        "SemanticRelation `{}` 为 ER 子类型关系（er-subtype），禁止自环引用 `{}`",
+                        rel.id, rel.source_id
+                    ));
+                }
+                RelationKind::ErLink => {
+                    errors.push(format!(
+                        "SemanticRelation `{}` 为 ER 概念连线（er-link），禁止在同一元素 `{}` 自连",
+                        rel.id, rel.source_id
+                    ));
+                }
+                _ => {}
+            }
+        }
     }
 
     // 5. 图表层级与视图投影一致性
@@ -307,6 +324,23 @@ pub fn validate_document_invariants(doc: &ProjectDocument) -> Result<(), Vec<Str
                     "DiagramDocument `{}` 中边 `{}` 的 target_node_id `{}` 不在本图内",
                     diag.id, edge.id, edge.target_node_id
                 ));
+            }
+            if edge.source_node_id == edge.target_node_id {
+                match edge.kind {
+                    RelationKind::ErSubtype => {
+                        errors.push(format!(
+                            "DiagramDocument `{}` 中边 `{}` 为 ER 子类型关系（er-subtype），禁止同一节点 `{}` 自环",
+                            diag.id, edge.id, edge.source_node_id
+                        ));
+                    }
+                    RelationKind::ErLink => {
+                        errors.push(format!(
+                            "DiagramDocument `{}` 中边 `{}` 为 ER 概念连线（er-link），禁止在同一节点 `{}` 自连",
+                            diag.id, edge.id, edge.source_node_id
+                        ));
+                    }
+                    _ => {}
+                }
             }
         }
     }

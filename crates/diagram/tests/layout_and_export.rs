@@ -554,3 +554,245 @@ fn self_loop_layout_and_svg_export_with_handles() {
         "SVG 中应包含精确句柄锚点连线 {expected_pts}，实际 SVG:\n{svg}"
     );
 }
+
+#[test]
+fn conceptual_er_chen_layout_and_svg_export() {
+    let mut doc = ProjectDocument::new("p_cer", "ConceptualER", "");
+
+    let e_stu = SemanticElement::minimal("el_stu", SemanticKind::ErEntity, "Student");
+    let mut e_grd = SemanticElement::minimal("el_grd", SemanticKind::ErEntity, "Guardian");
+    e_grd.stereotypes = vec!["weak".into()];
+
+    let mut a_pk = SemanticElement::minimal("el_a_pk", SemanticKind::ErAttribute, "student_id");
+    a_pk.stereotypes = vec!["pk".into()];
+    let mut a_mv = SemanticElement::minimal("el_a_mv", SemanticKind::ErAttribute, "phones");
+    a_mv.stereotypes = vec!["multivalued".into()];
+    let mut a_drv = SemanticElement::minimal("el_a_drv", SemanticKind::ErAttribute, "age");
+    a_drv.stereotypes = vec!["derived".into()];
+
+    let mut r_dep = SemanticElement::minimal("el_r_dep", SemanticKind::ErRelationship, "DependsOn");
+    r_dep.stereotypes = vec!["identifying".into()];
+
+    for el in [e_stu, e_grd, a_pk, a_mv, a_drv, r_dep] {
+        doc.elements.insert(el.id.clone(), el);
+    }
+
+    let mut rel_total = SemanticRelation {
+        id: "rel_total".into(),
+        kind: RelationKind::ErLink,
+        name: "N".into(),
+        source_id: "el_r_dep".into(),
+        target_id: "el_grd".into(),
+        stereotype: Some("total".into()),
+        guard: None,
+        effect: None,
+        source_end: RelationEnd::default(),
+        target_end: RelationEnd::default(),
+    };
+    rel_total.stereotype = Some("total".into());
+    doc.relations.insert(rel_total.id.clone(), rel_total);
+
+    let mut d_cer = DiagramDocument::empty(
+        "d_cer",
+        DiagramKind::EntityRelationship,
+        "ChenER",
+        DiagramLevel::L1,
+    );
+    d_cer.er_display_mode = ErDisplayMode::Conceptual;
+    d_cer.nodes = vec![
+        NodePresentation::for_element("n_stu", "el_stu", "er_entity", 0.0, 0.0),
+        NodePresentation::for_element("n_apk", "el_a_pk", "er_attribute", 0.0, 0.0),
+        NodePresentation::for_element("n_amv", "el_a_mv", "er_attribute", 0.0, 0.0),
+        NodePresentation::for_element("n_adrv", "el_a_drv", "er_attribute", 0.0, 0.0),
+        NodePresentation::for_element("n_rdep", "el_r_dep", "er_relationship", 0.0, 0.0),
+        NodePresentation::for_element("n_grd", "el_grd", "er_entity", 0.0, 0.0),
+    ];
+    let mut e_total = make_edge("ed_tot", RelationKind::ErLink, "n_rdep", "n_grd", "N");
+    e_total.relation_id = Some("rel_total".into());
+    e_total.style = EdgeRouteStyle::Straight;
+    d_cer.edges = vec![
+        make_edge("ed_pk", RelationKind::ErLink, "n_stu", "n_apk", ""),
+        make_edge("ed_mv", RelationKind::ErLink, "n_stu", "n_amv", ""),
+        make_edge("ed_drv", RelationKind::ErLink, "n_stu", "n_adrv", ""),
+        make_edge("ed_1", RelationKind::ErLink, "n_stu", "n_rdep", "1"),
+        e_total,
+    ];
+    for e in &mut d_cer.edges {
+        e.style = EdgeRouteStyle::Straight;
+    }
+    doc.diagrams.insert("d_cer".into(), d_cer);
+
+    auto_layout_diagram(&mut doc, "d_cer", false).unwrap();
+    assert_no_node_overlap(&doc.diagrams["d_cer"].nodes);
+
+    let svg = export_svg(&doc, "d_cer").unwrap();
+    assert!(svg.contains("<ellipse"));
+    assert!(svg.contains("text-decoration=\"underline\""));
+    assert!(svg.contains("stroke-dasharray=\"5,3\""));
+    assert!(svg.contains("<polygon"));
+    // 弱实体双线外框与双菱形 + 全参与双实线（stroke-width="4.6"）
+    assert!(svg.contains("stroke-width=\"4.6\""));
+    assert!(svg.contains("Student"));
+    assert!(svg.contains("DependsOn"));
+
+    let mmd = export_mermaid(&doc, "d_cer").unwrap();
+    assert!(mmd.starts_with("erDiagram\n"));
+
+    // 验证 Flowchart 图种接入 Sugiyama 布局与 DfdAnchor 圆圈渲染
+    doc.elements.insert(
+        "anc".into(),
+        SemanticElement::minimal("anc", SemanticKind::DfdAnchor, "A1"),
+    );
+    doc.elements.insert(
+        "act".into(),
+        SemanticElement::minimal("act", SemanticKind::Action, "CheckStock"),
+    );
+    let mut d_fc =
+        DiagramDocument::empty("d_fc", DiagramKind::Flowchart, "Flow", DiagramLevel::L1);
+    d_fc.nodes = vec![
+        NodePresentation::for_element("na", "anc", "dfd_anchor", 0.0, 0.0),
+        NodePresentation::for_element("nb", "act", "action", 0.0, 0.0),
+    ];
+    d_fc.edges = vec![make_edge("ef1", RelationKind::ControlFlow, "na", "nb", "go")];
+    doc.diagrams.insert("d_fc".into(), d_fc);
+    auto_layout_diagram(&mut doc, "d_fc", false).unwrap();
+    assert_no_node_overlap(&doc.diagrams["d_fc"].nodes);
+    let fc_svg = export_svg(&doc, "d_fc").unwrap();
+    assert!(fc_svg.contains("<circle"));
+    assert!(fc_svg.contains("CheckStock"));
+}
+
+#[test]
+fn sequence_activation_bars_horizontal_edges_and_self_loop_svg() {
+    let mut doc = ProjectDocument::new("p_seq_act", "SeqActivation", "");
+    doc.elements
+        .insert("l1".into(), SemanticElement::minimal("l1", SemanticKind::Lifeline, "Gateway"));
+    doc.elements
+        .insert("l2".into(), SemanticElement::minimal("l2", SemanticKind::Lifeline, "OrderSvc"));
+    doc.elements
+        .insert("cf".into(), SemanticElement::minimal("cf", SemanticKind::CombinedFragment, "alt"));
+
+    let mut diag = DiagramDocument::empty("d_seq_a", DiagramKind::Sequence, "SeqAct", DiagramLevel::L1);
+    // 刻意构造较窄的初始 CombinedFragment，验证 layout_sequence 自动跨越多生命线不悬空窄框
+    let mut n_cf = NodePresentation::for_element("n_cf", "cf", "combined_fragment", 60.0, 140.0);
+    n_cf.w = 120.0;
+    n_cf.h = 100.0;
+    n_cf.custom_guard = Some("valid".into());
+
+    diag.nodes = vec![
+        NodePresentation::for_element("n1", "l1", "lifeline", 0.0, 0.0),
+        NodePresentation::for_element("n2", "l2", "lifeline", 0.0, 0.0),
+        n_cf,
+    ];
+    diag.edges = vec![
+        make_edge("m1", RelationKind::SyncMessage, "n1", "n2", "submit()"),
+        make_edge("m_self", RelationKind::SyncMessage, "n2", "n2", "validateToken()"),
+        make_edge("m2", RelationKind::ReturnMessage, "n2", "n1", "ok"),
+    ];
+    doc.diagrams.insert("d_seq_a".into(), diag);
+
+    auto_layout_diagram(&mut doc, "d_seq_a", false).unwrap();
+    let d = &doc.diagrams["d_seq_a"];
+    let ll1 = &d.nodes[0];
+    let ll2 = &d.nodes[1];
+    let cf = &d.nodes[2];
+    assert!(cf.x < ll1.x && cf.x + cf.w > ll2.x + ll2.w);
+
+    let svg = export_svg(&doc, "d_seq_a").unwrap();
+    // 验证标准 10px 宽 Activation 矩形框
+    assert!(svg.contains(r#"class="seq-activation""#));
+    assert!(svg.contains(r#"width="10.0""#));
+    assert!(svg.contains(r#"data-activation-lifeline="n1""#));
+    assert!(svg.contains(r#"data-activation-lifeline="n2""#));
+
+    // 验证 m1 严格水平连接激活条侧边（ll1 中心 + 5 到 ll2 中心 - 5）
+    let scx = ll1.x + ll1.w / 2.0;
+    let tcx = ll2.x + ll2.w / 2.0;
+    let y0 = d.edges[0].y_offset.unwrap();
+    let expected_m1 = format!(
+        "points=\"{:.1},{:.1} {:.1},{:.1}\"",
+        scx + 5.0,
+        y0,
+        tcx - 5.0,
+        y0
+    );
+    assert!(
+        svg.contains(&expected_m1),
+        "消息应水平连接 10px 激活条侧边 {expected_m1}，实际 SVG:\n{svg}"
+    );
+
+    // 验证自调用折线从激活条右侧边出发且包含向右对齐标签
+    let y_self = d.edges[1].y_offset.unwrap();
+    let expected_self_start = format!("M {:.1} {:.1}", tcx + 5.0, y_self);
+    assert!(
+        svg.contains(&expected_self_start),
+        "自调用折线应从激活条右侧边 {expected_self_start} 出发"
+    );
+    assert!(svg.contains("validateToken()"));
+    assert!(svg.contains(r#"text-anchor="start""#));
+}
+
+#[test]
+fn parallel_bidirectional_edges_normal_offset_no_overlap() {
+    let mut doc = ProjectDocument::new("p_par", "ParallelEdges", "");
+    doc.elements
+        .insert("p1".into(), SemanticElement::minimal("p1", SemanticKind::ExternalEntity, "买家端"));
+    doc.elements
+        .insert("p2".into(), SemanticElement::minimal("p2", SemanticKind::Process, "订单核心"));
+
+    let mut d_dfd = DiagramDocument::empty("d_par", DiagramKind::DataFlow, "BiDFD", DiagramLevel::L0);
+    d_dfd.nodes = vec![
+        NodePresentation::for_element("n1", "p1", "external_entity", 0.0, 0.0),
+        NodePresentation::for_element("n2", "p2", "process", 0.0, 0.0),
+    ];
+    let mut e_fwd = make_edge("e_fwd", RelationKind::DataFlow, "n1", "n2", "下单请求");
+    e_fwd.style = EdgeRouteStyle::Straight;
+    let mut e_rev = make_edge("e_rev", RelationKind::DataFlow, "n2", "n1", "订单回执");
+    e_rev.style = EdgeRouteStyle::Straight;
+    d_dfd.edges = vec![e_fwd, e_rev];
+    doc.diagrams.insert("d_par".into(), d_dfd);
+
+    auto_layout_diagram(&mut doc, "d_par", false).unwrap();
+    let d = &doc.diagrams["d_par"];
+    assert_eq!(d.edges[0].waypoints.len(), 4);
+    assert_eq!(d.edges[1].waypoints.len(), 4);
+    // 两条双向边的中段控制点必须向法向两侧错开（距离 > 20px）
+    let c0 = d.edges[0].waypoints[1];
+    let c1 = d.edges[1].waypoints[2];
+    let dist = ((c0.x - c1.x).powi(2) + (c0.y - c1.y).powi(2)).sqrt();
+    assert!(dist > 20.0, "平行双向边控制点应明显分离，实际距离={dist:.1}");
+
+    let svg = export_svg(&doc, "d_par").unwrap();
+    assert!(svg.contains("下单请求"));
+    assert!(svg.contains("订单回执"));
+    // 提取两条 <polyline points="..."> 并确认路径绝不相同
+    let polylines: Vec<&str> = svg
+        .lines()
+        .filter(|l| l.contains("<polyline points="))
+        .collect();
+    assert_eq!(polylines.len(), 2);
+    assert_ne!(polylines[0], polylines[1]);
+
+    // 提取两个 <text ...> 坐标确认标签绝不重叠
+    let label_lines: Vec<&str> = svg
+        .lines()
+        .filter(|l| l.contains("下单请求") || l.contains("订单回执"))
+        .collect();
+    assert_eq!(label_lines.len(), 2);
+    let extract_xy = |line: &str| -> (f64, f64) {
+        let x_start = line.find("x=\"").unwrap() + 3;
+        let x_end = line[x_start..].find('"').unwrap() + x_start;
+        let y_start = line.find("y=\"").unwrap() + 3;
+        let y_end = line[y_start..].find('"').unwrap() + y_start;
+        (
+            line[x_start..x_end].parse::<f64>().unwrap(),
+            line[y_start..y_end].parse::<f64>().unwrap(),
+        )
+    };
+    let (lx0, ly0) = extract_xy(label_lines[0]);
+    let (lx1, ly1) = extract_xy(label_lines[1]);
+    assert!(
+        ((lx0 - lx1).powi(2) + (ly0 - ly1).powi(2)).sqrt() > 16.0,
+        "两条平行边文字标签位置不应重叠: ({lx0}, {ly0}) vs ({lx1}, {ly1})"
+    );
+}

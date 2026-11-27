@@ -323,6 +323,9 @@ pub(crate) fn is_model_db_element(kind: SemanticKind) -> bool {
             | SemanticKind::ChoiceState
             | SemanticKind::Table
             | SemanticKind::ErDomain
+            | SemanticKind::ErEntity
+            | SemanticKind::ErAttribute
+            | SemanticKind::ErRelationship
     )
 }
 

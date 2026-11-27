@@ -86,15 +86,33 @@ pub fn export_svg(doc: &ProjectDocument, diagram_id: &str) -> Result<String, Str
         render_node_svg(&mut svg, diag, node, el);
     }
 
-    // Z-order 4: 关系连线与标签
+    // Z-order 3.5: 时序图 10px 标准 Activation 激活矩形框
     let node_map: BTreeMap<&str, &NodePresentation> =
         diag.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
-    for edge in &diag.edges {
+    let seq_activations = if diag.kind == DiagramKind::Sequence {
+        let acts = compute_sequence_activations(diag, &doc.elements);
+        render_sequence_activations_svg(&mut svg, &node_map, &acts);
+        acts
+    } else {
+        BTreeMap::new()
+    };
+
+    // Z-order 4: 关系连线与标签
+    let parallel_slots = compute_parallel_edge_slots(diag);
+    for (idx, edge) in diag.edges.iter().enumerate() {
         let rel = edge
             .relation_id
             .as_deref()
             .and_then(|id| doc.relations.get(id));
-        render_edge_svg(&mut svg, diag, edge, rel, &node_map);
+        render_edge_svg(
+            &mut svg,
+            diag,
+            edge,
+            rel,
+            &node_map,
+            &seq_activations,
+            parallel_slots[idx],
+        );
     }
 
     svg.push_str("</svg>\n");
@@ -131,7 +149,12 @@ fn compute_svg_viewbox(diag: &DiagramDocument) -> (f64, f64, f64, f64) {
             if let Some(node) = diag.nodes.iter().find(|n| n.id == e.source_node_id) {
                 min_x = min_x.min(node.x - 42.0);
                 min_y = min_y.min(node.y - 42.0);
-                max_x = max_x.max(node.x + node.w + 48.0);
+                let extra_right = if diag.kind == DiagramKind::Sequence {
+                    140.0
+                } else {
+                    48.0
+                };
+                max_x = max_x.max(node.x + node.w + extra_right);
                 max_y = max_y.max(node.y + node.h + 42.0);
             }
         }
@@ -371,6 +394,36 @@ fn render_node_svg(
         }
         Some(SemanticKind::Table | SemanticKind::ErDomain) => {
             render_er_table_svg(svg, diag.er_display_mode, node, el);
+        }
+        Some(SemanticKind::ErEntity) => {
+            if el.is_some_and(|e| !e.columns.is_empty())
+                && diag.er_display_mode != ErDisplayMode::Conceptual
+            {
+                render_er_table_svg(svg, diag.er_display_mode, node, el);
+            } else {
+                render_er_entity_svg(svg, diag.er_display_mode, node, el);
+            }
+        }
+        Some(SemanticKind::ErAttribute) => {
+            render_er_attribute_svg(svg, node, el);
+        }
+        Some(SemanticKind::ErRelationship) => {
+            render_er_relationship_svg(svg, node, el);
+        }
+        Some(SemanticKind::DfdAnchor) => {
+            let cx = node.x + node.w / 2.0;
+            let cy = node.y + node.h / 2.0;
+            let r = (node.w.min(node.h) / 2.0 - 2.0).max(12.0);
+            let _ = writeln!(
+                svg,
+                r##"    <circle cx="{cx:.1}" cy="{cy:.1}" r="{r:.1}" fill="#F0FDFA" stroke="#0F766E" stroke-width="1.8"/>"##
+            );
+            let _ = writeln!(
+                svg,
+                r##"    <text x="{cx:.1}" y="{:.1}" text-anchor="middle" font-size="11.5" font-weight="700" fill="#134E4A">{}</text>"##,
+                cy + 4.0,
+                escape_xml(node_display_title(el, node))
+            );
         }
         Some(SemanticKind::State) => {
             render_state_svg(svg, node, el);
@@ -717,7 +770,9 @@ fn render_er_table_svg(
     );
     let table_title = match el {
         Some(e) => match mode {
-            ErDisplayMode::Logical => e.logical_name.as_deref().unwrap_or(&e.name).to_string(),
+            ErDisplayMode::Conceptual | ErDisplayMode::Logical => {
+                e.logical_name.as_deref().unwrap_or(&e.name).to_string()
+            }
             ErDisplayMode::Physical => e.name.clone(),
             ErDisplayMode::Both => match &e.logical_name {
                 Some(ln) if !ln.trim().is_empty() && ln != &e.name => {
@@ -749,7 +804,9 @@ fn render_er_table_svg(
                 badge.push_str("FK");
             }
             let col_name = match mode {
-                ErDisplayMode::Logical => col.logical_name.as_deref().unwrap_or(&col.name),
+                ErDisplayMode::Conceptual | ErDisplayMode::Logical => {
+                    col.logical_name.as_deref().unwrap_or(&col.name)
+                }
                 ErDisplayMode::Physical => &col.name,
                 ErDisplayMode::Both => &col.name,
             };
@@ -773,6 +830,170 @@ fn render_er_table_svg(
             );
         }
     }
+}
+
+/// 检查语义元素的 stereotypes 中是否包含指定构造型（忽略大小写及 `«»`/`<<>>`）。
+fn has_stereotype(el: Option<&SemanticElement>, target: &str) -> bool {
+    let Some(element) = el else {
+        return false;
+    };
+    element.stereotypes.iter().any(|s| {
+        let cleaned = s
+            .trim()
+            .trim_matches(|c| matches!(c, '«' | '»' | '<' | '>'))
+            .trim();
+        cleaned.eq_ignore_ascii_case(target)
+    })
+}
+
+/// 检查语义关系的 stereotype 中是否包含指定修饰（忽略大小写及 `«»`/`<<>>`）。
+fn rel_has_stereotype(rel: Option<&SemanticRelation>, target: &str) -> bool {
+    let Some(r) = rel else {
+        return false;
+    };
+    r.stereotype.as_deref().is_some_and(|s| {
+        let cleaned = s
+            .trim()
+            .trim_matches(|c| matches!(c, '«' | '»' | '<' | '>'))
+            .trim();
+        cleaned.eq_ignore_ascii_case(target)
+    })
+}
+
+/// 绘制 Chen 氏概念 ER 实体矩形（`stereotypes` 含 `"weak"` 时绘制双线外框）。
+fn render_er_entity_svg(
+    svg: &mut String,
+    mode: ErDisplayMode,
+    node: &NodePresentation,
+    el: Option<&SemanticElement>,
+) {
+    let is_weak = has_stereotype(el, "weak");
+    let _ = writeln!(
+        svg,
+        r##"    <rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="3" fill="#FFFFFF" stroke="#1E293B" stroke-width="1.8"/>"##,
+        node.x, node.y, node.w, node.h
+    );
+    if is_weak {
+        let _ = writeln!(
+            svg,
+            r##"    <rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="2" fill="none" stroke="#1E293B" stroke-width="1.2"/>"##,
+            node.x + 4.0,
+            node.y + 4.0,
+            (node.w - 8.0).max(8.0),
+            (node.h - 8.0).max(8.0)
+        );
+    }
+    let title = match el {
+        Some(e) => match mode {
+            ErDisplayMode::Conceptual | ErDisplayMode::Logical => {
+                e.logical_name.as_deref().unwrap_or(&e.name).to_string()
+            }
+            ErDisplayMode::Physical => e.name.clone(),
+            ErDisplayMode::Both => match &e.logical_name {
+                Some(ln) if !ln.trim().is_empty() && ln != &e.name => {
+                    format!("{ln} ({})", e.name)
+                }
+                _ => e.name.clone(),
+            },
+        },
+        None => node_display_title(el, node).to_string(),
+    };
+    let _ = writeln!(
+        svg,
+        r##"    <text x="{:.1}" y="{:.1}" text-anchor="middle" font-size="13" font-weight="700" fill="#0F172A">{}</text>"##,
+        node.x + node.w / 2.0,
+        node.y + node.h / 2.0 + 4.5,
+        escape_xml(&title)
+    );
+}
+
+/// 绘制 Chen 氏概念 ER 椭圆属性：
+/// - `"pk"`：主码文字加下划线 `text-decoration="underline"`
+/// - `"multivalued"`：双同心椭圆
+/// - `"derived"`：虚线描边椭圆
+fn render_er_attribute_svg(
+    svg: &mut String,
+    node: &NodePresentation,
+    el: Option<&SemanticElement>,
+) {
+    let cx = node.x + node.w / 2.0;
+    let cy = node.y + node.h / 2.0;
+    let rx = (node.w / 2.0).max(16.0);
+    let ry = (node.h / 2.0).max(12.0);
+    let is_pk = has_stereotype(el, "pk");
+    let is_multivalued = has_stereotype(el, "multivalued");
+    let is_derived = has_stereotype(el, "derived");
+    let dash_attr = if is_derived {
+        r#" stroke-dasharray="5,3""#
+    } else {
+        ""
+    };
+    let _ = writeln!(
+        svg,
+        r##"    <ellipse cx="{cx:.1}" cy="{cy:.1}" rx="{rx:.1}" ry="{ry:.1}" fill="#FFFDF5" stroke="#334155" stroke-width="1.5"{dash_attr}/>"##
+    );
+    if is_multivalued {
+        let _ = writeln!(
+            svg,
+            r##"    <ellipse cx="{cx:.1}" cy="{cy:.1}" rx="{:.1}" ry="{:.1}" fill="none" stroke="#334155" stroke-width="1.2"{dash_attr}/>"##,
+            (rx - 4.5).max(8.0),
+            (ry - 4.5).max(6.0)
+        );
+    }
+    let text_deco = if is_pk {
+        r#" text-decoration="underline" font-weight="700""#
+    } else {
+        r#" font-weight="500""#
+    };
+    let title = el
+        .and_then(|e| e.logical_name.as_deref().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| node_display_title(el, node));
+    let _ = writeln!(
+        svg,
+        r##"    <text x="{cx:.1}" y="{:.1}" text-anchor="middle" font-size="11.5"{text_deco} fill="#1E293B">{}</text>"##,
+        cy + 4.0,
+        escape_xml(title)
+    );
+}
+
+/// 绘制 Chen 氏概念 ER 菱形联系（`stereotypes` 含 `"identifying"` 时绘制双菱形）。
+fn render_er_relationship_svg(
+    svg: &mut String,
+    node: &NodePresentation,
+    el: Option<&SemanticElement>,
+) {
+    let cx = node.x + node.w / 2.0;
+    let cy = node.y + node.h / 2.0;
+    let is_identifying = has_stereotype(el, "identifying");
+    let _ = writeln!(
+        svg,
+        r##"    <polygon points="{cx:.1},{:.1} {:.1},{cy:.1} {cx:.1},{:.1} {:.1},{cy:.1}" fill="#EFF6FF" stroke="#1D4ED8" stroke-width="1.6"/>"##,
+        node.y,
+        node.x + node.w,
+        node.y + node.h,
+        node.x
+    );
+    if is_identifying {
+        let inset_x = 6.0_f64.min(node.w * 0.16);
+        let inset_y = 5.0_f64.min(node.h * 0.16);
+        let _ = writeln!(
+            svg,
+            r##"    <polygon points="{cx:.1},{:.1} {:.1},{cy:.1} {cx:.1},{:.1} {:.1},{cy:.1}" fill="none" stroke="#1D4ED8" stroke-width="1.2"/>"##,
+            node.y + inset_y,
+            node.x + node.w - inset_x,
+            node.y + node.h - inset_y,
+            node.x + inset_x
+        );
+    }
+    let title = el
+        .and_then(|e| e.logical_name.as_deref().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| node_display_title(el, node));
+    let _ = writeln!(
+        svg,
+        r##"    <text x="{cx:.1}" y="{:.1}" text-anchor="middle" font-size="12" font-weight="600" fill="#1E3A8A">{}</text>"##,
+        cy + 4.0,
+        escape_xml(title)
+    );
 }
 
 fn render_class_like_svg(
@@ -1067,10 +1288,12 @@ fn build_self_loop_geometry(
     diag_kind: DiagramKind,
     src: &NodePresentation,
     edge: &EdgePresentation,
+    src_active: bool,
 ) -> (Vec<Point2D>, Point2D) {
     if diag_kind == DiagramKind::Sequence {
         let y = edge.y_offset.unwrap_or(120.0);
-        let sx = src.x + src.w / 2.0;
+        let scx = src.x + src.w / 2.0;
+        let sx = scx + if src_active { 5.0 } else { 0.0 };
         let pts = vec![
             Point2D { x: sx, y },
             Point2D { x: sx + 44.0, y },
@@ -1083,8 +1306,8 @@ fn build_self_loop_geometry(
         return (
             pts,
             Point2D {
-                x: sx + 22.0,
-                y: y - 6.0,
+                x: sx + 50.0,
+                y: y + 16.5,
             },
         );
     }
@@ -1264,12 +1487,183 @@ fn build_self_loop_geometry(
     (pts, label_pt)
 }
 
+/// 根据时序图消息的 `y_offset` 推算每条生命线上的激活区间列表 `[y_start, y_end]`。
+fn compute_sequence_activations<'a>(
+    diag: &'a DiagramDocument,
+    elements: &BTreeMap<String, SemanticElement>,
+) -> BTreeMap<&'a str, Vec<(f64, f64)>> {
+    let lifeline_ids: BTreeSet<&str> = diag
+        .nodes
+        .iter()
+        .filter(|n| {
+            let el = n.element_id.as_deref().and_then(|id| elements.get(id));
+            matches!(
+                resolve_node_kind(el, n),
+                Some(SemanticKind::Lifeline | SemanticKind::Actor)
+            )
+        })
+        .map(|n| n.id.as_str())
+        .collect();
+
+    let mut ordered_edges: Vec<(usize, &EdgePresentation, f64)> = diag
+        .edges
+        .iter()
+        .enumerate()
+        .map(|(idx, e)| (idx, e, e.y_offset.unwrap_or(120.0 + idx as f64 * 54.0)))
+        .collect();
+    ordered_edges.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+
+    let mut raw_intervals: BTreeMap<&str, Vec<(f64, f64)>> = BTreeMap::new();
+    let mut active_stacks: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
+    let mut last_y_map: BTreeMap<&str, f64> = BTreeMap::new();
+
+    for &(_, edge, y) in &ordered_edges {
+        let s = edge.source_node_id.as_str();
+        let t = edge.target_node_id.as_str();
+        if !lifeline_ids.contains(s) || !lifeline_ids.contains(t) {
+            continue;
+        }
+        last_y_map
+            .entry(s)
+            .and_modify(|v| *v = v.max(y))
+            .or_insert(y);
+        last_y_map
+            .entry(t)
+            .and_modify(|v| *v = v.max(y))
+            .or_insert(y);
+
+        if s == t {
+            // 自调用占用 [y, y + 26.0] 激活段
+            raw_intervals.entry(s).or_default().push((y, y + 26.0));
+            last_y_map
+                .entry(s)
+                .and_modify(|v| *v = v.max(y + 26.0))
+                .or_insert(y + 26.0);
+        } else if edge.kind == RelationKind::ReturnMessage {
+            if let Some(start_y) = active_stacks.get_mut(s).and_then(Vec::pop) {
+                raw_intervals
+                    .entry(s)
+                    .or_default()
+                    .push((start_y, y.max(start_y + 20.0)));
+            }
+            // 若调用方发出请求并等待此返回消息，确保调用方激活框延续到返回位置
+            if let Some(caller_start) = active_stacks.get_mut(t).and_then(Vec::pop) {
+                raw_intervals
+                    .entry(t)
+                    .or_default()
+                    .push((caller_start, y.max(caller_start + 20.0)));
+            }
+        } else {
+            // 同步/异步请求：调用方（若未激活）记录起点，被调用方进入激活状态
+            let caller_stack = active_stacks.entry(s).or_default();
+            if caller_stack.is_empty() {
+                caller_stack.push(y);
+            }
+            active_stacks.entry(t).or_default().push(y);
+        }
+    }
+
+    // 闭合尚未被 ReturnMessage 显式结束的激活帧
+    for (nid, stack) in active_stacks {
+        let end_y = last_y_map.get(nid).copied().unwrap_or(120.0) + 28.0;
+        for start_y in stack {
+            raw_intervals
+                .entry(nid)
+                .or_default()
+                .push((start_y, end_y.max(start_y + 28.0)));
+        }
+    }
+
+    // 合并同生命线上重叠或相邻的激活区间
+    let mut merged: BTreeMap<&str, Vec<(f64, f64)>> = BTreeMap::new();
+    for (nid, mut spans) in raw_intervals {
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+        let mut out: Vec<(f64, f64)> = Vec::new();
+        for (s, e) in spans {
+            if let Some(last) = out.last_mut() {
+                if s <= last.1 + 4.0 {
+                    last.1 = last.1.max(e);
+                    continue;
+                }
+            }
+            out.push((s, e));
+        }
+        merged.insert(nid, out);
+    }
+    merged
+}
+
+/// 绘制时序图标准 10px 宽 `Activation` 激活矩形框。
+fn render_sequence_activations_svg(
+    svg: &mut String,
+    node_map: &BTreeMap<&str, &NodePresentation>,
+    activations: &BTreeMap<&str, Vec<(f64, f64)>>,
+) {
+    for (nid, spans) in activations {
+        let Some(node) = node_map.get(nid) else {
+            continue;
+        };
+        let cx = node.x + node.w / 2.0;
+        let rect_x = cx - 5.0;
+        for &(y0, y1) in spans {
+            let h = (y1 - y0).max(16.0);
+            let _ = writeln!(
+                svg,
+                r##"  <rect class="seq-activation" data-activation-lifeline="{}" x="{rect_x:.1}" y="{y0:.1}" width="10.0" height="{h:.1}" rx="1.5" fill="#EEF2FF" stroke="#334155" stroke-width="1.4"/>"##,
+                escape_xml(nid)
+            );
+        }
+    }
+}
+
+/// 判断给定纵坐标 `y` 是否命中指定生命线的任一激活条区间。
+fn is_y_in_activation(
+    activations: &BTreeMap<&str, Vec<(f64, f64)>>,
+    node_id: &str,
+    y: f64,
+) -> bool {
+    activations.get(node_id).is_some_and(|spans| {
+        spans
+            .iter()
+            .any(|&(y0, y1)| y >= y0 - 1.5 && y <= y1 + 1.5)
+    })
+}
+
+/// 计算每条非时序图非自环边在同对无序节点 `{min_id, max_id}` 中的 `(slot, total)`。
+fn compute_parallel_edge_slots(diag: &DiagramDocument) -> Vec<(usize, usize)> {
+    let mut slots = vec![(0, 1); diag.edges.len()];
+    if diag.kind == DiagramKind::Sequence {
+        return slots;
+    }
+    let mut pair_groups: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
+    for (idx, edge) in diag.edges.iter().enumerate() {
+        if edge.source_node_id == edge.target_node_id {
+            continue;
+        }
+        let key = if edge.source_node_id <= edge.target_node_id {
+            (edge.source_node_id.clone(), edge.target_node_id.clone())
+        } else {
+            (edge.target_node_id.clone(), edge.source_node_id.clone())
+        };
+        pair_groups.entry(key).or_default().push(idx);
+    }
+    for indices in pair_groups.values() {
+        let total = indices.len();
+        for (slot, &edge_idx) in indices.iter().enumerate() {
+            slots[edge_idx] = (slot, total);
+        }
+    }
+    slots
+}
+
 fn render_edge_svg(
     svg: &mut String,
     diag: &DiagramDocument,
     edge: &EdgePresentation,
     rel: Option<&SemanticRelation>,
     node_map: &BTreeMap<&str, &NodePresentation>,
+    seq_activations: &BTreeMap<&str, Vec<(f64, f64)>>,
+    parallel_slot: (usize, usize),
 ) {
     let (Some(src), Some(tgt)) = (
         node_map.get(edge.source_node_id.as_str()),
@@ -1278,10 +1672,38 @@ fn render_edge_svg(
         return;
     };
 
+    let (slot, total) = parallel_slot;
     let is_self_loop = src.id == tgt.id;
-    let (points, custom_label_pt) = if is_self_loop {
-        let (pts, lbl_pt) = build_self_loop_geometry(diag.kind, src, edge);
-        (pts, Some(lbl_pt))
+    let (points, custom_label_pt, label_anchor_start) = if is_self_loop {
+        let y = edge.y_offset.unwrap_or(120.0);
+        let src_active =
+            diag.kind == DiagramKind::Sequence && is_y_in_activation(seq_activations, &src.id, y);
+        let (pts, lbl_pt) = build_self_loop_geometry(diag.kind, src, edge, src_active);
+        (pts, Some(lbl_pt), diag.kind == DiagramKind::Sequence)
+    } else if diag.kind == DiagramKind::Sequence {
+        let y = edge
+            .y_offset
+            .unwrap_or_else(|| edge.waypoints.first().map(|p| p.y).unwrap_or(120.0));
+        let scx = src.x + src.w / 2.0;
+        let tcx = tgt.x + tgt.w / 2.0;
+        let src_active = is_y_in_activation(seq_activations, &src.id, y);
+        let tgt_active = is_y_in_activation(seq_activations, &tgt.id, y);
+        let going_right = tcx >= scx;
+        let sx = if src_active {
+            scx + if going_right { 5.0 } else { -5.0 }
+        } else {
+            scx
+        };
+        let tx = if tgt_active {
+            tcx + if going_right { -5.0 } else { 5.0 }
+        } else {
+            tcx
+        };
+        (
+            vec![Point2D { x: sx, y }, Point2D { x: tx, y }],
+            None,
+            false,
+        )
     } else if edge.waypoints.len() >= 2 {
         let mut pts = edge.waypoints.clone();
         if let Some((sp, _)) = edge
@@ -1300,25 +1722,48 @@ fn render_edge_svg(
                 *last = ep;
             }
         }
-        (pts, None)
-    } else if diag.kind == DiagramKind::Sequence {
-        let y = edge.y_offset.unwrap_or(120.0);
-        let sx = edge
+        (pts, None, false)
+    } else if total > 1 {
+        // 未经自动布局的平行非自环边：沿规范节点对中心连线单位法向量错开
+        let scx = src.x + src.w / 2.0;
+        let scy = src.y + src.h / 2.0;
+        let tcx = tgt.x + tgt.w / 2.0;
+        let tcy = tgt.y + tgt.h / 2.0;
+        let (c0x, c0y, c1x, c1y) = if src.id <= tgt.id {
+            (scx, scy, tcx, tcy)
+        } else {
+            (tcx, tcy, scx, scy)
+        };
+        let vx = c1x - c0x;
+        let vy = c1y - c0y;
+        let len = (vx * vx + vy * vy).sqrt();
+        let (nx, ny) = if len > 1e-6 {
+            (-vy / len, vx / len)
+        } else {
+            (0.0, 1.0)
+        };
+        let offset = (slot as f64 - (total as f64 - 1.0) / 2.0) * 24.0;
+        let c1 = Point2D {
+            x: scx + (tcx - scx) * 0.28 + nx * offset,
+            y: scy + (tcy - scy) * 0.28 + ny * offset,
+        };
+        let c2 = Point2D {
+            x: scx + (tcx - scx) * 0.72 + nx * offset,
+            y: scy + (tcy - scy) * 0.72 + ny * offset,
+        };
+        let start = edge
             .source_handle
             .as_deref()
             .and_then(|h| resolve_handle_anchor(src, h))
-            .map(|(p, _)| p.x)
-            .unwrap_or(src.x + src.w / 2.0);
-        let tx = edge
+            .map(|(p, _)| p)
+            .unwrap_or_else(|| clip_ray_to_rect(scx, scy, c1.x, c1.y, src));
+        let end = edge
             .target_handle
             .as_deref()
             .and_then(|h| resolve_handle_anchor(tgt, h))
-            .map(|(p, _)| p.x)
-            .unwrap_or(tgt.x + tgt.w / 2.0);
-        (
-            vec![Point2D { x: sx, y }, Point2D { x: tx, y }],
-            None,
-        )
+            .map(|(p, _)| p)
+            .unwrap_or_else(|| clip_ray_to_rect(tcx, tcy, c2.x, c2.y, tgt));
+        (vec![start, c1, c2, end], None, false)
     } else {
         let scx = src.x + src.w / 2.0;
         let scy = src.y + src.h / 2.0;
@@ -1344,7 +1789,7 @@ fn render_edge_svg(
         let end = tgt_anchor
             .map(|(p, _)| p)
             .unwrap_or_else(|| clip_ray_to_rect(tcx, tcy, p_src_hint.x, p_src_hint.y, tgt));
-        (vec![start, end], None)
+        (vec![start, end], None, false)
     };
 
     let is_dashed = matches!(
@@ -1367,6 +1812,9 @@ fn render_edge_svg(
         ""
     };
 
+    let is_total_er_link =
+        edge.kind == RelationKind::ErLink && rel_has_stereotype(rel, "total");
+
     let (marker_start, marker_end) = edge_svg_markers(edge.kind, rel);
     let ms_attr = marker_start
         .map(|m| format!(r#" marker-start="url(#{m})""#))
@@ -1388,28 +1836,51 @@ fn render_edge_svg(
             .map(|p| format!("{:.1},{:.1}", p.x, p.y))
             .collect::<Vec<_>>()
             .join(" ");
-        let _ = writeln!(
-            svg,
-            r##"    <polyline points="{pts_attr}" fill="none" stroke="#334155" stroke-width="1.5"{dash_attr}{ms_attr}{me_attr}/>"##
-        );
+        if is_total_er_link {
+            // 全参与关系绘制双实线（底层宽线 + 中心底色镂空线）
+            let _ = writeln!(
+                svg,
+                r##"    <polyline points="{pts_attr}" fill="none" stroke="#334155" stroke-width="4.6"/>"##
+            );
+            let _ = writeln!(
+                svg,
+                r##"    <polyline points="{pts_attr}" fill="none" stroke="#FAFBFD" stroke-width="1.8"/>"##
+            );
+        } else {
+            let _ = writeln!(
+                svg,
+                r##"    <polyline points="{pts_attr}" fill="none" stroke="#334155" stroke-width="1.5"{dash_attr}{ms_attr}{me_attr}/>"##
+            );
+        }
     }
 
     let full_label = compose_edge_label(edge, rel);
     if !full_label.is_empty() {
         let (label_x, label_y) = if let Some(lp) = custom_label_pt {
             (lp.x, lp.y)
+        } else if total > 1 {
+            // 平行边标签沿路径总长按槽位比例交错分布，确保绝对不重叠
+            let ratio = if total == 2 {
+                if slot == 0 { 0.36 } else { 0.64 }
+            } else {
+                0.24 + 0.52 * (slot as f64 / (total - 1) as f64)
+            };
+            let pt = polyline_point_at_ratio(&points, ratio);
+            let y_shift = if slot % 2 == 0 { -8.0 } else { 13.0 };
+            (pt.x, pt.y + y_shift)
         } else {
             let mid = polyline_midpoint(&points);
             let ly = if diag.kind == DiagramKind::Sequence {
-                mid.y - 8.0
+                mid.y - 7.0
             } else {
                 mid.y - 6.0
             };
             (mid.x, ly)
         };
+        let anchor = if label_anchor_start { "start" } else { "middle" };
         let _ = writeln!(
             svg,
-            r##"    <text x="{label_x:.1}" y="{label_y:.1}" text-anchor="middle" font-size="11" fill="#1E293B" paint-order="stroke" stroke="#FAFBFD" stroke-width="3">{}</text>"##,
+            r##"    <text x="{label_x:.1}" y="{label_y:.1}" text-anchor="{anchor}" font-size="11" fill="#1E293B" paint-order="stroke" stroke="#FAFBFD" stroke-width="3">{}</text>"##,
             escape_xml(&full_label)
         );
     }
@@ -1483,6 +1954,44 @@ fn polyline_midpoint(pts: &[Point2D]) -> Point2D {
     }
 }
 
+fn polyline_point_at_ratio(pts: &[Point2D], ratio: f64) -> Point2D {
+    if pts.is_empty() {
+        return Point2D { x: 0.0, y: 0.0 };
+    }
+    if pts.len() == 1 {
+        return pts[0];
+    }
+    let mut seg_lens = Vec::with_capacity(pts.len() - 1);
+    let mut total_len = 0.0;
+    for w in pts.windows(2) {
+        let len = ((w[1].x - w[0].x).powi(2) + (w[1].y - w[0].y).powi(2)).sqrt();
+        seg_lens.push(len);
+        total_len += len;
+    }
+    if total_len < 1e-6 {
+        return polyline_midpoint(pts);
+    }
+    let target = total_len * ratio.clamp(0.0, 1.0);
+    let mut acc = 0.0;
+    for (idx, &len) in seg_lens.iter().enumerate() {
+        if acc + len >= target || idx + 1 == seg_lens.len() {
+            let t = if len > 1e-6 {
+                ((target - acc) / len).clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            let a = pts[idx];
+            let b = pts[idx + 1];
+            return Point2D {
+                x: a.x + (b.x - a.x) * t,
+                y: a.y + (b.y - a.y) * t,
+            };
+        }
+        acc += len;
+    }
+    polyline_midpoint(pts)
+}
+
 fn er_marker_name(card: ErCardinality) -> &'static str {
     match card {
         ErCardinality::One => "crows-one",
@@ -1497,7 +2006,7 @@ fn edge_svg_markers(
     rel: Option<&SemanticRelation>,
 ) -> (Option<&'static str>, Option<&'static str>) {
     match kind {
-        RelationKind::Generalization | RelationKind::Realization => {
+        RelationKind::Generalization | RelationKind::Realization | RelationKind::ErSubtype => {
             (None, Some("arrow-hollow-triangle"))
         }
         RelationKind::Composition => (Some("diamond-filled"), None),
@@ -1534,7 +2043,18 @@ fn edge_svg_markers(
                 .or(Some("crows-zero-many"));
             (start, end)
         }
-        RelationKind::NoteLink => (None, None),
+        RelationKind::ErManyToMany => {
+            let start = rel
+                .and_then(|r| r.source_end.cardinality)
+                .map(er_marker_name)
+                .or(Some("crows-zero-many"));
+            let end = rel
+                .and_then(|r| r.target_end.cardinality)
+                .map(er_marker_name)
+                .or(Some("crows-zero-many"));
+            (start, end)
+        }
+        RelationKind::ErLink | RelationKind::NoteLink => (None, None),
     }
 }
 
@@ -1547,6 +2067,14 @@ fn compose_edge_label(edge: &EdgePresentation, rel: Option<&SemanticRelation>) -
         RelationKind::Satisfy => parts.push("<<satisfy>>".to_string()),
         RelationKind::Verify => parts.push("<<verify>>".to_string()),
         RelationKind::Trace => parts.push("<<trace>>".to_string()),
+        RelationKind::ErLink => {
+            if let Some(st) = rel.and_then(|r| r.stereotype.as_deref()) {
+                let cleaned = st.trim();
+                if !cleaned.is_empty() && !cleaned.eq_ignore_ascii_case("total") {
+                    parts.push(format!("<<{cleaned}>>"));
+                }
+            }
+        }
         _ => {
             if let Some(st) = rel.and_then(|r| r.stereotype.as_deref()) {
                 if !st.trim().is_empty() {
@@ -1874,6 +2402,13 @@ fn export_mermaid_er(doc: &ProjectDocument, diag: &DiagramDocument) -> String {
 
     for node in &diag.nodes {
         let el = node.element_id.as_deref().and_then(|id| doc.elements.get(id));
+        let kind = resolve_node_kind(el, node);
+        if matches!(
+            kind,
+            Some(SemanticKind::ErAttribute | SemanticKind::ErRelationship)
+        ) {
+            continue;
+        }
         let title = node_display_title(el, node);
         let eid = mermaid_ident(title);
         id_map.insert(node.id.as_str(), eid.clone());

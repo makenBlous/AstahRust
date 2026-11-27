@@ -96,6 +96,10 @@ pub(crate) fn resolve_node_kind(
         "data_store" | "datastore" => Some(SemanticKind::DataStore),
         "table" | "entity" => Some(SemanticKind::Table),
         "er_domain" | "domain" => Some(SemanticKind::ErDomain),
+        "er_entity" => Some(SemanticKind::ErEntity),
+        "er_attribute" | "attribute" => Some(SemanticKind::ErAttribute),
+        "er_relationship" | "relationship" => Some(SemanticKind::ErRelationship),
+        "dfd_anchor" | "anchor" => Some(SemanticKind::DfdAnchor),
         "requirement" => Some(SemanticKind::Requirement),
         "test_case" | "testcase" => Some(SemanticKind::TestCase),
         "mind_topic" | "topic" => Some(SemanticKind::MindTopic),
@@ -214,48 +218,20 @@ pub fn estimate_node_size(
         }
         Some(SemanticKind::UseCase) => ((title_w + 52.0).clamp(136.0, 280.0), 64.0),
         Some(SemanticKind::Table | SemanticKind::ErDomain) => {
-            let Some(element) = el else {
-                return ((title_w + 40.0).clamp(180.0, 320.0), 84.0);
-            };
-            let header_text_w = match element.logical_name.as_deref() {
-                Some(ln) if !ln.trim().is_empty() && ln != element.name => {
-                    estimate_text_width(&format!("{} ({ln})", element.name), 8.2)
-                }
-                _ => title_w,
-            };
-            let mut max_line_w = header_text_w;
-            for col in &element.columns {
-                let mut line = String::new();
-                if col.pk {
-                    line.push_str("PK ");
-                }
-                if col.fk {
-                    line.push_str("FK ");
-                }
-                line.push_str(&col.name);
-                if let Some(ln) = &col.logical_name {
-                    if !ln.trim().is_empty() {
-                        line.push_str(&format!(" / {ln}"));
-                    }
-                }
-                line.push_str(&format!(": {}", col.data_type));
-                if col.not_null {
-                    line.push_str(" NN");
-                }
-                if col.unique {
-                    line.push_str(" UQ");
-                }
-                max_line_w = max_line_w.max(estimate_text_width(&line, 7.4));
-            }
-            let w = (max_line_w + 40.0).clamp(184.0, 440.0);
-            let rows = element.columns.len().max(1) as f64;
-            let header_h = if element.stereotypes.is_empty() {
-                36.0
+            estimate_table_node_size(el, title_w)
+        }
+        Some(SemanticKind::ErEntity) => {
+            if el.is_some_and(|e| !e.columns.is_empty()) {
+                estimate_table_node_size(el, title_w)
             } else {
-                50.0
-            };
-            let h = (header_h + rows * 22.0 + 14.0).max(76.0);
-            (w, h)
+                ((title_w + 48.0).clamp(132.0, 280.0), 56.0)
+            }
+        }
+        Some(SemanticKind::ErAttribute) => ((title_w + 56.0).clamp(108.0, 240.0), 46.0),
+        Some(SemanticKind::ErRelationship) => ((title_w + 88.0).clamp(128.0, 260.0), 76.0),
+        Some(SemanticKind::DfdAnchor) => {
+            let side = (title_w + 20.0).clamp(40.0, 72.0);
+            (side, side)
         }
         Some(
             SemanticKind::Class
@@ -453,6 +429,52 @@ pub fn estimate_node_size(
     }
 }
 
+/// 估算表格式节点（`Table` / `ErDomain` / 带列 `ErEntity`）的确定性宽高。
+fn estimate_table_node_size(el: Option<&SemanticElement>, title_w: f64) -> (f64, f64) {
+    let Some(element) = el else {
+        return ((title_w + 40.0).clamp(180.0, 320.0), 84.0);
+    };
+    let header_text_w = match element.logical_name.as_deref() {
+        Some(ln) if !ln.trim().is_empty() && ln != element.name => {
+            estimate_text_width(&format!("{} ({ln})", element.name), 8.2)
+        }
+        _ => title_w,
+    };
+    let mut max_line_w = header_text_w;
+    for col in &element.columns {
+        let mut line = String::new();
+        if col.pk {
+            line.push_str("PK ");
+        }
+        if col.fk {
+            line.push_str("FK ");
+        }
+        line.push_str(&col.name);
+        if let Some(ln) = &col.logical_name {
+            if !ln.trim().is_empty() {
+                line.push_str(&format!(" / {ln}"));
+            }
+        }
+        line.push_str(&format!(": {}", col.data_type));
+        if col.not_null {
+            line.push_str(" NN");
+        }
+        if col.unique {
+            line.push_str(" UQ");
+        }
+        max_line_w = max_line_w.max(estimate_text_width(&line, 7.4));
+    }
+    let w = (max_line_w + 40.0).clamp(184.0, 440.0);
+    let rows = element.columns.len().max(1) as f64;
+    let header_h = if element.stereotypes.is_empty() {
+        36.0
+    } else {
+        50.0
+    };
+    let h = (header_h + rows * 22.0 + 14.0).max(76.0);
+    (w, h)
+}
+
 /// 按图种对指定图表执行确定性自动布局。
 ///
 /// 当 `preserve_pinned == true` 时，严格保留 `node.pinned == true` 节点的原 `(x, y)` 坐标不变，
@@ -501,7 +523,8 @@ pub fn auto_layout_diagram(
         | DiagramKind::EntityRelationship
         | DiagramKind::Communication
         | DiagramKind::Timing
-        | DiagramKind::Matrix => layout_sugiyama(diag, elements, preserve_pinned),
+        | DiagramKind::Matrix
+        | DiagramKind::Flowchart => layout_sugiyama(diag, elements, preserve_pinned),
     }
 
     Ok(())
@@ -647,42 +670,100 @@ fn layout_sequence(
         let frag_count = fragment_indices.len();
         let msg_span_top = SEQ_MSG_START_Y - 28.0;
         let msg_span_bottom = (max_msg_y + 34.0).max(msg_span_top + 110.0);
+        let slice_h = ((msg_span_bottom - msg_span_top) / frag_count as f64).max(110.0);
 
         for (f_rank, &frag_idx) in fragment_indices.iter().enumerate() {
             let frag_id = diag.nodes[frag_idx].id.clone();
             let prev_x = diag.nodes[frag_idx].x;
+            let prev_y = diag.nodes[frag_idx].y;
             let prev_w = diag.nodes[frag_idx].w;
+            let prev_h = diag.nodes[frag_idx].h;
             let is_pinned = preserve_pinned && diag.nodes[frag_idx].pinned;
+            let frag_y = msg_span_top + f_rank as f64 * (slice_h + 14.0);
 
-            // 若已有节点将此片段设为父节点，优先包裹其子生命线；否则检查原有水平区间覆盖或全覆盖
-            let mut covered_xs: Vec<(f64, f64)> = lifeline_indices
+            // 1) 若已有节点将此片段设为父节点，优先包裹其子生命线
+            let mut covered_ids: BTreeSet<String> = lifeline_indices
                 .iter()
                 .filter_map(|&li| {
                     let ll = &diag.nodes[li];
-                    if ll.parent_node_id.as_deref() == Some(frag_id.as_str()) {
-                        Some((ll.x, ll.x + ll.w))
-                    } else {
-                        None
-                    }
+                    (ll.parent_node_id.as_deref() == Some(frag_id.as_str())).then(|| ll.id.clone())
                 })
                 .collect();
 
-            if covered_xs.is_empty() && prev_w > 0.0 && prev_x > 0.0 {
-                covered_xs = lifeline_indices
-                    .iter()
-                    .filter_map(|&li| {
+            // 2) 未显式指定子生命线时：结合原水平重叠与落在片段垂直区间附近的消息相关生命线，
+            //    避免 alt/opt 框悬空窄过单条生命线
+            if covered_ids.is_empty() {
+                let y_lo = if prev_h > 0.0 && prev_y > 0.0 {
+                    prev_y.min(frag_y) - 24.0
+                } else {
+                    frag_y - 24.0
+                };
+                let y_hi = if prev_h > 0.0 && prev_y > 0.0 {
+                    (prev_y + prev_h).max(frag_y + slice_h) + 24.0
+                } else {
+                    frag_y + slice_h + 24.0
+                };
+
+                for edge in &diag.edges {
+                    let ey = edge.y_offset.unwrap_or(SEQ_MSG_START_Y);
+                    if ey >= y_lo && ey <= y_hi && edge.source_node_id != edge.target_node_id {
+                        if lifeline_indices
+                            .iter()
+                            .any(|&li| diag.nodes[li].id == edge.source_node_id)
+                        {
+                            covered_ids.insert(edge.source_node_id.clone());
+                        }
+                        if lifeline_indices
+                            .iter()
+                            .any(|&li| diag.nodes[li].id == edge.target_node_id)
+                        {
+                            covered_ids.insert(edge.target_node_id.clone());
+                        }
+                    }
+                }
+
+                if prev_w > 0.0 && prev_x > 0.0 {
+                    for &li in &lifeline_indices {
                         let ll = &diag.nodes[li];
                         let cx = ll.x + ll.w / 2.0;
                         if cx >= prev_x && cx <= prev_x + prev_w {
-                            Some((ll.x, ll.x + ll.w))
-                        } else {
-                            None
+                            covered_ids.insert(ll.id.clone());
                         }
-                    })
-                    .collect();
+                    }
+                }
+
+                // 若仍仅命中 0 或 1 根生命线且存在多根生命线，扩展至全部跨生命线消息或全部生命线
+                if covered_ids.len() < 2 && lifeline_indices.len() >= 2 {
+                    for edge in &diag.edges {
+                        if edge.source_node_id != edge.target_node_id {
+                            if lifeline_indices
+                                .iter()
+                                .any(|&li| diag.nodes[li].id == edge.source_node_id)
+                            {
+                                covered_ids.insert(edge.source_node_id.clone());
+                            }
+                            if lifeline_indices
+                                .iter()
+                                .any(|&li| diag.nodes[li].id == edge.target_node_id)
+                            {
+                                covered_ids.insert(edge.target_node_id.clone());
+                            }
+                        }
+                    }
+                }
             }
 
-            let (left_x, right_x) = if covered_xs.is_empty() {
+            let covered_xs: Vec<(f64, f64)> = lifeline_indices
+                .iter()
+                .filter_map(|&li| {
+                    let ll = &diag.nodes[li];
+                    covered_ids.contains(&ll.id).then_some((ll.x, ll.x + ll.w))
+                })
+                .collect();
+
+            let (left_x, right_x) = if covered_xs.len() < 2 && lifeline_indices.len() >= 2 {
+                (min_ll_x - 24.0, max_ll_right + 24.0)
+            } else if covered_xs.is_empty() {
                 (min_ll_x - 24.0, max_ll_right + 24.0)
             } else {
                 let l = covered_xs.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
@@ -692,9 +773,6 @@ fn layout_sequence(
                     .fold(f64::NEG_INFINITY, f64::max);
                 (l - 24.0, r + 24.0)
             };
-
-            let slice_h = ((msg_span_bottom - msg_span_top) / frag_count as f64).max(110.0);
-            let frag_y = msg_span_top + f_rank as f64 * (slice_h + 14.0);
 
             let frag = &mut diag.nodes[frag_idx];
             if !is_pinned {
@@ -914,7 +992,9 @@ fn layout_sugiyama(
                 continue;
             }
             let (from, to) = match edge.kind {
-                RelationKind::Generalization | RelationKind::Realization => (v, u),
+                RelationKind::Generalization
+                | RelationKind::Realization
+                | RelationKind::ErSubtype => (v, u),
                 _ => (u, v),
             };
             if !raw_edges.contains(&(from, to)) {
@@ -1313,8 +1393,10 @@ fn update_container_bounds(
     }
 }
 
-/// 为正交连线（`EdgeRouteStyle::Orthogonal`）的非自环边生成清晰折线控制点，
-/// 对同对节点之间的平行多边分配独立通道偏移以防重叠。
+/// 为非时序图连线生成清晰路径控制点：
+/// - `Orthogonal` 非自环边生成避让不贴边的正交折线；
+/// - `Straight` 多边（同无序节点对 `{min_id, max_id}` 数量 > 1 且尚未指定用户手绘多折点）
+///   沿中心连线单位法向量偏移生成 2 个微偏控制点，保证多边与标签不重叠。
 fn route_orthogonal_edges(diag: &mut DiagramDocument) {
     let node_rects: BTreeMap<String, Rect> = diag
         .nodes
@@ -1350,10 +1432,6 @@ fn route_orthogonal_edges(diag: &mut DiagramDocument) {
     }
 
     for (idx, edge) in diag.edges.iter_mut().enumerate() {
-        if edge.style == EdgeRouteStyle::Straight {
-            edge.waypoints.clear();
-            continue;
-        }
         if edge.source_node_id == edge.target_node_id {
             // 自环边跳过正交多边通道分配并清理残留路径，由 SVG 导出器按节点新位置与锚点绘制自环
             edge.waypoints.clear();
@@ -1367,7 +1445,25 @@ fn route_orthogonal_edges(diag: &mut DiagramDocument) {
         };
 
         let (slot, total) = parallel_slot[idx];
-        let offset = (slot as f64 - (total as f64 - 1.0) / 2.0) * 18.0;
+        let offset = (slot as f64 - (total as f64 - 1.0) / 2.0) * 24.0;
+
+        if edge.style == EdgeRouteStyle::Straight {
+            if total <= 1 {
+                if edge.waypoints.len() <= 2 {
+                    edge.waypoints.clear();
+                }
+            } else if edge.waypoints.len() <= 2 {
+                // 尚未指定用户手绘多折点时，沿规范无向对中心连线单位法向量生成 2 个微偏控制点
+                edge.waypoints = compute_parallel_straight_waypoints(
+                    &edge.source_node_id,
+                    &edge.target_node_id,
+                    src_r,
+                    tgt_r,
+                    offset,
+                );
+            }
+            continue;
+        }
 
         edge.waypoints = compute_orthogonal_waypoints(
             edge,
@@ -1376,6 +1472,71 @@ fn route_orthogonal_edges(diag: &mut DiagramDocument) {
             offset,
             &all_rects,
         );
+    }
+}
+
+/// 基于规范无向节点对 `{min_id, max_id}` 的单位法向量，为直线平行边生成 `[起点, 控制点1, 控制点2, 终点]`。
+fn compute_parallel_straight_waypoints(
+    src_id: &str,
+    tgt_id: &str,
+    src: Rect,
+    tgt: Rect,
+    offset: f64,
+) -> Vec<Point2D> {
+    let scx = src.0 + src.2 / 2.0;
+    let scy = src.1 + src.3 / 2.0;
+    let tcx = tgt.0 + tgt.2 / 2.0;
+    let tcy = tgt.1 + tgt.3 / 2.0;
+
+    let (c0x, c0y, c1x, c1y) = if src_id <= tgt_id {
+        (scx, scy, tcx, tcy)
+    } else {
+        (tcx, tcy, scx, scy)
+    };
+    let vx = c1x - c0x;
+    let vy = c1y - c0y;
+    let len = (vx * vx + vy * vy).sqrt();
+    let (nx, ny) = if len > 1e-6 {
+        (-vy / len, vx / len)
+    } else {
+        (0.0, 1.0)
+    };
+
+    let c1 = Point2D {
+        x: scx + (tcx - scx) * 0.28 + nx * offset,
+        y: scy + (tcy - scy) * 0.28 + ny * offset,
+    };
+    let c2 = Point2D {
+        x: scx + (tcx - scx) * 0.72 + nx * offset,
+        y: scy + (tcy - scy) * 0.72 + ny * offset,
+    };
+    let p_start = clip_ray_to_rect_coords(scx, scy, c1.x, c1.y, src);
+    let p_end = clip_ray_to_rect_coords(tcx, tcy, c2.x, c2.y, tgt);
+    vec![p_start, c1, c2, p_end]
+}
+
+fn clip_ray_to_rect_coords(cx: f64, cy: f64, tx: f64, ty: f64, r: Rect) -> Point2D {
+    let dx = tx - cx;
+    let dy = ty - cy;
+    if dx.abs() < 1e-6 && dy.abs() < 1e-6 {
+        return Point2D { x: cx, y: cy };
+    }
+    let hw = (r.2 / 2.0).max(1.0);
+    let hh = (r.3 / 2.0).max(1.0);
+    let scale_x = if dx.abs() > 1e-6 {
+        hw / dx.abs()
+    } else {
+        f64::INFINITY
+    };
+    let scale_y = if dy.abs() > 1e-6 {
+        hh / dy.abs()
+    } else {
+        f64::INFINITY
+    };
+    let t = scale_x.min(scale_y);
+    Point2D {
+        x: cx + dx * t,
+        y: cy + dy * t,
     }
 }
 

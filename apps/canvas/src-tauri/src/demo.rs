@@ -1,7 +1,7 @@
 //! 内置中文演示项目构建器。
 //!
 //! 提供 3 套相互独立的 `schema_version = 2` 开箱演示项目：
-//! 1. `order-center`（电商订单系统）：包含 6 张分层图表、5 段复合原文、9 条需求（含 `Assumption` 规则与 OOAD 缺口）、孤儿用例，用于全功能闭环演示；
+//! 1. `order-center`（电商订单系统）：包含 6 张分层图表（含升级后的 Chen 概念 ER 图）、5 段复合原文、9 条需求（含 `Assumption` 规则与 OOAD 缺口）、孤儿用例，用于全功能闭环演示；
 //! 2. `smart-academic`（智慧教务系统）：包含 3 张核心图（用例 / 选课类 / 时序）、4 段原文与词典，展示独立多项目切换；
 //! 3. `after-sales`（售后服务系统）：初始 0 张图与 0 元素，含 4 段原文与 6 条已拆解需求，用于演示「从 0 一键生成 L0➔L1➔L2 建模草图」。
 
@@ -650,6 +650,89 @@ fn build_order_center_demo() -> ProjectDocument {
         },
     ];
 
+    // L1 Chen 氏概念 ER 模型元素（实体 - 属性 - 联系）
+    let mut el_cer_buyer = SemanticElement::minimal("el-oc-cer-buyer", SemanticKind::ErEntity, "Buyer");
+    el_cer_buyer.logical_name = Some("买家".to_string());
+    el_cer_buyer.package_id = Some("pkg-oc-04-persistence".to_string());
+    el_cer_buyer.requirement_ids = vec!["req-oc-01".to_string()];
+
+    let mut el_cer_order = SemanticElement::minimal("el-oc-cer-order", SemanticKind::ErEntity, "OrderEntity");
+    el_cer_order.logical_name = Some("订单".to_string());
+    el_cer_order.package_id = Some("pkg-oc-04-persistence".to_string());
+    el_cer_order.requirement_ids = vec!["req-oc-01".to_string(), "req-oc-06".to_string()];
+
+    let mut el_cer_item = SemanticElement::minimal("el-oc-cer-item", SemanticKind::ErEntity, "OrderItemEntity");
+    el_cer_item.logical_name = Some("订单明细".to_string());
+    el_cer_item.package_id = Some("pkg-oc-04-persistence".to_string());
+    el_cer_item.stereotypes = vec!["weak".to_string()];
+    el_cer_item.requirement_ids = vec!["req-oc-01".to_string()];
+
+    let mut el_cer_coupon = SemanticElement::minimal("el-oc-cer-coupon", SemanticKind::ErEntity, "CouponEntity");
+    el_cer_coupon.logical_name = Some("优惠券".to_string());
+    el_cer_coupon.package_id = Some("pkg-oc-04-persistence".to_string());
+    el_cer_coupon.requirement_ids = vec!["req-oc-04".to_string()];
+
+    let mut el_cer_attr_uid = SemanticElement::minimal("el-oc-cer-attr-uid", SemanticKind::ErAttribute, "buyer_id");
+    el_cer_attr_uid.logical_name = Some("买家ID".to_string());
+    el_cer_attr_uid.package_id = Some("pkg-oc-04-persistence".to_string());
+    el_cer_attr_uid.stereotypes = vec!["pk".to_string()];
+    el_cer_attr_uid.requirement_ids = vec!["req-oc-01".to_string()];
+
+    let mut el_cer_attr_uname = SemanticElement::minimal("el-oc-cer-attr-uname", SemanticKind::ErAttribute, "nickname");
+    el_cer_attr_uname.logical_name = Some("买家昵称".to_string());
+    el_cer_attr_uname.package_id = Some("pkg-oc-04-persistence".to_string());
+    el_cer_attr_uname.requirement_ids = vec!["req-oc-01".to_string()];
+
+    let mut el_cer_attr_ono = SemanticElement::minimal("el-oc-cer-attr-ono", SemanticKind::ErAttribute, "order_no");
+    el_cer_attr_ono.logical_name = Some("订单号".to_string());
+    el_cer_attr_ono.package_id = Some("pkg-oc-04-persistence".to_string());
+    el_cer_attr_ono.stereotypes = vec!["pk".to_string()];
+    el_cer_attr_ono.requirement_ids = vec!["req-oc-01".to_string()];
+
+    let mut el_cer_attr_amt = SemanticElement::minimal("el-oc-cer-attr-amt", SemanticKind::ErAttribute, "payable_amount");
+    el_cer_attr_amt.logical_name = Some("实付总额".to_string());
+    el_cer_attr_amt.package_id = Some("pkg-oc-04-persistence".to_string());
+    el_cer_attr_amt.stereotypes = vec!["derived".to_string()];
+    el_cer_attr_amt.requirement_ids = vec!["req-oc-01".to_string()];
+
+    let mut el_cer_attr_time = SemanticElement::minimal("el-oc-cer-attr-time", SemanticKind::ErAttribute, "created_at");
+    el_cer_attr_time.logical_name = Some("下单时间".to_string());
+    el_cer_attr_time.package_id = Some("pkg-oc-04-persistence".to_string());
+    el_cer_attr_time.requirement_ids = vec!["req-oc-01".to_string()];
+
+    let mut el_cer_attr_ino = SemanticElement::minimal("el-oc-cer-attr-ino", SemanticKind::ErAttribute, "line_no");
+    el_cer_attr_ino.logical_name = Some("明细序号".to_string());
+    el_cer_attr_ino.package_id = Some("pkg-oc-04-persistence".to_string());
+    el_cer_attr_ino.stereotypes = vec!["pk".to_string()];
+    el_cer_attr_ino.requirement_ids = vec!["req-oc-01".to_string()];
+
+    let mut el_cer_attr_qty = SemanticElement::minimal("el-oc-cer-attr-qty", SemanticKind::ErAttribute, "quantity");
+    el_cer_attr_qty.logical_name = Some("购买数量".to_string());
+    el_cer_attr_qty.package_id = Some("pkg-oc-04-persistence".to_string());
+    el_cer_attr_qty.requirement_ids = vec!["req-oc-01".to_string()];
+
+    let mut el_cer_attr_cno = SemanticElement::minimal("el-oc-cer-attr-cno", SemanticKind::ErAttribute, "coupon_code");
+    el_cer_attr_cno.logical_name = Some("优惠券码".to_string());
+    el_cer_attr_cno.package_id = Some("pkg-oc-04-persistence".to_string());
+    el_cer_attr_cno.stereotypes = vec!["pk".to_string()];
+    el_cer_attr_cno.requirement_ids = vec!["req-oc-04".to_string()];
+
+    let mut el_cer_rel_places = SemanticElement::minimal("el-oc-cer-rel-places", SemanticKind::ErRelationship, "Places");
+    el_cer_rel_places.logical_name = Some("下单".to_string());
+    el_cer_rel_places.package_id = Some("pkg-oc-04-persistence".to_string());
+    el_cer_rel_places.requirement_ids = vec!["req-oc-01".to_string()];
+
+    let mut el_cer_rel_contains = SemanticElement::minimal("el-oc-cer-rel-contains", SemanticKind::ErRelationship, "Contains");
+    el_cer_rel_contains.logical_name = Some("包含".to_string());
+    el_cer_rel_contains.package_id = Some("pkg-oc-04-persistence".to_string());
+    el_cer_rel_contains.stereotypes = vec!["identifying".to_string()];
+    el_cer_rel_contains.requirement_ids = vec!["req-oc-01".to_string()];
+
+    let mut el_cer_rel_uses = SemanticElement::minimal("el-oc-cer-rel-uses", SemanticKind::ErRelationship, "Uses");
+    el_cer_rel_uses.logical_name = Some("核销".to_string());
+    el_cer_rel_uses.package_id = Some("pkg-oc-04-persistence".to_string());
+    el_cer_rel_uses.requirement_ids = vec!["req-oc-04".to_string()];
+
     for el in [
         el_actor_buyer,
         el_actor_seller,
@@ -679,6 +762,21 @@ fn build_order_center_demo() -> ProjectDocument {
         el_tbl_order,
         el_tbl_item,
         el_tbl_coupon_usage,
+        el_cer_buyer,
+        el_cer_order,
+        el_cer_item,
+        el_cer_coupon,
+        el_cer_attr_uid,
+        el_cer_attr_uname,
+        el_cer_attr_ono,
+        el_cer_attr_amt,
+        el_cer_attr_time,
+        el_cer_attr_ino,
+        el_cer_attr_qty,
+        el_cer_attr_cno,
+        el_cer_rel_places,
+        el_cer_rel_contains,
+        el_cer_rel_uses,
     ] {
         doc.elements.insert(el.id.clone(), el);
     }
@@ -746,6 +844,25 @@ fn build_order_center_demo() -> ProjectDocument {
         // ER 关系
         rel_er_item,
         rel_er_coupon,
+        // Chen 概念 ER 连线
+        make_rel("rel-oc-cer-1", RelationKind::ErLink, "", "el-oc-cer-buyer", "el-oc-cer-attr-uid"),
+        make_rel("rel-oc-cer-2", RelationKind::ErLink, "", "el-oc-cer-buyer", "el-oc-cer-attr-uname"),
+        make_rel("rel-oc-cer-3", RelationKind::ErLink, "", "el-oc-cer-order", "el-oc-cer-attr-ono"),
+        make_rel("rel-oc-cer-4", RelationKind::ErLink, "", "el-oc-cer-order", "el-oc-cer-attr-amt"),
+        make_rel("rel-oc-cer-5", RelationKind::ErLink, "", "el-oc-cer-order", "el-oc-cer-attr-time"),
+        make_rel("rel-oc-cer-6", RelationKind::ErLink, "", "el-oc-cer-item", "el-oc-cer-attr-ino"),
+        make_rel("rel-oc-cer-7", RelationKind::ErLink, "", "el-oc-cer-item", "el-oc-cer-attr-qty"),
+        make_rel("rel-oc-cer-8", RelationKind::ErLink, "", "el-oc-cer-coupon", "el-oc-cer-attr-cno"),
+        make_rel("rel-oc-cer-9", RelationKind::ErLink, "1", "el-oc-cer-buyer", "el-oc-cer-rel-places"),
+        make_rel("rel-oc-cer-10", RelationKind::ErLink, "N", "el-oc-cer-rel-places", "el-oc-cer-order"),
+        make_rel("rel-oc-cer-11", RelationKind::ErLink, "1", "el-oc-cer-order", "el-oc-cer-rel-contains"),
+        {
+            let mut r = make_rel("rel-oc-cer-12", RelationKind::ErLink, "N", "el-oc-cer-rel-contains", "el-oc-cer-item");
+            r.stereotype = Some("total".to_string());
+            r
+        },
+        make_rel("rel-oc-cer-13", RelationKind::ErLink, "M", "el-oc-cer-order", "el-oc-cer-rel-uses"),
+        make_rel("rel-oc-cer-14", RelationKind::ErLink, "N", "el-oc-cer-rel-uses", "el-oc-cer-coupon"),
     ] {
         doc.relations.insert(rel.id.clone(), rel);
     }
@@ -1106,7 +1223,9 @@ fn build_order_center_demo() -> ProjectDocument {
     diag_seq_l1.owner_element_id = Some("el-oc-uc-submit".to_string());
     diag_seq_l1.parent_diagram_id = Some("diag-oc-uc-l0".to_string());
     let mut nd_seq_alt =
-        NodePresentation::for_element("nd-oc-seq-alt", "el-oc-seq-alt", "combined-fragment", 100.0, 180.0);
+        NodePresentation::for_element("nd-oc-seq-alt", "el-oc-seq-alt", "combined-fragment", 56.0, 152.0);
+    nd_seq_alt.w = 790.0;
+    nd_seq_alt.h = 170.0;
     nd_seq_alt.custom_title = Some("alt".to_string());
     nd_seq_alt.custom_guard = Some("[库存充足]".to_string());
     nd_seq_alt.custom_else = Some("[库存不足抛出异常]".to_string());
@@ -1120,11 +1239,11 @@ fn build_order_center_demo() -> ProjectDocument {
     let mut ed_seq_1 = make_edge("ed-oc-seq-1", Some("rel-oc-seq-1"), RelationKind::SyncMessage, "nd-oc-seq-gw", "nd-oc-seq-svc", "placeOrder(buyerId)");
     ed_seq_1.y_offset = Some(120.0);
     let mut ed_seq_2 = make_edge("ed-oc-seq-2", Some("rel-oc-seq-2"), RelationKind::SyncMessage, "nd-oc-seq-svc", "nd-oc-seq-inv", "reserveStock(items)");
-    ed_seq_2.y_offset = Some(176.0);
+    ed_seq_2.y_offset = Some(180.0);
     let mut ed_seq_3 = make_edge("ed-oc-seq-3", Some("rel-oc-seq-3"), RelationKind::SyncMessage, "nd-oc-seq-svc", "nd-oc-seq-ord", "submit()");
-    ed_seq_3.y_offset = Some(232.0);
+    ed_seq_3.y_offset = Some(240.0);
     let mut ed_seq_4 = make_edge("ed-oc-seq-4", Some("rel-oc-seq-4"), RelationKind::ReturnMessage, "nd-oc-seq-svc", "nd-oc-seq-gw", "orderNo");
-    ed_seq_4.y_offset = Some(288.0);
+    ed_seq_4.y_offset = Some(300.0);
     diag_seq_l1.edges = vec![ed_seq_1, ed_seq_2, ed_seq_3, ed_seq_4];
 
     // 7.5 L1 核心领域类图
@@ -1153,24 +1272,51 @@ fn build_order_center_demo() -> ProjectDocument {
         make_edge("ed-oc-cls-6", Some("rel-oc-cls-dep-status"), RelationKind::Dependency, "nd-oc-cls-ord", "nd-oc-cls-sts", "状态"),
     ];
 
-    // 7.6 L1 物理 ER 图
+    // 7.6 L1 Chen 氏概念 ER 实体关系模型（用户打开即可直观看到“实体—属性—联系”，同时语义库保留 t_order 等逻辑/物理表）
     let mut diag_er_l1 = DiagramDocument::empty(
         "diag-oc-er-l1",
         DiagramKind::EntityRelationship,
-        "L1 订单物理 ER 模型",
+        "L1 订单实体关系模型 (概念 ER)",
         DiagramLevel::L1,
     );
     diag_er_l1.owner_package_id = Some("pkg-oc-04-persistence".to_string());
-    diag_er_l1.er_display_mode = ErDisplayMode::Both;
+    diag_er_l1.er_display_mode = ErDisplayMode::Conceptual;
     diag_er_l1.nodes = vec![
-        NodePresentation::for_element("nd-oc-er-ord", "el-oc-tbl-order", "table", 100.0, 120.0),
-        NodePresentation::for_element("nd-oc-er-itm", "el-oc-tbl-item", "table", 420.0, 80.0),
-        NodePresentation::for_element("nd-oc-er-cpn", "el-oc-tbl-coupon-usage", "table", 420.0, 280.0),
+        NodePresentation::for_element("nd-oc-cer-buyer", "el-oc-cer-buyer", "er_entity", 80.0, 80.0),
+        NodePresentation::for_element("nd-oc-cer-a-uid", "el-oc-cer-attr-uid", "er_attribute", 60.0, 180.0),
+        NodePresentation::for_element("nd-oc-cer-a-unm", "el-oc-cer-attr-uname", "er_attribute", 200.0, 180.0),
+        NodePresentation::for_element("nd-oc-cer-r-plc", "el-oc-cer-rel-places", "er_relationship", 340.0, 180.0),
+        NodePresentation::for_element("nd-oc-cer-order", "el-oc-cer-order", "er_entity", 280.0, 300.0),
+        NodePresentation::for_element("nd-oc-cer-a-ono", "el-oc-cer-attr-ono", "er_attribute", 80.0, 410.0),
+        NodePresentation::for_element("nd-oc-cer-a-amt", "el-oc-cer-attr-amt", "er_attribute", 220.0, 410.0),
+        NodePresentation::for_element("nd-oc-cer-a-tim", "el-oc-cer-attr-time", "er_attribute", 360.0, 410.0),
+        NodePresentation::for_element("nd-oc-cer-r-cnt", "el-oc-cer-rel-contains", "er_relationship", 520.0, 410.0),
+        NodePresentation::for_element("nd-oc-cer-r-use", "el-oc-cer-rel-uses", "er_relationship", 700.0, 410.0),
+        NodePresentation::for_element("nd-oc-cer-item", "el-oc-cer-item", "er_entity", 520.0, 540.0),
+        NodePresentation::for_element("nd-oc-cer-coupon", "el-oc-cer-coupon", "er_entity", 720.0, 540.0),
+        NodePresentation::for_element("nd-oc-cer-a-ino", "el-oc-cer-attr-ino", "er_attribute", 440.0, 650.0),
+        NodePresentation::for_element("nd-oc-cer-a-qty", "el-oc-cer-attr-qty", "er_attribute", 580.0, 650.0),
+        NodePresentation::for_element("nd-oc-cer-a-cno", "el-oc-cer-attr-cno", "er_attribute", 720.0, 650.0),
     ];
     diag_er_l1.edges = vec![
-        make_edge("ed-oc-er-1", Some("rel-oc-er-item"), RelationKind::ErIdentifying, "nd-oc-er-itm", "nd-oc-er-ord", "order_id"),
-        make_edge("ed-oc-er-2", Some("rel-oc-er-coupon"), RelationKind::ErNonIdentifying, "nd-oc-er-cpn", "nd-oc-er-ord", "order_id"),
+        make_edge("ed-oc-cer-1", Some("rel-oc-cer-1"), RelationKind::ErLink, "nd-oc-cer-buyer", "nd-oc-cer-a-uid", ""),
+        make_edge("ed-oc-cer-2", Some("rel-oc-cer-2"), RelationKind::ErLink, "nd-oc-cer-buyer", "nd-oc-cer-a-unm", ""),
+        make_edge("ed-oc-cer-3", Some("rel-oc-cer-3"), RelationKind::ErLink, "nd-oc-cer-order", "nd-oc-cer-a-ono", ""),
+        make_edge("ed-oc-cer-4", Some("rel-oc-cer-4"), RelationKind::ErLink, "nd-oc-cer-order", "nd-oc-cer-a-amt", ""),
+        make_edge("ed-oc-cer-5", Some("rel-oc-cer-5"), RelationKind::ErLink, "nd-oc-cer-order", "nd-oc-cer-a-tim", ""),
+        make_edge("ed-oc-cer-6", Some("rel-oc-cer-6"), RelationKind::ErLink, "nd-oc-cer-item", "nd-oc-cer-a-ino", ""),
+        make_edge("ed-oc-cer-7", Some("rel-oc-cer-7"), RelationKind::ErLink, "nd-oc-cer-item", "nd-oc-cer-a-qty", ""),
+        make_edge("ed-oc-cer-8", Some("rel-oc-cer-8"), RelationKind::ErLink, "nd-oc-cer-coupon", "nd-oc-cer-a-cno", ""),
+        make_edge("ed-oc-cer-9", Some("rel-oc-cer-9"), RelationKind::ErLink, "nd-oc-cer-buyer", "nd-oc-cer-r-plc", "1"),
+        make_edge("ed-oc-cer-10", Some("rel-oc-cer-10"), RelationKind::ErLink, "nd-oc-cer-r-plc", "nd-oc-cer-order", "N"),
+        make_edge("ed-oc-cer-11", Some("rel-oc-cer-11"), RelationKind::ErLink, "nd-oc-cer-order", "nd-oc-cer-r-cnt", "1"),
+        make_edge("ed-oc-cer-12", Some("rel-oc-cer-12"), RelationKind::ErLink, "nd-oc-cer-r-cnt", "nd-oc-cer-item", "N"),
+        make_edge("ed-oc-cer-13", Some("rel-oc-cer-13"), RelationKind::ErLink, "nd-oc-cer-order", "nd-oc-cer-r-use", "M"),
+        make_edge("ed-oc-cer-14", Some("rel-oc-cer-14"), RelationKind::ErLink, "nd-oc-cer-r-use", "nd-oc-cer-coupon", "N"),
     ];
+    for e in &mut diag_er_l1.edges {
+        e.style = EdgeRouteStyle::Straight;
+    }
 
     let diag_ids = vec![
         diag_dfd_l0.id.clone(),

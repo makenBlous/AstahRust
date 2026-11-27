@@ -342,8 +342,12 @@ pub enum SemanticKind {
     Process,
     ExternalEntity,
     DataStore,
+    DfdAnchor,
     Table,
     ErDomain,
+    ErEntity,
+    ErAttribute,
+    ErRelationship,
     // 需求、脑图与标注
     Requirement,
     TestCase,
@@ -507,6 +511,9 @@ pub enum RelationKind {
     DataFlow,
     ErIdentifying,
     ErNonIdentifying,
+    ErLink,
+    ErManyToMany,
+    ErSubtype,
     Derive,
     Satisfy,
     Verify,
@@ -562,7 +569,7 @@ pub struct SemanticRelation {
 // 5.3 视图层：DiagramDocument、NodePresentation、EdgePresentation
 // ============================================================================
 
-/// 支持的全部 15 种软件工程图表类型。
+/// 支持的全部 16 种软件工程图表类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DiagramKind {
@@ -581,11 +588,12 @@ pub enum DiagramKind {
     EntityRelationship,
     Timing,
     Matrix,
+    Flowchart,
 }
 
 impl DiagramKind {
-    /// 全部 15 种图表类型枚举列表（顺序固定）。
-    pub const ALL: [DiagramKind; 15] = [
+    /// 全部 16 种图表类型枚举列表（顺序固定）。
+    pub const ALL: [DiagramKind; 16] = [
         Self::Class,
         Self::UseCase,
         Self::Sequence,
@@ -601,6 +609,7 @@ impl DiagramKind {
         Self::EntityRelationship,
         Self::Timing,
         Self::Matrix,
+        Self::Flowchart,
     ];
 
     /// 返回标准 kebab-case 字符串标签。
@@ -621,6 +630,7 @@ impl DiagramKind {
             Self::EntityRelationship => "entity-relationship",
             Self::Timing => "timing",
             Self::Matrix => "matrix",
+            Self::Flowchart => "flowchart",
         }
     }
 
@@ -643,6 +653,7 @@ impl DiagramKind {
             "entity-relationship" | "entityrelationship" | "er" => Some(Self::EntityRelationship),
             "timing" => Some(Self::Timing),
             "matrix" => Some(Self::Matrix),
+            "flowchart" | "flow-chart" => Some(Self::Flowchart),
             _ => None,
         }
     }
@@ -663,10 +674,11 @@ pub enum DiagramLevel {
     L2,
 }
 
-/// ER 图显示模式（逻辑视图 / 物理视图 / 双视图）。
+/// ER 图显示模式（概念视图 / 逻辑视图 / 物理视图 / 双视图）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ErDisplayMode {
+    Conceptual,
     #[default]
     Logical,
     Physical,

@@ -810,3 +810,169 @@ fn edge_handles_persistence_reconnect_null_clear_and_relation_sync() {
     assert_eq!(rel3.source_id, el_c_id);
     assert_eq!(rel3.target_id, el_c_id);
 }
+
+#[test]
+fn conceptual_er_traceability_and_scaffold_sequence_bounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let proj_path = dir.path().join("cer_trace.json");
+    create_project(&proj_path, "ConceptualTrace", "").unwrap();
+
+    apply_batch(
+        &proj_path,
+        JournalActor::Agent,
+        "bind conceptual ER elements to confirmed requirement",
+        vec![
+            BatchOp::UpsertRequirement {
+                ref_id: Some("$r1".into()),
+                id: None,
+                code: "FR-ER-01".into(),
+                category: RequirementCategory::Functional,
+                priority: RequirementPriority::P0,
+                status: RequirementStatus::Confirmed,
+                title: "订单实体建模".into(),
+                description: "完成订单概念实体建模".into(),
+                probe_dimension: None,
+                gap_note: None,
+                source_clause_ids: vec![],
+                acceptance_criteria: vec![],
+                ooad: OoadExtraction::default(),
+                stakeholder: None,
+            },
+            BatchOp::UpsertElement {
+                ref_id: Some("$uc".into()),
+                id: None,
+                kind: SemanticKind::UseCase,
+                name: "订单管理".into(),
+                logical_name: None,
+                package_id: None,
+                code: None,
+                stereotypes: vec![],
+                description: "".into(),
+                attributes: vec![],
+                operations: vec![],
+                columns: vec![],
+                enum_literals: vec![],
+                state_behaviors: None,
+                requirement_ids: vec!["$r1".into()],
+                agent_added: true,
+            },
+            BatchOp::UpsertElement {
+                ref_id: Some("$er_ent".into()),
+                id: None,
+                kind: SemanticKind::ErEntity,
+                name: "OrderEntity".into(),
+                logical_name: Some("订单".into()),
+                package_id: None,
+                code: None,
+                stereotypes: vec![],
+                description: "".into(),
+                attributes: vec![],
+                operations: vec![],
+                columns: vec![],
+                enum_literals: vec![],
+                state_behaviors: None,
+                requirement_ids: vec!["$r1".into()],
+                agent_added: true,
+            },
+            BatchOp::UpsertElement {
+                ref_id: Some("$er_attr".into()),
+                id: None,
+                kind: SemanticKind::ErAttribute,
+                name: "order_no".into(),
+                logical_name: Some("订单号".into()),
+                package_id: None,
+                code: None,
+                stereotypes: vec!["pk".into()],
+                description: "".into(),
+                attributes: vec![],
+                operations: vec![],
+                columns: vec![],
+                enum_literals: vec![],
+                state_behaviors: None,
+                requirement_ids: vec!["$r1".into()],
+                agent_added: true,
+            },
+            BatchOp::UpsertElement {
+                ref_id: Some("$er_rel".into()),
+                id: None,
+                kind: SemanticKind::ErRelationship,
+                name: "Places".into(),
+                logical_name: Some("下单".into()),
+                package_id: None,
+                code: None,
+                stereotypes: vec![],
+                description: "".into(),
+                attributes: vec![],
+                operations: vec![],
+                columns: vec![],
+                enum_literals: vec![],
+                state_behaviors: None,
+                requirement_ids: vec!["$r1".into()],
+                agent_added: true,
+            },
+            BatchOp::CreateDiagram {
+                ref_id: Some("$d_er".into()),
+                id: None,
+                kind: DiagramKind::EntityRelationship,
+                name: "ER 概念模型".into(),
+                level: DiagramLevel::L1,
+                owner_package_id: None,
+                owner_element_id: None,
+                parent_diagram_id: None,
+                agent_added: true,
+            },
+            BatchOp::AddNodePresentation {
+                ref_id: None,
+                id: None,
+                diagram_id: "$d_er".into(),
+                element_id: Some("$er_ent".into()),
+                custom_title: None,
+                custom_guard: None,
+                custom_else: None,
+                node_type: "er_entity".into(),
+                x: 80.0,
+                y: 80.0,
+                w: None,
+                h: None,
+                pinned: false,
+                parent_node_id: None,
+                view: None,
+            },
+        ],
+    )
+    .unwrap();
+
+    let mut doc = load_project(&proj_path).unwrap();
+    let report = compute_traceability(&doc);
+    assert_eq!(report.rows[0].model_db_elements.len(), 3);
+    assert_eq!(report.rows[0].conclusion, TraceabilityConclusion::FullLoop);
+
+    // 验证脚手架生成的 L1 时序图 CombinedFragment 包裹两根生命线且 L2 使用 ErEntity 与正名
+    let sel = ScaffoldSelection::all();
+    apply_three_stage_scaffold(&mut doc, &sel, JournalActor::Agent).unwrap();
+    let seq_diag = doc
+        .diagrams
+        .values()
+        .find(|d| d.kind == DiagramKind::Sequence)
+        .expect("should create sequence diagram");
+    let cf = seq_diag
+        .nodes
+        .iter()
+        .find(|n| n.node_type == "combined-fragment")
+        .expect("should have CombinedFragment");
+    assert_eq!(cf.x, 92.0);
+    assert_eq!(cf.w, 460.0);
+
+    let mut blank = ProjectDocument::new("p_er_scaf", "ErScaf", "");
+    apply_three_stage_scaffold(&mut blank, &sel, JournalActor::Agent).unwrap();
+    let er_diag = blank
+        .diagrams
+        .values()
+        .find(|d| d.kind == DiagramKind::EntityRelationship)
+        .expect("should create ER diagram");
+    assert_eq!(er_diag.name, "L2 ER 实体关系模型");
+    assert!(blank
+        .elements
+        .values()
+        .any(|e| e.kind == SemanticKind::ErEntity));
+}
