@@ -1,31 +1,47 @@
 /**
  * 左侧边栏（256px）：
  * - 上区（模型导航器：`模型树 | 图层级 | 追溯`）：
- *   置顶 `00_需求工程` 6 项专业分层树、多级 `PackageNode`（含 `×N` 投影计数与 `⊞M` 子图角标）、
- *   支持从左树拖拽需求到画布节点快速绑定；
+ *   置顶 `00_需求工程` 6 项专业分层树、多级 `PackageNode`（含包直属图表、跨图投影计数 `×N`、
+ *   下挂子图角标 `⊞M`、元素拖拽入画布）、完整 Astah 风格右键上下文菜单与轻量内联命名弹层；
  * - 下区（可折叠 2 列图元工具栏）：
  *   在需求视图自动收敛提示，在画布视图按 `DiagramKind` 动态渲染常用（展开）/高级（折叠）工具按钮。
  */
 
-import { useState, type ReactNode } from "react";
+import {
+  useEffect,
+  useMemo,
+  useState,
+  type MouseEvent as ReactMouseEvent,
+  type ReactNode,
+} from "react";
+import { ALL_DIAGRAM_KINDS } from "../store/astahMetamodel";
 import {
   BUILTIN_REQ_VIEW_ID,
+  buildCreateDiagramOps,
+  buildCreatePackageOps,
+  buildDeleteElementOp,
   buildElementDiagramIndex,
+  buildProjectExistingElementToDiagramOps,
+  buildUpsertElementOp,
   getChildDiagramsOfElement,
   getDiagramKindMeta,
   getToolboxGroups,
   type ToolboxItem,
 } from "../store/workbenchHelpers";
 import type {
+  BatchOp,
   DiagramDocument,
+  DiagramKind,
+  DiagramLevel,
   PackageNode,
   ProjectDocument,
   RequirementSpec,
   SemanticElement,
+  SemanticKind,
   TraceabilityReport,
   WorkbenchSelection,
 } from "../types/model";
-import { Icon, iconNameForSemanticKind } from "./Icon";
+import { Icon, iconNameForSemanticKind, type IconName } from "./Icon";
 
 export type NavTabKey = "tree" | "hierarchy" | "trace";
 export type ReqSubTabKey = "split" | "matrix";
@@ -45,9 +61,14 @@ export interface LeftSidebarProps {
   onSelectElement: (elementId: string, jumpDiagramId?: string) => void;
   onActivateDiagram: (diagramId: string, highlightElementId?: string | null) => void;
   onSelectTool: (tool: ToolboxItem | null) => void;
+  onCommitBatch?: (summary: string, ops: BatchOp[]) => Promise<ProjectDocument | null>;
+  onRequestCreateDiagram?: (
+    presetOwnerPackageId?: string | null,
+    presetKind?: DiagramKind
+  ) => void;
 }
 
-function visibilitySymbol(v: string): string {
+export function visibilitySymbol(v: string): string {
   switch (v) {
     case "private":
       return "-";
@@ -60,7 +81,106 @@ function visibilitySymbol(v: string): string {
   }
 }
 
-export { visibilitySymbol };
+type TreeContextMenuTarget =
+  | { kind: "root" }
+  | { kind: "package"; pkg: PackageNode }
+  | { kind: "element"; element: SemanticElement }
+  | { kind: "diagram"; diagram: DiagramDocument };
+
+type TreeContextMenuState = TreeContextMenuTarget & { x: number; y: number };
+
+type SubmenuKind = "create-diagram" | "create-element" | null;
+
+type InlinePromptState =
+  | {
+      mode: "create-package";
+      title: string;
+      defaultValue: string;
+      parentId: string | null;
+    }
+  | {
+      mode: "rename-package";
+      title: string;
+      defaultValue: string;
+      pkg: PackageNode;
+    }
+  | {
+      mode: "create-diagram";
+      title: string;
+      defaultValue: string;
+      diagramKind: DiagramKind;
+      level: DiagramLevel;
+      ownerPackageId: string | null;
+      ownerElementId: string | null;
+      parentDiagramId: string | null;
+    }
+  | {
+      mode: "rename-diagram";
+      title: string;
+      defaultValue: string;
+      diagram: DiagramDocument;
+    }
+  | {
+      mode: "create-element";
+      title: string;
+      defaultValue: string;
+      semanticKind: SemanticKind;
+      packageId: string | null;
+    }
+  | {
+      mode: "rename-element";
+      title: string;
+      defaultValue: string;
+      element: SemanticElement;
+    };
+
+type InlineConfirmState =
+  | {
+      kind: "delete-package";
+      title: string;
+      message: string;
+      pkg: PackageNode;
+    }
+  | {
+      kind: "delete-element";
+      title: string;
+      message: string;
+      element: SemanticElement;
+    }
+  | {
+      kind: "delete-diagram";
+      title: string;
+      message: string;
+      diagram: DiagramDocument;
+    };
+
+const DIAGRAM_CATEGORIES: Array<{
+  category: "uml" | "data_flow" | "requirement_mind";
+  label: string;
+}> = [
+  { category: "uml", label: "UML 架构与行为图" },
+  { category: "data_flow", label: "数据流与 ER 建模" },
+  { category: "requirement_mind", label: "需求、导图与矩阵" },
+];
+
+const QUICK_ELEMENT_TEMPLATES: Array<{
+  kind: SemanticKind;
+  label: string;
+  defaultName: string;
+  icon: IconName;
+}> = [
+  { kind: "class", label: "UML 类 (Class)", defaultName: "NewClass", icon: "class" },
+  { kind: "interface", label: "接口 (Interface)", defaultName: "INewInterface", icon: "interface" },
+  { kind: "service", label: "领域服务 (Service)", defaultName: "NewService", icon: "service" },
+  { kind: "actor", label: "参与者 (Actor)", defaultName: "新参与者", icon: "actor" },
+  { kind: "use_case", label: "用例 (UseCase)", defaultName: "新用例", icon: "usecase" },
+  { kind: "component", label: "组件 (Component)", defaultName: "NewComponent", icon: "component" },
+  { kind: "node", label: "部署节点 (Node)", defaultName: "AppServer", icon: "node" },
+  { kind: "table", label: "ER 数据表 (Table)", defaultName: "t_new_table", icon: "table" },
+  { kind: "process", label: "DFD 加工 (Process)", defaultName: "新加工处理", icon: "process" },
+  { kind: "external_entity", label: "外部实体", defaultName: "外部系统", icon: "entity" },
+  { kind: "data_store", label: "数据存储", defaultName: "数据存储", icon: "store" },
+];
 
 export function LeftSidebar({
   hidden,
@@ -77,6 +197,8 @@ export function LeftSidebar({
   onSelectElement,
   onActivateDiagram,
   onSelectTool,
+  onCommitBatch,
+  onRequestCreateDiagram,
 }: LeftSidebarProps) {
   const [navTab, setNavTab] = useState<NavTabKey>("tree");
   const [navCollapsed, setNavCollapsed] = useState(false);
@@ -89,14 +211,90 @@ export function LeftSidebar({
     __pkg_req_nfr__: true,
   });
 
+  // 右键上下文菜单 & 轻量内联弹层状态
+  const [ctxMenu, setCtxMenu] = useState<TreeContextMenuState | null>(null);
+  const [openSubmenu, setOpenSubmenu] = useState<SubmenuKind>(null);
+  const [inlinePrompt, setInlinePrompt] = useState<InlinePromptState | null>(null);
+  const [promptInput, setPromptInput] = useState("");
+  const [promptLevel, setPromptLevel] = useState<DiagramLevel>("L1");
+  const [promptDiagramKind, setPromptDiagramKind] = useState<DiagramKind>("class");
+  const [inlineConfirm, setInlineConfirm] = useState<InlineConfirmState | null>(null);
+  const [pendingCommit, setPendingCommit] = useState(false);
+
   const togglePkg = (key: string) => {
     setCollapsedPkgs((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
-  const elemDiagIndex = buildElementDiagramIndex(project);
+  // 点击外部或按 Escape 自动关闭右键菜单与轻量弹层
+  useEffect(() => {
+    if (!ctxMenu && !inlinePrompt && !inlineConfirm) return;
+    const handleKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        setCtxMenu(null);
+        setOpenSubmenu(null);
+        setInlinePrompt(null);
+        setInlineConfirm(null);
+      }
+    };
+    const handleMouseDown = () => {
+      if (ctxMenu) {
+        setCtxMenu(null);
+        setOpenSubmenu(null);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    window.addEventListener("mousedown", handleMouseDown);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("mousedown", handleMouseDown);
+    };
+  }, [ctxMenu, inlinePrompt, inlineConfirm]);
+
+  const openContextMenuAt = (
+    ev: ReactMouseEvent,
+    state: TreeContextMenuTarget
+  ) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    const menuWidth = 228;
+    const menuHeight = 290;
+    const x = Math.max(8, Math.min(window.innerWidth - menuWidth - 8, ev.clientX));
+    const y = Math.max(8, Math.min(window.innerHeight - menuHeight - 8, ev.clientY));
+    setOpenSubmenu(null);
+    setCtxMenu({ ...state, x, y });
+  };
+
+  const commitAndMaybeOpenDiagram = async (
+    summary: string,
+    ops: BatchOp[],
+    openCreatedDiagram: boolean
+  ) => {
+    if (!onCommitBatch || ops.length === 0) return;
+    const prevDiagramIds = new Set(Object.keys(project.diagrams));
+    setPendingCommit(true);
+    try {
+      const nextProject = await onCommitBatch(summary, ops);
+      if (openCreatedDiagram && nextProject) {
+        const createdDiag = Object.values(nextProject.diagrams).find(
+          (d) => !prevDiagramIds.has(d.id)
+        );
+        if (createdDiag) {
+          onActivateDiagram(createdDiag.id);
+        }
+      }
+    } finally {
+      setPendingCommit(false);
+    }
+  };
+
+  const elemDiagIndex = useMemo(
+    () => buildElementDiagramIndex(project),
+    [project]
+  );
   const allElements = Object.values(project.elements);
   const allDiagrams = Object.values(project.diagrams);
   const allReqs = Object.values(project.requirements);
+  const unownedDiagrams = allDiagrams.filter((d) => !d.owner_package_id);
   const rowMap = new Map(
     traceability.rows.map((r) => [r.requirement_id, r] as const)
   );
@@ -114,6 +312,234 @@ export function LeftSidebar({
     selection.type === "requirement" ? selection.requirementId : null;
 
   const isReqTab = activeTabId === BUILTIN_REQ_VIEW_ID;
+
+  // 默认建议包名（如 05_系统架构）
+  const suggestDefaultPackageName = (): string => {
+    const existingNames = new Set(project.packages.map((p) => p.name));
+    if (!existingNames.has("05_系统架构")) return "05_系统架构";
+    const nextIdx = String(project.packages.length + 1).padStart(2, "0");
+    return `${nextIdx}_领域模块`;
+  };
+
+  const openCreatePackagePrompt = (parentId: string | null) => {
+    setCtxMenu(null);
+    setOpenSubmenu(null);
+    const suggested = parentId ? "子模块" : suggestDefaultPackageName();
+    setPromptInput(suggested);
+    setInlinePrompt({
+      mode: "create-package",
+      title: parentId ? "新建子包" : "新建顶层包",
+      defaultValue: suggested,
+      parentId,
+    });
+  };
+
+  const openCreateDiagramPrompt = (params: {
+    kind: DiagramKind;
+    ownerPackageId: string | null;
+    ownerElementId: string | null;
+    parentDiagramId: string | null;
+    titlePrefix?: string;
+  }) => {
+    setCtxMenu(null);
+    setOpenSubmenu(null);
+    if (!onCommitBatch && onRequestCreateDiagram) {
+      onRequestCreateDiagram(params.ownerPackageId, params.kind);
+      return;
+    }
+    const meta = ALL_DIAGRAM_KINDS.find((k) => k.kind === params.kind);
+    const level: DiagramLevel =
+      params.ownerElementId || params.parentDiagramId
+        ? "L2"
+        : meta?.defaultLevel ?? "L1";
+    const suggested = `${level} · ${meta?.label ?? getDiagramKindMeta(params.kind).label} ${allDiagrams.length + 1}`;
+    setPromptDiagramKind(params.kind);
+    setPromptLevel(level);
+    setPromptInput(suggested);
+    setInlinePrompt({
+      mode: "create-diagram",
+      title: params.titlePrefix ?? `新建${meta?.label ?? "图表"}`,
+      defaultValue: suggested,
+      diagramKind: params.kind,
+      level,
+      ownerPackageId: params.ownerPackageId,
+      ownerElementId: params.ownerElementId,
+      parentDiagramId: params.parentDiagramId,
+    });
+  };
+
+  const openCreateElementPrompt = (
+    semanticKind: SemanticKind,
+    packageId: string | null
+  ) => {
+    setCtxMenu(null);
+    setOpenSubmenu(null);
+    const tpl = QUICK_ELEMENT_TEMPLATES.find((t) => t.kind === semanticKind);
+    const seq = project.next_seq;
+    const suggested =
+      semanticKind === "table"
+        ? `t_entity_${seq}`
+        : `${tpl?.defaultName ?? "Element"}${seq}`;
+    setPromptInput(suggested);
+    setInlinePrompt({
+      mode: "create-element",
+      title: `新建${tpl?.label ?? semanticKind}`,
+      defaultValue: suggested,
+      semanticKind,
+      packageId,
+    });
+  };
+
+  const handleConfirmPrompt = async () => {
+    if (!inlinePrompt) return;
+    const trimmed = promptInput.trim();
+    if (!trimmed) return;
+
+    if (inlinePrompt.mode === "create-package") {
+      if (inlinePrompt.parentId) {
+        setCollapsedPkgs((prev) => ({
+          ...prev,
+          [inlinePrompt.parentId!]: false,
+        }));
+      }
+      const ops = buildCreatePackageOps(trimmed, inlinePrompt.parentId);
+      setInlinePrompt(null);
+      await commitAndMaybeOpenDiagram(`新建包 ${trimmed}`, ops, false);
+      return;
+    }
+
+    if (inlinePrompt.mode === "rename-package") {
+      const { pkg } = inlinePrompt;
+      setInlinePrompt(null);
+      await commitAndMaybeOpenDiagram(
+        `重命名包 ${pkg.name} -> ${trimmed}`,
+        [
+          {
+            op: "upsert_package",
+            id: pkg.id,
+            name: trimmed,
+            parent_id: pkg.parent_id ?? null,
+          },
+        ],
+        false
+      );
+      return;
+    }
+
+    if (inlinePrompt.mode === "create-diagram") {
+      const kind = promptDiagramKind;
+      if (inlinePrompt.ownerPackageId) {
+        setCollapsedPkgs((prev) => ({
+          ...prev,
+          [inlinePrompt.ownerPackageId!]: false,
+        }));
+      }
+      const { ops } = buildCreateDiagramOps({
+        kind,
+        name: trimmed,
+        level: promptLevel,
+        ownerPackageId: inlinePrompt.ownerPackageId,
+        ownerElementId: inlinePrompt.ownerElementId,
+        parentDiagramId: inlinePrompt.parentDiagramId,
+      });
+      setInlinePrompt(null);
+      await commitAndMaybeOpenDiagram(`新建图表 ${trimmed}`, ops, true);
+      return;
+    }
+
+    if (inlinePrompt.mode === "rename-diagram") {
+      const { diagram } = inlinePrompt;
+      setInlinePrompt(null);
+      await commitAndMaybeOpenDiagram(
+        `重命名图表 ${diagram.name} -> ${trimmed}`,
+        [{ op: "update_diagram", id: diagram.id, name: trimmed }],
+        false
+      );
+      return;
+    }
+
+    if (inlinePrompt.mode === "create-element") {
+      const { semanticKind, packageId } = inlinePrompt;
+      if (packageId) {
+        setCollapsedPkgs((prev) => ({ ...prev, [packageId]: false }));
+      }
+      const seq = project.next_seq;
+      const op: BatchOp = {
+        op: "upsert_element",
+        ref_id: "$el_tree_new",
+        kind: semanticKind,
+        name: trimmed,
+        logical_name: semanticKind === "table" ? "新建数据表" : null,
+        package_id: packageId,
+        code:
+          semanticKind === "process"
+            ? `P${seq}`
+            : semanticKind === "data_store"
+              ? `D${seq}`
+              : null,
+        stereotypes: [],
+        description: "目录树新建模型元素",
+        columns:
+          semanticKind === "table"
+            ? [
+                {
+                  name: "id",
+                  logical_name: "主键",
+                  data_type: "BIGINT",
+                  pk: true,
+                  fk: false,
+                  not_null: true,
+                  unique: true,
+                  default_value: null,
+                },
+              ]
+            : [],
+      };
+      setInlinePrompt(null);
+      await commitAndMaybeOpenDiagram(`新建模型元素 ${trimmed}`, [op], false);
+      return;
+    }
+
+    if (inlinePrompt.mode === "rename-element") {
+      const { element } = inlinePrompt;
+      setInlinePrompt(null);
+      await commitAndMaybeOpenDiagram(
+        `重命名元素 ${element.name} -> ${trimmed}`,
+        [buildUpsertElementOp(element, { name: trimmed })],
+        false
+      );
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!inlineConfirm) return;
+    const target = inlineConfirm;
+    setInlineConfirm(null);
+
+    if (target.kind === "delete-package") {
+      await commitAndMaybeOpenDiagram(
+        `删除包 ${target.pkg.name}`,
+        [{ op: "delete_package", id: target.pkg.id }],
+        false
+      );
+      return;
+    }
+    if (target.kind === "delete-element") {
+      await commitAndMaybeOpenDiagram(
+        `删除元素 ${target.element.name}`,
+        [buildDeleteElementOp(target.element.id)],
+        false
+      );
+      return;
+    }
+    if (target.kind === "delete-diagram") {
+      await commitAndMaybeOpenDiagram(
+        `删除图表 ${target.diagram.name}`,
+        [{ op: "delete_diagram", id: target.diagram.id }],
+        false
+      );
+    }
+  };
 
   // 渲染 00_需求工程 分类子目录
   const renderReqCategoryFolder = (
@@ -192,17 +618,50 @@ export function LeftSidebar({
     );
   };
 
-  // 递归渲染多级 PackageNode
+  // 渲染单个图表树节点
+  const renderDiagramTreeItem = (diag: DiagramDocument, indentPx = 0) => {
+    const meta = getDiagramKindMeta(diag.kind);
+    return (
+      <div
+        key={diag.id}
+        className={`tree-item${activeTabId === diag.id ? " active" : ""}`}
+        style={indentPx > 0 ? { paddingLeft: indentPx } : undefined}
+        onClick={() => onActivateDiagram(diag.id)}
+        onContextMenu={(ev) =>
+          openContextMenuAt(ev, { kind: "diagram", diagram: diag })
+        }
+        title={`${diag.name}（${meta.label} · ${diag.level}，右键可新建下钻子图或管理）`}
+      >
+        <span className="tree-item-left">
+          <Icon name="diagram" size={12} />
+          <span className="tree-item-name">{diag.name}</span>
+        </span>
+        <span className="ref-badge">{meta.short}</span>
+      </div>
+    );
+  };
+
+  // 递归渲染多级 PackageNode（子包 + 包直属图表 + 包内语义元素）
   const renderPackageTree = (parentId: string | null): ReactNode => {
     const pkgs: PackageNode[] = project.packages.filter(
       (pk) => (pk.parent_id ?? null) === parentId
     );
     return pkgs.map((pkg) => {
       const collapsed = !!collapsedPkgs[pkg.id];
+      const pkgDiagrams = allDiagrams.filter(
+        (d) => d.owner_package_id === pkg.id
+      );
       const elems = allElements.filter((el) => el.package_id === pkg.id);
       return (
         <div className="pkg-node" key={pkg.id}>
-          <div className="pkg-row" onClick={() => togglePkg(pkg.id)}>
+          <div
+            className="pkg-row"
+            onClick={() => togglePkg(pkg.id)}
+            onContextMenu={(ev) =>
+              openContextMenuAt(ev, { kind: "package", pkg })
+            }
+            title={`${pkg.name}（右键可建子包、15 种图表或模型元素）`}
+          >
             <Icon name={collapsed ? "chevronRight" : "chevronDown"} size={12} />
             <Icon name="folder" size={13} />
             <span className="tree-item-name">{pkg.name}</span>
@@ -210,6 +669,7 @@ export function LeftSidebar({
           {!collapsed && (
             <div className="tree-children">
               {renderPackageTree(pkg.id)}
+              {pkgDiagrams.map((diag) => renderDiagramTreeItem(diag))}
               {elems.map((el) => {
                 const refs = elemDiagIndex[el.id] ?? [];
                 const childDiags = getChildDiagramsOfElement(project, el.id);
@@ -218,11 +678,22 @@ export function LeftSidebar({
                   <div key={el.id}>
                     <div
                       className={`tree-item${isActive ? " active" : ""}`}
+                      draggable
+                      onDragStart={(ev) => {
+                        ev.dataTransfer.setData(
+                          "application/x-astahrust-element-id",
+                          el.id
+                        );
+                        ev.dataTransfer.effectAllowed = "copy";
+                      }}
                       onClick={() => onSelectElement(el.id, refs[0])}
+                      onContextMenu={(ev) =>
+                        openContextMenuAt(ev, { kind: "element", element: el })
+                      }
                       title={
                         refs.length > 0
-                          ? `点击定位至图表（共 ${refs.length} 处投影）`
-                          : "尚未投影到画布 (×0)"
+                          ? `点击定位至图表（共 ${refs.length} 处投影，可拖入当前画布）`
+                          : "尚未投影到画布 (×0)，可拖入画布或右键投射"
                       }
                     >
                       <span className="tree-item-left">
@@ -261,6 +732,9 @@ export function LeftSidebar({
                         className={`tree-item${activeTabId === cd.id ? " active" : ""}`}
                         style={{ paddingLeft: 18, fontSize: 11 }}
                         onClick={() => onActivateDiagram(cd.id)}
+                        onContextMenu={(ev) =>
+                          openContextMenuAt(ev, { kind: "diagram", diagram: cd })
+                        }
                       >
                         <span className="tree-item-left">
                           <span style={{ color: "var(--text-muted)" }}>↳</span>
@@ -300,6 +774,9 @@ export function LeftSidebar({
             className={`tree-item${activeTabId === d.id ? " active" : ""}`}
             style={{ paddingLeft: 6 + depth * 14 }}
             onClick={() => onActivateDiagram(d.id)}
+            onContextMenu={(ev) =>
+              openContextMenuAt(ev, { kind: "diagram", diagram: d })
+            }
           >
             <span className="tree-item-left">
               {depth > 0 && (
@@ -319,6 +796,501 @@ export function LeftSidebar({
         </div>
       );
     });
+  };
+
+  // 渲染分类的 15 种图表子菜单列表
+  const renderDiagramSubmenu = (opts: {
+    ownerPackageId: string | null;
+    ownerElementId: string | null;
+    parentDiagramId: string | null;
+    titlePrefix: string;
+  }) => {
+    if (!ctxMenu) return null;
+    const openLeft = ctxMenu.x + 224 + 246 > window.innerWidth;
+    return (
+      <div
+        style={{
+          position: "absolute",
+          top: 0,
+          ...(openLeft ? { right: "100%", marginRight: 4 } : { left: "100%", marginLeft: 4 }),
+          width: 242,
+          maxHeight: "min(440px, 75vh)",
+          overflowY: "auto",
+          padding: 5,
+          background: "var(--popover-bg)",
+          border: "1px solid var(--border-default)",
+          borderRadius: 6,
+          boxShadow: "var(--popover-shadow)",
+          zIndex: 135,
+        }}
+        onMouseDown={(ev) => ev.stopPropagation()}
+        onClick={(ev) => ev.stopPropagation()}
+      >
+        {DIAGRAM_CATEGORIES.map((cat, cIdx) => {
+          const items = ALL_DIAGRAM_KINDS.filter(
+            (k) => k.category === cat.category
+          );
+          if (items.length === 0) return null;
+          return (
+            <div key={cat.category}>
+              {cIdx > 0 && <div className="menu-sep" />}
+              <div
+                style={{
+                  fontSize: 10,
+                  fontWeight: 600,
+                  color: "var(--text-muted)",
+                  padding: "3px 6px 2px",
+                }}
+              >
+                {cat.label}
+              </div>
+              {items.map((item) => (
+                <button
+                  key={item.kind}
+                  type="button"
+                  className="qe-btn"
+                  style={{
+                    width: "100%",
+                    textAlign: "left",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 6,
+                    marginBottom: 2,
+                    borderColor: "transparent",
+                    background: "transparent",
+                  }}
+                  title={item.description}
+                  onClick={() =>
+                    openCreateDiagramPrompt({
+                      kind: item.kind,
+                      ownerPackageId: opts.ownerPackageId,
+                      ownerElementId: opts.ownerElementId,
+                      parentDiagramId: opts.parentDiagramId,
+                      titlePrefix: `${opts.titlePrefix} · ${item.label}`,
+                    })
+                  }
+                >
+                  <span>{item.label}</span>
+                  <span className="kbd-hint">{item.shortBadge}</span>
+                </button>
+              ))}
+            </div>
+          );
+        })}
+      </div>
+    );
+  };
+
+  // 渲染包内快速创建模型元素子菜单
+  const renderElementSubmenu = (packageId: string | null) => {
+    if (!ctxMenu) return null;
+    const openLeft = ctxMenu.x + 224 + 216 > window.innerWidth;
+    return (
+      <div
+        style={{
+          position: "absolute",
+          top: 0,
+          ...(openLeft ? { right: "100%", marginRight: 4 } : { left: "100%", marginLeft: 4 }),
+          width: 212,
+          maxHeight: "min(380px, 70vh)",
+          overflowY: "auto",
+          padding: 5,
+          background: "var(--popover-bg)",
+          border: "1px solid var(--border-default)",
+          borderRadius: 6,
+          boxShadow: "var(--popover-shadow)",
+          zIndex: 135,
+        }}
+        onMouseDown={(ev) => ev.stopPropagation()}
+        onClick={(ev) => ev.stopPropagation()}
+      >
+        {QUICK_ELEMENT_TEMPLATES.map((tpl) => (
+          <button
+            key={tpl.kind}
+            type="button"
+            className="qe-btn"
+            style={{
+              width: "100%",
+              textAlign: "left",
+              display: "flex",
+              alignItems: "center",
+              gap: 6,
+              marginBottom: 2,
+              borderColor: "transparent",
+              background: "transparent",
+            }}
+            onClick={() => openCreateElementPrompt(tpl.kind, packageId)}
+          >
+            <Icon name={tpl.icon} size={12} />
+            <span>{tpl.label}</span>
+          </button>
+        ))}
+      </div>
+    );
+  };
+
+  const renderContextMenu = () => {
+    if (!ctxMenu) return null;
+    const menuBtnStyle: React.CSSProperties = {
+      width: "100%",
+      textAlign: "left",
+      display: "flex",
+      alignItems: "center",
+      justifyContent: "space-between",
+      gap: 6,
+      marginBottom: 2,
+      borderColor: "transparent",
+      background: "transparent",
+    };
+
+    return (
+      <div
+        style={{
+          position: "fixed",
+          left: ctxMenu.x,
+          top: ctxMenu.y,
+          width: 224,
+          padding: 4,
+          background: "var(--popover-bg)",
+          border: "1px solid var(--border-default)",
+          borderRadius: 6,
+          boxShadow: "var(--popover-shadow)",
+          zIndex: 130,
+        }}
+        onMouseDown={(ev) => ev.stopPropagation()}
+        onClick={(ev) => ev.stopPropagation()}
+      >
+        {ctxMenu.kind === "root" && (
+          <>
+            <button
+              type="button"
+              className="qe-btn"
+              style={menuBtnStyle}
+              onClick={() => openCreatePackagePrompt(null)}
+            >
+              <span>新建顶层包</span>
+              <span className="kbd-hint">+包</span>
+            </button>
+            <div style={{ position: "relative" }}>
+              <button
+                type="button"
+                className="qe-btn"
+                style={menuBtnStyle}
+                onMouseEnter={() => setOpenSubmenu("create-diagram")}
+                onClick={() =>
+                  setOpenSubmenu((prev) =>
+                    prev === "create-diagram" ? null : "create-diagram"
+                  )
+                }
+              >
+                <span>新建图表（15 种图）</span>
+                <span>▸</span>
+              </button>
+              {openSubmenu === "create-diagram" &&
+                renderDiagramSubmenu({
+                  ownerPackageId: null,
+                  ownerElementId: null,
+                  parentDiagramId: null,
+                  titlePrefix: "新建顶层图表",
+                })}
+            </div>
+          </>
+        )}
+
+        {ctxMenu.kind === "package" && (
+          <>
+            <button
+              type="button"
+              className="qe-btn"
+              style={menuBtnStyle}
+              onClick={() => openCreatePackagePrompt(ctxMenu.pkg.id)}
+            >
+              <span>新建子包</span>
+            </button>
+            <button
+              type="button"
+              className="qe-btn"
+              style={menuBtnStyle}
+              onClick={() =>
+                openCreatePackagePrompt(ctxMenu.pkg.parent_id ?? null)
+              }
+            >
+              <span>新建同级包</span>
+            </button>
+            <div className="menu-sep" />
+            <div style={{ position: "relative" }}>
+              <button
+                type="button"
+                className="qe-btn"
+                style={menuBtnStyle}
+                onMouseEnter={() => setOpenSubmenu("create-diagram")}
+                onClick={() =>
+                  setOpenSubmenu((prev) =>
+                    prev === "create-diagram" ? null : "create-diagram"
+                  )
+                }
+              >
+                <span>在此包下新建图表</span>
+                <span>▸</span>
+              </button>
+              {openSubmenu === "create-diagram" &&
+                renderDiagramSubmenu({
+                  ownerPackageId: ctxMenu.pkg.id,
+                  ownerElementId: null,
+                  parentDiagramId: null,
+                  titlePrefix: `${ctxMenu.pkg.name}`,
+                })}
+            </div>
+            <div style={{ position: "relative" }}>
+              <button
+                type="button"
+                className="qe-btn"
+                style={menuBtnStyle}
+                onMouseEnter={() => setOpenSubmenu("create-element")}
+                onClick={() =>
+                  setOpenSubmenu((prev) =>
+                    prev === "create-element" ? null : "create-element"
+                  )
+                }
+              >
+                <span>在此包下新建模型元素</span>
+                <span>▸</span>
+              </button>
+              {openSubmenu === "create-element" &&
+                renderElementSubmenu(ctxMenu.pkg.id)}
+            </div>
+            <div className="menu-sep" />
+            <button
+              type="button"
+              className="qe-btn"
+              style={menuBtnStyle}
+              onClick={() => {
+                const pkg = ctxMenu.pkg;
+                setCtxMenu(null);
+                setPromptInput(pkg.name);
+                setInlinePrompt({
+                  mode: "rename-package",
+                  title: "重命名包",
+                  defaultValue: pkg.name,
+                  pkg,
+                });
+              }}
+            >
+              <span>重命名包</span>
+            </button>
+            <button
+              type="button"
+              className="qe-btn"
+              style={{ ...menuBtnStyle, color: "var(--status-danger)" }}
+              onClick={() => {
+                const pkg = ctxMenu.pkg;
+                setCtxMenu(null);
+                const subPkgCount = project.packages.filter(
+                  (p) => p.parent_id === pkg.id
+                ).length;
+                const elCount = allElements.filter(
+                  (e) => e.package_id === pkg.id
+                ).length;
+                const diagCount = allDiagrams.filter(
+                  (d) => d.owner_package_id === pkg.id
+                ).length;
+                const hasRefs = subPkgCount + elCount + diagCount > 0;
+                setInlineConfirm({
+                  kind: "delete-package",
+                  title: `删除包「${pkg.name}」`,
+                  message: hasRefs
+                    ? `当前包下包含 ${subPkgCount} 个子包、${elCount} 个模型元素、${diagCount} 张图表。删除后将同步移除或解除关联，确认删除吗？`
+                    : `确认删除空包「${pkg.name}」吗？`,
+                  pkg,
+                });
+              }}
+            >
+              <span>删除包</span>
+            </button>
+          </>
+        )}
+
+        {ctxMenu.kind === "element" && (
+          <>
+            <button
+              type="button"
+              className="qe-btn"
+              style={menuBtnStyle}
+              disabled={!activeDiagram || activeDiagram.kind === "matrix"}
+              title={
+                !activeDiagram || activeDiagram.kind === "matrix"
+                  ? "请先打开非矩阵视图画布"
+                  : `投射到当前画布「${activeDiagram.name}」`
+              }
+              onClick={() => {
+                const el = ctxMenu.element;
+                setCtxMenu(null);
+                if (!activeDiagram || activeDiagram.kind === "matrix") return;
+                const offset = activeDiagram.nodes.length;
+                const ops = buildProjectExistingElementToDiagramOps({
+                  diagram: activeDiagram,
+                  element: el,
+                  x: 140 + (offset % 4) * 56,
+                  y: 100 + Math.floor(offset / 4) * 48,
+                });
+                void commitAndMaybeOpenDiagram(
+                  `投射 ${el.name} 至 ${activeDiagram.name}`,
+                  ops,
+                  false
+                ).then(() => onSelectElement(el.id, activeDiagram.id));
+              }}
+            >
+              <span>投射到当前画布</span>
+              <span className="kbd-hint">
+                {activeDiagram && activeDiagram.kind !== "matrix"
+                  ? "投射"
+                  : "不可用"}
+              </span>
+            </button>
+            <div style={{ position: "relative" }}>
+              <button
+                type="button"
+                className="qe-btn"
+                style={menuBtnStyle}
+                onMouseEnter={() => setOpenSubmenu("create-diagram")}
+                onClick={() =>
+                  setOpenSubmenu((prev) =>
+                    prev === "create-diagram" ? null : "create-diagram"
+                  )
+                }
+              >
+                <span>新建下钻子图</span>
+                <span>▸</span>
+              </button>
+              {openSubmenu === "create-diagram" &&
+                renderDiagramSubmenu({
+                  ownerPackageId: ctxMenu.element.package_id ?? null,
+                  ownerElementId: ctxMenu.element.id,
+                  parentDiagramId: activeDiagram?.id ?? null,
+                  titlePrefix: `${ctxMenu.element.name} 下钻子图`,
+                })}
+            </div>
+            <div className="menu-sep" />
+            <button
+              type="button"
+              className="qe-btn"
+              style={menuBtnStyle}
+              onClick={() => {
+                const el = ctxMenu.element;
+                setCtxMenu(null);
+                setPromptInput(el.name);
+                setInlinePrompt({
+                  mode: "rename-element",
+                  title: "重命名模型元素",
+                  defaultValue: el.name,
+                  element: el,
+                });
+              }}
+            >
+              <span>重命名元素</span>
+            </button>
+            <button
+              type="button"
+              className="qe-btn"
+              style={{ ...menuBtnStyle, color: "var(--status-danger)" }}
+              onClick={() => {
+                const el = ctxMenu.element;
+                setCtxMenu(null);
+                const refCount = (elemDiagIndex[el.id] ?? []).length;
+                setInlineConfirm({
+                  kind: "delete-element",
+                  title: `删除模型元素「${el.name}」`,
+                  message:
+                    refCount > 0
+                      ? `该元素当前已在 ${refCount} 张画布中投影，删除后将从模型库及所有画布同步移除。确认继续？`
+                      : `确认从模型库中删除元素「${el.name}」吗？`,
+                  element: el,
+                });
+              }}
+            >
+              <span>删除元素</span>
+            </button>
+          </>
+        )}
+
+        {ctxMenu.kind === "diagram" && (
+          <>
+            <button
+              type="button"
+              className="qe-btn"
+              style={menuBtnStyle}
+              onClick={() => {
+                const diag = ctxMenu.diagram;
+                setCtxMenu(null);
+                onActivateDiagram(diag.id);
+              }}
+            >
+              <span>打开图表</span>
+            </button>
+            <div style={{ position: "relative" }}>
+              <button
+                type="button"
+                className="qe-btn"
+                style={menuBtnStyle}
+                onMouseEnter={() => setOpenSubmenu("create-diagram")}
+                onClick={() =>
+                  setOpenSubmenu((prev) =>
+                    prev === "create-diagram" ? null : "create-diagram"
+                  )
+                }
+              >
+                <span>新建下钻子图</span>
+                <span>▸</span>
+              </button>
+              {openSubmenu === "create-diagram" &&
+                renderDiagramSubmenu({
+                  ownerPackageId: ctxMenu.diagram.owner_package_id ?? null,
+                  ownerElementId: ctxMenu.diagram.owner_element_id ?? null,
+                  parentDiagramId: ctxMenu.diagram.id,
+                  titlePrefix: `${ctxMenu.diagram.name} 子图`,
+                })}
+            </div>
+            <div className="menu-sep" />
+            <button
+              type="button"
+              className="qe-btn"
+              style={menuBtnStyle}
+              onClick={() => {
+                const diag = ctxMenu.diagram;
+                setCtxMenu(null);
+                setPromptInput(diag.name);
+                setInlinePrompt({
+                  mode: "rename-diagram",
+                  title: "重命名图表",
+                  defaultValue: diag.name,
+                  diagram: diag,
+                });
+              }}
+            >
+              <span>重命名图表</span>
+            </button>
+            <button
+              type="button"
+              className="qe-btn"
+              style={{ ...menuBtnStyle, color: "var(--status-danger)" }}
+              onClick={() => {
+                const diag = ctxMenu.diagram;
+                setCtxMenu(null);
+                setInlineConfirm({
+                  kind: "delete-diagram",
+                  title: `删除图表「${diag.name}」`,
+                  message: `该图表包含 ${diag.nodes.length} 个图元和 ${diag.edges.length} 条连线（语义模型库元素会保留）。确认删除该图表？`,
+                  diagram: diag,
+                });
+              }}
+            >
+              <span>删除图表</span>
+            </button>
+          </>
+        )}
+      </div>
+    );
   };
 
   const clauseCount = Object.values(project.source_documents).reduce(
@@ -380,12 +1352,62 @@ export function LeftSidebar({
             </button>
           </div>
 
-          <div className="dock-scroll">
+          <div
+            className="dock-scroll"
+            onContextMenu={(ev) => {
+              if (navTab === "tree") {
+                openContextMenuAt(ev, { kind: "root" });
+              }
+            }}
+          >
             {navTab === "tree" && (
               <>
-                <div className="tree-group-label">
-                  <span>{project.name}</span>
-                  <span className="ref-badge">{allElements.length} 元素</span>
+                <div
+                  className="tree-group-label"
+                  onContextMenu={(ev) => openContextMenuAt(ev, { kind: "root" })}
+                >
+                  <span
+                    style={{
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {project.name}
+                  </span>
+                  <span
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 4,
+                      flexShrink: 0,
+                    }}
+                  >
+                    <button
+                      type="button"
+                      className="mini-add-btn"
+                      title="新建模型包"
+                      onClick={() => openCreatePackagePrompt(null)}
+                    >
+                      + 新建包
+                    </button>
+                    <button
+                      type="button"
+                      className="mini-add-btn"
+                      title="新建建模图表"
+                      onClick={() =>
+                        openCreateDiagramPrompt({
+                          kind: "class",
+                          ownerPackageId: null,
+                          ownerElementId: null,
+                          parentDiagramId: null,
+                          titlePrefix: "新建建模图表",
+                        })
+                      }
+                    >
+                      + 新建图
+                    </button>
+                  </span>
                 </div>
 
                 {/* 00_需求工程 6 项分层树 */}
@@ -472,8 +1494,35 @@ export function LeftSidebar({
                   )}
                 </div>
 
-                {/* 多级 PackageNode 树 */}
+                {/* 多级 PackageNode 树（含子包、直属图表与可拖拽元素） */}
                 {renderPackageTree(null)}
+
+                {/* 顶层未归属包图表（确保既有图表清晰可见） */}
+                {unownedDiagrams.length > 0 && (
+                  <div className="pkg-node" style={{ marginTop: 4 }}>
+                    <div
+                      className="pkg-row"
+                      onClick={() => togglePkg("__pkg_root_diags__")}
+                    >
+                      <Icon
+                        name={
+                          collapsedPkgs.__pkg_root_diags__
+                            ? "chevronRight"
+                            : "chevronDown"
+                        }
+                        size={12}
+                      />
+                      <Icon name="diagram" size={12} />
+                      <span className="tree-item-name">顶层建模图表</span>
+                      <span className="ref-badge">{unownedDiagrams.length}</span>
+                    </div>
+                    {!collapsedPkgs.__pkg_root_diags__ && (
+                      <div className="tree-children">
+                        {unownedDiagrams.map((d) => renderDiagramTreeItem(d))}
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {/* 无包归属游离元素 */}
                 {allElements.filter((el) => !el.package_id).length > 0 && (
@@ -489,7 +1538,21 @@ export function LeftSidebar({
                           <div
                             key={el.id}
                             className={`tree-item${selectedElementId === el.id ? " active" : ""}`}
+                            draggable
+                            onDragStart={(ev) => {
+                              ev.dataTransfer.setData(
+                                "application/x-astahrust-element-id",
+                                el.id
+                              );
+                              ev.dataTransfer.effectAllowed = "copy";
+                            }}
                             onClick={() => onSelectElement(el.id, refs[0])}
+                            onContextMenu={(ev) =>
+                              openContextMenuAt(ev, {
+                                kind: "element",
+                                element: el,
+                              })
+                            }
                           >
                             <span className="tree-item-left">
                               <Icon
@@ -526,7 +1589,7 @@ export function LeftSidebar({
                       lineHeight: 1.5,
                     }}
                   >
-                    当前项目尚无架构图，可在「📄 项目需求」点击「生成建模草图」一键生成。
+                    当前项目尚无架构图，可在「📄 项目需求」点击「生成建模草图」或右键模型树新建图表。
                   </div>
                 ) : (
                   renderDiagramHierarchy(null, 0)
@@ -834,6 +1897,204 @@ export function LeftSidebar({
           )}
         </div>
       </div>
+
+      {/* Astah 风格右键上下文菜单 */}
+      {renderContextMenu()}
+
+      {/* 轻量名称输入弹层（替代 window.prompt） */}
+      {inlinePrompt && (
+        <div
+          className="modal-backdrop"
+          style={{ zIndex: 150 }}
+          onClick={() => setInlinePrompt(null)}
+        >
+          <div
+            className="modal-card"
+            style={{ width: 340, padding: 12 }}
+            onClick={(ev) => ev.stopPropagation()}
+          >
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                fontWeight: 600,
+                fontSize: 12.5,
+                marginBottom: 10,
+              }}
+            >
+              <span>{inlinePrompt.title}</span>
+              <button
+                type="button"
+                className="tab-close"
+                onClick={() => setInlinePrompt(null)}
+              >
+                <Icon name="close" size={12} />
+              </button>
+            </div>
+
+            {inlinePrompt.mode === "create-diagram" && (
+              <div className="field-row-2">
+                <div>
+                  <label className="field-label">图种</label>
+                  <select
+                    className="field-select"
+                    value={promptDiagramKind}
+                    onChange={(e) => {
+                      const nextKind = e.target.value as DiagramKind;
+                      setPromptDiagramKind(nextKind);
+                      const nextMeta = ALL_DIAGRAM_KINDS.find(
+                        (k) => k.kind === nextKind
+                      );
+                      if (nextMeta) {
+                        setPromptLevel(nextMeta.defaultLevel);
+                        setPromptInput(
+                          `${nextMeta.defaultLevel} · ${nextMeta.label} ${allDiagrams.length + 1}`
+                        );
+                      }
+                    }}
+                  >
+                    {ALL_DIAGRAM_KINDS.map((k) => (
+                      <option key={k.kind} value={k.kind}>
+                        {k.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="field-label">架构层级</label>
+                  <select
+                    className="field-select"
+                    value={promptLevel}
+                    onChange={(e) =>
+                      setPromptLevel(e.target.value as DiagramLevel)
+                    }
+                  >
+                    <option value="L0">L0 宏观边界</option>
+                    <option value="L1">L1 领域与交互</option>
+                    <option value="L2">L2 状态与物理表</option>
+                  </select>
+                </div>
+              </div>
+            )}
+
+            <div className="field-group">
+              <label className="field-label">名称</label>
+              <input
+                autoFocus
+                className="field-input"
+                value={promptInput}
+                onChange={(e) => setPromptInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    void handleConfirmPrompt();
+                  }
+                }}
+              />
+            </div>
+
+            {!onCommitBatch && (
+              <div
+                style={{
+                  fontSize: 11,
+                  color: "var(--status-warn)",
+                  marginBottom: 8,
+                }}
+              >
+                当前上下文未传入写操作回调，请从画布或主工作区执行创建。
+              </div>
+            )}
+
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "flex-end",
+                gap: 6,
+                marginTop: 4,
+              }}
+            >
+              <button
+                type="button"
+                className="tx-action-btn"
+                onClick={() => setInlinePrompt(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="tx-action-btn primary"
+                disabled={pendingCommit || !promptInput.trim() || !onCommitBatch}
+                onClick={() => void handleConfirmPrompt()}
+              >
+                {pendingCommit ? "提交中..." : "确定"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 删除内联确认弹层 */}
+      {inlineConfirm && (
+        <div
+          className="modal-backdrop"
+          style={{ zIndex: 150 }}
+          onClick={() => setInlineConfirm(null)}
+        >
+          <div
+            className="modal-card"
+            style={{ width: 350, padding: 12 }}
+            onClick={(ev) => ev.stopPropagation()}
+          >
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                fontWeight: 600,
+                fontSize: 12.5,
+                color: "var(--status-danger)",
+                marginBottom: 8,
+              }}
+            >
+              <Icon name="warn" size={14} />
+              <span>{inlineConfirm.title}</span>
+            </div>
+            <div
+              style={{
+                fontSize: 11.5,
+                color: "var(--text-secondary)",
+                lineHeight: 1.55,
+                marginBottom: 12,
+              }}
+            >
+              {inlineConfirm.message}
+            </div>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
+              <button
+                type="button"
+                className="tx-action-btn"
+                onClick={() => setInlineConfirm(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="tx-action-btn"
+                style={{
+                  background: "var(--status-danger)",
+                  borderColor: "var(--status-danger)",
+                  color: "#FFFFFF",
+                }}
+                disabled={pendingCommit || !onCommitBatch}
+                onClick={() => void handleConfirmDelete()}
+              >
+                确认删除
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </aside>
   );
 }

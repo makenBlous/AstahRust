@@ -1,15 +1,21 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  ALL_DIAGRAM_KINDS,
   BUILTIN_REQ_VIEW_ID,
+  buildCreateDiagramOps,
+  buildCreatePackageOps,
   buildDiagramBreadcrumbs,
+  buildProjectExistingElementToDiagramOps,
   buildProvisionOoadMemberOp,
   buildQuickEditAddMemberOp,
   buildQuickEditRenameOps,
   buildRemoveNodePresentationOp,
   buildDeleteElementOp,
   buildToggleRequirementBindingOp,
+  getDiagramKindMeta,
   getToolboxGroups,
+  getValidRelationsForConnection,
   normalizeInspectorTab,
   resolveInspectorMode,
   searchCommandPaletteItems,
@@ -284,6 +290,194 @@ describe("workbenchHelpers", () => {
     assert.equal(toggleBind.op, "upsert_element");
     if (toggleBind.op === "upsert_element") {
       assert.deepEqual(toggleBind.requirement_ids, []);
+    }
+  });
+
+  it("ALL_DIAGRAM_KINDS 与 getToolboxGroups 完整覆盖全部 15 种图表且互不回退丢失", () => {
+    assert.equal(ALL_DIAGRAM_KINDS.length, 15);
+    const seenToolSets = new Map<string, string>();
+
+    for (const meta of ALL_DIAGRAM_KINDS) {
+      const resolvedMeta = getDiagramKindMeta(meta.kind);
+      assert.equal(resolvedMeta.kind, meta.kind);
+      assert.ok(resolvedMeta.label.length > 0);
+      assert.ok(resolvedMeta.shortBadge.length > 0);
+
+      const groups = getToolboxGroups(meta.kind);
+      assert.ok(groups.common.length > 0, `${meta.kind} common 工具箱不能为空`);
+      assert.ok(groups.advanced.length > 0, `${meta.kind} advanced 工具箱不能为空`);
+
+      const sig = [...groups.common, ...groups.advanced]
+        .map((item) => item.id)
+        .join(",");
+      assert.ok(
+        !seenToolSets.has(sig),
+        `${meta.kind} 工具箱与 ${seenToolSets.get(sig)} 完全相同（存在回退）`
+      );
+      seenToolSets.set(sig, meta.kind);
+    }
+
+    // 用例图 7 种连线全齐 + 包/边界/注释/文本
+    const ucGroups = getToolboxGroups("use-case");
+    const ucAll = [...ucGroups.common, ...ucGroups.advanced];
+    assert.ok(ucAll.some((t) => t.mode === "package" && t.nodeType === "package"));
+    assert.ok(ucAll.some((t) => t.semanticKind === "actor"));
+    assert.ok(ucAll.some((t) => t.semanticKind === "use_case"));
+    assert.ok(ucAll.some((t) => t.semanticKind === "system_boundary"));
+    assert.ok(ucAll.some((t) => t.semanticKind === "note"));
+    assert.ok(ucAll.some((t) => t.semanticKind === "text"));
+
+    assert.ok(
+      ucAll.some(
+        (t) =>
+          t.mode === "edge" &&
+          t.edgeKind === "association" &&
+          t.navigableTarget === false
+      ),
+      "缺少普通关联（无箭头）"
+    );
+    assert.ok(
+      ucAll.some(
+        (t) =>
+          t.mode === "edge" &&
+          t.edgeKind === "association" &&
+          t.navigableTarget === true
+      ),
+      "缺少单向关联（带箭头）"
+    );
+    assert.ok(ucAll.some((t) => t.edgeKind === "include" && t.stereotype === "include"));
+    assert.ok(ucAll.some((t) => t.edgeKind === "extend" && t.stereotype === "extend"));
+    assert.ok(ucAll.some((t) => t.edgeKind === "generalization"));
+    assert.ok(ucAll.some((t) => t.edgeKind === "dependency"));
+    assert.ok(ucAll.some((t) => t.edgeKind === "note-link"));
+  });
+
+  it("getValidRelationsForConnection 针对用例图、注释及自环场景返回智能推荐列表", () => {
+    const actorEl: SemanticElement = { ...makeOrderElement(), id: "el-actor", kind: "actor", name: "客户" };
+    const ucEl1: SemanticElement = { ...makeOrderElement(), id: "el-uc1", kind: "use_case", name: "下单" };
+    const ucEl2: SemanticElement = { ...makeOrderElement(), id: "el-uc2", kind: "use_case", name: "校验库存" };
+    const noteEl: SemanticElement = { ...makeOrderElement(), id: "el-note", kind: "note", name: "备注" };
+
+    // Actor -> UseCase 首推无箭头普通关联与单向关联
+    const actorToUc = getValidRelationsForConnection({
+      diagramKind: "use-case",
+      sourceElement: actorEl,
+      targetElement: ucEl1,
+    });
+    assert.equal(actorToUc[0].kind, "association");
+    assert.equal(actorToUc[0].navigableTarget, false);
+    assert.equal(actorToUc[0].recommended, true);
+    assert.equal(actorToUc[1].kind, "association");
+    assert.equal(actorToUc[1].navigableTarget, true);
+
+    // UseCase -> UseCase 首推 «include» 与 «extend»
+    const ucToUc = getValidRelationsForConnection({
+      diagramKind: "use-case",
+      sourceElement: ucEl1,
+      targetElement: ucEl2,
+    });
+    assert.equal(ucToUc[0].kind, "include");
+    assert.equal(ucToUc[1].kind, "extend");
+
+    // 任一端为 Note 首推 note-link
+    const toNote = getValidRelationsForConnection({
+      diagramKind: "use-case",
+      sourceElement: ucEl1,
+      targetElement: noteEl,
+    });
+    assert.equal(toNote[0].kind, "note-link");
+    assert.equal(toNote[0].recommended, true);
+
+    // 状态机自环首推 transition 且标记 selfLoop 图标
+    const stateNode: NodePresentation = {
+      id: "nd-state-1",
+      element_id: "el-state-1",
+      node_type: "state",
+      x: 100,
+      y: 100,
+      w: 186,
+      h: 94,
+      pinned: false,
+      view: {
+        show_attributes: true,
+        show_operations: true,
+        hide_private: false,
+        color_token: "",
+        edge_style: "orthogonal",
+        collapsed: false,
+      },
+    };
+    const stateLoop = getValidRelationsForConnection({
+      diagramKind: "state-machine",
+      sourceNode: stateNode,
+      targetNode: stateNode,
+    });
+    assert.equal(stateLoop[0].kind, "transition");
+    assert.equal(stateLoop[0].icon, "selfLoop");
+    assert.equal(stateLoop[0].recommended, true);
+  });
+
+  it("buildCreatePackageOps / buildCreateDiagramOps / buildProjectExistingElementToDiagramOps 输出合法 BatchOp", () => {
+    const pkgOps = buildCreatePackageOps("domain", "pkg-root");
+    assert.equal(pkgOps.length, 1);
+    assert.equal(pkgOps[0].op, "upsert_package");
+    if (pkgOps[0].op === "upsert_package") {
+      assert.equal(pkgOps[0].name, "domain");
+      assert.equal(pkgOps[0].parent_id, "pkg-root");
+    }
+
+    const { diagramRefId, ops: diagOps } = buildCreateDiagramOps({
+      kind: "use-case",
+      name: "系统用例图",
+      ownerPackageId: "pkg-root",
+    });
+    assert.ok(diagramRefId.length > 0);
+    assert.equal(diagOps.length, 1);
+    assert.equal(diagOps[0].op, "create_diagram");
+    if (diagOps[0].op === "create_diagram") {
+      assert.equal(diagOps[0].ref_id, diagramRefId);
+      assert.equal(diagOps[0].kind, "use-case");
+      assert.equal(diagOps[0].level, "L0");
+    }
+
+    const seqDiag = makeDiagram("diag-seq", "sequence", "下单时序", "L2");
+    const orderEl = makeOrderElement();
+    const seqProjOps = buildProjectExistingElementToDiagramOps({
+      diagram: seqDiag,
+      element: orderEl,
+      x: 120.4,
+      y: 80.6,
+    });
+    assert.equal(seqProjOps.length, 1);
+    assert.equal(seqProjOps[0].op, "add_node_presentation");
+    if (seqProjOps[0].op === "add_node_presentation") {
+      assert.equal(seqProjOps[0].diagram_id, "diag-seq");
+      assert.equal(seqProjOps[0].element_id, "el-order");
+      assert.equal(seqProjOps[0].node_type, "lifeline");
+      assert.equal(seqProjOps[0].w, 146);
+      assert.equal(seqProjOps[0].h, 360);
+      assert.equal(seqProjOps[0].x, 120);
+      assert.equal(seqProjOps[0].y, 81);
+    }
+
+    const ucDiag = makeDiagram("diag-uc", "use-case", "L0 用例", "L0");
+    const boundaryEl: SemanticElement = {
+      ...orderEl,
+      id: "el-boundary",
+      kind: "system_boundary",
+      name: "订单系统",
+    };
+    const ucProjOps = buildProjectExistingElementToDiagramOps({
+      diagram: ucDiag,
+      element: boundaryEl,
+      x: 40,
+      y: 60,
+    });
+    assert.equal(ucProjOps[0].op, "add_node_presentation");
+    if (ucProjOps[0].op === "add_node_presentation") {
+      assert.equal(ucProjOps[0].node_type, "system-boundary");
+      assert.equal(ucProjOps[0].w, 360);
+      assert.equal(ucProjOps[0].h, 240);
     }
   });
 });

@@ -56,6 +56,7 @@ import type {
   DiagramKind,
   DiagramLevel,
   NodeMoveUpdate,
+  ProjectDocument,
   ScaffoldSelection,
   SessionSnapshot,
   SessionSummary,
@@ -119,6 +120,11 @@ export function App() {
 
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [scaffoldOpen, setScaffoldOpen] = useState(false);
+  const [createDiagramModalRequest, setCreateDiagramModalRequest] = useState<{
+    nonce: number;
+    ownerPackageId?: string | null;
+    kind?: DiagramKind;
+  } | null>(null);
   const [exportModal, setExportModal] = useState<{
     title: string;
     content: string;
@@ -266,10 +272,10 @@ export function App() {
     [activeSessionId, activeTabId]
   );
 
-  // 通用事务提交封装
+  // 通用事务提交封装（返回最新 ProjectDocument 以供左侧树等调用方链式使用）
   const handleCommitBatch = useCallback(
-    async (summary: string, ops: BatchOp[]) => {
-      if (!snapshot || ops.length === 0) return;
+    async (summary: string, ops: BatchOp[]): Promise<ProjectDocument | null> => {
+      if (!snapshot || ops.length === 0) return null;
       setBusy(true);
       try {
         const nextSnap = await applySessionBatch(
@@ -278,8 +284,56 @@ export function App() {
           ops
         );
         applySessionUpdate(nextSnap);
+        return nextSnap.project;
       } catch (err) {
         showToast(`操作失败: ${formatRpcError(err)}`);
+        return null;
+      } finally {
+        setBusy(false);
+      }
+    },
+    [snapshot, applySessionUpdate, showToast]
+  );
+
+  const handleCommitBatchVoid = useCallback(
+    async (summary: string, ops: BatchOp[]): Promise<void> => {
+      await handleCommitBatch(summary, ops);
+    },
+    [handleCommitBatch]
+  );
+
+  // 新建建模图表（支持指定归属包）
+  const handleCreateDiagram = useCallback(
+    async (
+      kind: DiagramKind,
+      name: string,
+      level: DiagramLevel,
+      ownerPackageId?: string | null
+    ) => {
+      if (!snapshot) return;
+      setBusy(true);
+      try {
+        const nextSnap = await applySessionBatch(
+          snapshot.session_id,
+          `新建图表 ${name}`,
+          [
+            {
+              op: "create_diagram",
+              ref_id: "$diag_new",
+              kind,
+              level,
+              name,
+              owner_package_id: ownerPackageId ?? null,
+            },
+          ]
+        );
+        const existingIds = new Set(Object.keys(snapshot.project.diagrams));
+        const createdId = Object.keys(nextSnap.project.diagrams).find(
+          (id) => !existingIds.has(id)
+        );
+        applySessionUpdate(nextSnap, createdId ?? null);
+      } catch (err) {
+        showToast(`新建图表失败: ${formatRpcError(err)}`);
       } finally {
         setBusy(false);
       }
@@ -953,6 +1007,14 @@ export function App() {
             activateTab(diagId, highlightElId)
           }
           onSelectTool={setActiveTool}
+          onCommitBatch={handleCommitBatch}
+          onRequestCreateDiagram={(ownerPackageId, kind) =>
+            setCreateDiagramModalRequest({
+              nonce: Date.now(),
+              ownerPackageId: ownerPackageId ?? null,
+              kind,
+            })
+          }
         />
 
         <section className="center-column">
@@ -961,32 +1023,10 @@ export function App() {
             openTabIds={openTabIds}
             activeTabId={activeTabId}
             busy={busy}
+            createDiagramModalRequest={createDiagramModalRequest}
             onSelectTab={(tid) => activateTab(tid)}
             onCloseTab={handleCloseTab}
-            onCreateDiagram={async (
-              kind: DiagramKind,
-              level: DiagramLevel,
-              name: string
-            ) => {
-              const nextSnap = await applySessionBatch(
-                snapshot.session_id,
-                `新建图表 ${name}`,
-                [
-                  {
-                    op: "create_diagram",
-                    ref_id: "$diag_new",
-                    kind,
-                    level,
-                    name,
-                  },
-                ]
-              );
-              const existingIds = new Set(Object.keys(project.diagrams));
-              const createdId = Object.keys(nextSnap.project.diagrams).find(
-                (id) => !existingIds.has(id)
-              );
-              applySessionUpdate(nextSnap, createdId ?? null);
-            }}
+            onCreateDiagram={handleCreateDiagram}
           />
 
           {activeTabId === BUILTIN_REQ_VIEW_ID || !activeDiagram ? (
@@ -1006,7 +1046,7 @@ export function App() {
                 setSelection({ type: "requirement", requirementId: reqId })
               }
               onJumpToDiagram={(diagId, elId) => activateTab(diagId, elId)}
-              onCommitBatch={handleCommitBatch}
+              onCommitBatch={handleCommitBatchVoid}
               onImportPlainText={handleImportPlainText}
               onImportDocx={handleImportDocx}
               onOpenScaffoldWizard={() => setScaffoldOpen(true)}
@@ -1025,7 +1065,7 @@ export function App() {
               onActivateDiagram={(diagId, elId) => activateTab(diagId, elId)}
               onCancelTool={() => setActiveTool(null)}
               onToggleCoverageLens={() => setCoverageLens((v) => !v)}
-              onCommitBatch={handleCommitBatch}
+              onCommitBatch={handleCommitBatchVoid}
               onMoveNodes={handleMoveNodes}
               onRunLayout={handleRunLayout}
               onZoomChange={setZoomPercent}
@@ -1085,7 +1125,7 @@ export function App() {
               });
             }
           }}
-          onCommitBatch={handleCommitBatch}
+          onCommitBatch={handleCommitBatchVoid}
           onNotify={showToast}
         />
       </main>

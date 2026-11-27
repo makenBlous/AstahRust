@@ -10,18 +10,41 @@ import type {
   BatchOp,
   DiagramDocument,
   DiagramKind,
+  DiagramLevel,
   NodePresentation,
   NodeViewOptions,
   ParsedMember,
   ProjectDocument,
   RequirementSpec,
   SemanticElement,
-  SemanticKind,
   SessionSnapshot,
   WorkbenchSelection,
   OoadMemberKind,
-  RelationKind,
 } from "../types/model";
+import {
+  ALL_DIAGRAM_KINDS,
+  getDiagramKindMeta,
+  getToolboxGroupsForDiagram,
+  getValidRelationsForConnection,
+  inferNodePresentationDefaults,
+  type DiagramKindMeta,
+  type RelationOption,
+  type ToolboxGroups,
+  type ToolboxIconName,
+  type ToolboxItem,
+// @ts-expect-error -- 兼容 Node --experimental-strip-types 直接执行 TS 模块
+} from "./astahMetamodel.ts";
+
+export {
+  ALL_DIAGRAM_KINDS,
+  getDiagramKindMeta,
+  getValidRelationsForConnection,
+  type DiagramKindMeta,
+  type RelationOption,
+  type ToolboxGroups,
+  type ToolboxIconName,
+  type ToolboxItem,
+};
 
 /** 内置「项目需求」视图虚拟标签页 ID */
 export const BUILTIN_REQ_VIEW_ID = "__project_req__";
@@ -156,606 +179,12 @@ export function buildDiagramBreadcrumbs(
   return chain;
 }
 
-export interface DiagramKindMeta {
-  label: string;
-  short: string;
-}
-
-const DIAGRAM_KIND_META_MAP: Record<DiagramKind, DiagramKindMeta> = {
-  class: { label: "UML 类图", short: "Class" },
-  "use-case": { label: "UML 用例图", short: "Use Case" },
-  sequence: { label: "UML 时序图", short: "Sequence" },
-  communication: { label: "UML 通信图", short: "Comm" },
-  activity: { label: "UML 活动图", short: "Activity" },
-  "state-machine": { label: "UML 状态机图", short: "State" },
-  component: { label: "UML 组件图", short: "Component" },
-  deployment: { label: "UML 部署图", short: "Deploy" },
-  "composite-structure": { label: "组合结构图", short: "Composite" },
-  requirement: { label: "SysML 需求图", short: "Req" },
-  "mind-map": { label: "工程思维导图", short: "MindMap" },
-  "data-flow": { label: "DFD 数据流图", short: "DFD" },
-  "entity-relationship": { label: "ER 实体关系图", short: "ER" },
-  timing: { label: "UML 时序时间图", short: "Timing" },
-  matrix: { label: "关系矩阵视图", short: "Matrix" },
-};
-
-export function getDiagramKindMeta(kind: DiagramKind): DiagramKindMeta {
-  return DIAGRAM_KIND_META_MAP[kind] ?? { label: kind, short: kind };
-}
-
-export type ToolboxIconName =
-  | "class"
-  | "interface"
-  | "service"
-  | "enum"
-  | "actor"
-  | "usecase"
-  | "boundary"
-  | "lifeline"
-  | "fragment"
-  | "table"
-  | "process"
-  | "entity"
-  | "store"
-  | "state"
-  | "init"
-  | "final"
-  | "edge"
-  | "dashedEdge"
-  | "genEdge"
-  | "compEdge"
-  | "note";
-
-export interface ToolboxItem {
-  id: string;
-  label: string;
-  short: string;
-  icon: ToolboxIconName;
-  action: "place" | "edge";
-  nodeType?: string;
-  semanticKind?: SemanticKind;
-  stereotype?: string;
-  defaultName?: string;
-  defaultW?: number;
-  defaultH?: number;
-  edgeKind?: RelationKind;
-  defaultEdgeLabel?: string;
-}
-
-export interface ToolboxGroups {
-  common: ToolboxItem[];
-  advanced: ToolboxItem[];
-}
-
-const TOOLBOX_MAP: Partial<Record<DiagramKind, ToolboxGroups>> = {
-  "data-flow": {
-    common: [
-      {
-        id: "dfd_proc",
-        label: "加工 (Process)",
-        short: "加工 (P)",
-        icon: "process",
-        action: "place",
-        nodeType: "process",
-        semanticKind: "process",
-        defaultName: "新加工处理",
-        defaultW: 168,
-        defaultH: 82,
-      },
-      {
-        id: "dfd_ent",
-        label: "外部实体",
-        short: "外部实体",
-        icon: "entity",
-        action: "place",
-        nodeType: "external-entity",
-        semanticKind: "external_entity",
-        defaultName: "外部系统",
-        defaultW: 136,
-        defaultH: 60,
-      },
-      {
-        id: "dfd_store",
-        label: "数据存储 (Store)",
-        short: "数据存储",
-        icon: "store",
-        action: "place",
-        nodeType: "data-store",
-        semanticKind: "data_store",
-        defaultName: "数据存储",
-        defaultW: 176,
-        defaultH: 52,
-      },
-      {
-        id: "dfd_flow",
-        label: "数据流 (Data Flow)",
-        short: "数据流",
-        icon: "edge",
-        action: "edge",
-        edgeKind: "data-flow",
-        defaultEdgeLabel: "数据流",
-      },
-    ],
-    advanced: [
-      {
-        id: "dfd_note",
-        label: "DFD 说明框",
-        short: "说明框",
-        icon: "note",
-        action: "place",
-        nodeType: "note",
-        semanticKind: "note",
-        stereotype: "«note»",
-        defaultName: "说明备注",
-        defaultW: 180,
-        defaultH: 90,
-      },
-    ],
-  },
-  class: {
-    common: [
-      {
-        id: "cls",
-        label: "类 (Class)",
-        short: "类 Class",
-        icon: "class",
-        action: "place",
-        nodeType: "class",
-        semanticKind: "class",
-        stereotype: "«entity»",
-        defaultName: "DomainEntity",
-        defaultW: 210,
-        defaultH: 130,
-      },
-      {
-        id: "iface",
-        label: "接口 (Interface)",
-        short: "接口",
-        icon: "interface",
-        action: "place",
-        nodeType: "interface",
-        semanticKind: "interface",
-        stereotype: "«interface»",
-        defaultName: "IDomainPort",
-        defaultW: 210,
-        defaultH: 112,
-      },
-      {
-        id: "gen",
-        label: "泛化 / 继承",
-        short: "继承/泛化",
-        icon: "genEdge",
-        action: "edge",
-        edgeKind: "generalization",
-      },
-      {
-        id: "real",
-        label: "接口实现",
-        short: "接口实现",
-        icon: "dashedEdge",
-        action: "edge",
-        edgeKind: "realization",
-        defaultEdgeLabel: "实现",
-      },
-      {
-        id: "comp",
-        label: "组合 (Composition)",
-        short: "组合",
-        icon: "compEdge",
-        action: "edge",
-        edgeKind: "composition",
-        defaultEdgeLabel: "contains",
-      },
-      {
-        id: "assoc",
-        label: "关联 (Association)",
-        short: "关联",
-        icon: "edge",
-        action: "edge",
-        edgeKind: "association",
-      },
-      {
-        id: "dep",
-        label: "依赖 (Dependency)",
-        short: "依赖",
-        icon: "dashedEdge",
-        action: "edge",
-        edgeKind: "dependency",
-        defaultEdgeLabel: "«use»",
-      },
-    ],
-    advanced: [
-      {
-        id: "svc",
-        label: "领域服务 (Service)",
-        short: "领域服务",
-        icon: "service",
-        action: "place",
-        nodeType: "service",
-        semanticKind: "service",
-        stereotype: "«service»",
-        defaultName: "DomainService",
-        defaultW: 216,
-        defaultH: 116,
-      },
-      {
-        id: "enum",
-        label: "枚举 (Enum)",
-        short: "枚举",
-        icon: "enum",
-        action: "place",
-        nodeType: "enum",
-        semanticKind: "enum",
-        stereotype: "«enumeration»",
-        defaultName: "DomainStatus",
-        defaultW: 180,
-        defaultH: 110,
-      },
-      {
-        id: "agg",
-        label: "聚合 (Aggregation)",
-        short: "聚合",
-        icon: "compEdge",
-        action: "edge",
-        edgeKind: "aggregation",
-      },
-      {
-        id: "note",
-        label: "注释框 (Note)",
-        short: "注释框",
-        icon: "note",
-        action: "place",
-        nodeType: "note",
-        semanticKind: "note",
-        stereotype: "«note»",
-        defaultName: "设计说明",
-        defaultW: 180,
-        defaultH: 90,
-      },
-    ],
-  },
-  "state-machine": {
-    common: [
-      {
-        id: "st_init",
-        label: "初始状态 (●)",
-        short: "初始 (●)",
-        icon: "init",
-        action: "place",
-        nodeType: "initial-state",
-        semanticKind: "initial_state",
-        defaultName: "初始",
-        defaultW: 26,
-        defaultH: 26,
-      },
-      {
-        id: "st_state",
-        label: "状态 (State)",
-        short: "状态",
-        icon: "state",
-        action: "place",
-        nodeType: "state",
-        semanticKind: "state",
-        stereotype: "«state»",
-        defaultName: "NewState",
-        defaultW: 186,
-        defaultH: 94,
-      },
-      {
-        id: "st_final",
-        label: "终止状态 (◉)",
-        short: "终止 (◉)",
-        icon: "final",
-        action: "place",
-        nodeType: "final-state",
-        semanticKind: "final_state",
-        defaultName: "终态",
-        defaultW: 30,
-        defaultH: 30,
-      },
-      {
-        id: "st_trans",
-        label: "状态转换",
-        short: "状态转换",
-        icon: "edge",
-        action: "edge",
-        edgeKind: "transition",
-        defaultEdgeLabel: "event()",
-      },
-    ],
-    advanced: [
-      {
-        id: "st_note",
-        label: "守卫说明",
-        short: "守卫说明",
-        icon: "note",
-        action: "place",
-        nodeType: "note",
-        semanticKind: "note",
-        stereotype: "«note»",
-        defaultName: "状态守卫说明",
-        defaultW: 180,
-        defaultH: 90,
-      },
-    ],
-  },
-  "use-case": {
-    common: [
-      {
-        id: "actor",
-        label: "参与者 (Actor)",
-        short: "参与者",
-        icon: "actor",
-        action: "place",
-        nodeType: "actor",
-        semanticKind: "actor",
-        stereotype: "«actor»",
-        defaultName: "业务参与者",
-        defaultW: 88,
-        defaultH: 100,
-      },
-      {
-        id: "uc",
-        label: "用例 (Use Case)",
-        short: "用例",
-        icon: "usecase",
-        action: "place",
-        nodeType: "use-case",
-        semanticKind: "use_case",
-        stereotype: "«usecase»",
-        defaultName: "新业务用例",
-        defaultW: 170,
-        defaultH: 72,
-      },
-      {
-        id: "boundary",
-        label: "系统边界",
-        short: "系统边界",
-        icon: "boundary",
-        action: "place",
-        nodeType: "system-boundary",
-        semanticKind: "system_boundary",
-        defaultName: "子系统边界",
-        defaultW: 360,
-        defaultH: 240,
-      },
-      {
-        id: "uc_assoc",
-        label: "关联线",
-        short: "关联线",
-        icon: "edge",
-        action: "edge",
-        edgeKind: "association",
-      },
-      {
-        id: "include",
-        label: "包含 «include»",
-        short: "«include»",
-        icon: "dashedEdge",
-        action: "edge",
-        edgeKind: "include",
-        defaultEdgeLabel: "«include»",
-      },
-    ],
-    advanced: [
-      {
-        id: "extend",
-        label: "扩展 «extend»",
-        short: "«extend»",
-        icon: "dashedEdge",
-        action: "edge",
-        edgeKind: "extend",
-        defaultEdgeLabel: "«extend»",
-      },
-      {
-        id: "uc_note",
-        label: "注释框",
-        short: "注释框",
-        icon: "note",
-        action: "place",
-        nodeType: "note",
-        semanticKind: "note",
-        stereotype: "«note»",
-        defaultName: "用例补充说明",
-        defaultW: 180,
-        defaultH: 90,
-      },
-    ],
-  },
-  sequence: {
-    common: [
-      {
-        id: "lifeline",
-        label: "生命线 (Lifeline)",
-        short: "生命线",
-        icon: "lifeline",
-        action: "place",
-        nodeType: "lifeline",
-        semanticKind: "lifeline",
-        defaultName: "Participant",
-        defaultW: 146,
-        defaultH: 360,
-      },
-      {
-        id: "sync",
-        label: "同步消息",
-        short: "同步消息",
-        icon: "edge",
-        action: "edge",
-        edgeKind: "sync-message",
-        defaultEdgeLabel: "call()",
-      },
-      {
-        id: "ret",
-        label: "返回消息",
-        short: "返回消息",
-        icon: "dashedEdge",
-        action: "edge",
-        edgeKind: "return-message",
-        defaultEdgeLabel: "result",
-      },
-      {
-        id: "frag",
-        label: "组合片段 (alt/opt)",
-        short: "组合片段",
-        icon: "fragment",
-        action: "place",
-        nodeType: "combined-fragment",
-        semanticKind: "combined_fragment",
-        defaultName: "alt",
-        defaultW: 420,
-        defaultH: 160,
-      },
-    ],
-    advanced: [
-      {
-        id: "async",
-        label: "异步消息",
-        short: "异步消息",
-        icon: "edge",
-        action: "edge",
-        edgeKind: "async-message",
-        defaultEdgeLabel: "emitEvent()",
-      },
-      {
-        id: "seq_note",
-        label: "时序注释",
-        short: "时序注释",
-        icon: "note",
-        action: "place",
-        nodeType: "note",
-        semanticKind: "note",
-        stereotype: "«note»",
-        defaultName: "交互约束说明",
-        defaultW: 180,
-        defaultH: 90,
-      },
-    ],
-  },
-  "entity-relationship": {
-    common: [
-      {
-        id: "table",
-        label: "数据表 (Table)",
-        short: "数据表",
-        icon: "table",
-        action: "place",
-        nodeType: "table",
-        semanticKind: "table",
-        stereotype: "«table»",
-        defaultName: "t_new_table",
-        defaultW: 250,
-        defaultH: 145,
-      },
-      {
-        id: "er1n",
-        label: "1 : 1..* 识别关系",
-        short: "1:1..* 识别",
-        icon: "edge",
-        action: "edge",
-        edgeKind: "er-identifying",
-        defaultEdgeLabel: "contains",
-      },
-      {
-        id: "er0n",
-        label: "1 : 0..* 非识别",
-        short: "1:0..* 非识别",
-        icon: "dashedEdge",
-        action: "edge",
-        edgeKind: "er-non-identifying",
-        defaultEdgeLabel: "ref",
-      },
-    ],
-    advanced: [
-      {
-        id: "er_note",
-        label: "表注释",
-        short: "表注释",
-        icon: "note",
-        action: "place",
-        nodeType: "note",
-        semanticKind: "note",
-        stereotype: "«note»",
-        defaultName: "索引/分库说明",
-        defaultW: 180,
-        defaultH: 90,
-      },
-    ],
-  },
-};
-
 /**
  * 根据 `DiagramKind` 返回动态图元工具箱分类分组（常用展开 / 高级折叠）。
+ * 完整接入 astahMetamodel.ts 中的 15 种图表配置。
  */
 export function getToolboxGroups(kind: DiagramKind): ToolboxGroups {
-  if (TOOLBOX_MAP[kind]) {
-    return TOOLBOX_MAP[kind]!;
-  }
-  if (kind === "activity") {
-    return {
-      common: [
-        {
-          id: "act_init",
-          label: "开始节点",
-          short: "开始",
-          icon: "init",
-          action: "place",
-          nodeType: "initial-node",
-          semanticKind: "initial_node",
-          defaultName: "开始",
-          defaultW: 26,
-          defaultH: 26,
-        },
-        {
-          id: "act_action",
-          label: "动作 (Action)",
-          short: "动作",
-          icon: "state",
-          action: "place",
-          nodeType: "action",
-          semanticKind: "action",
-          defaultName: "执行动作",
-          defaultW: 168,
-          defaultH: 72,
-        },
-        {
-          id: "act_dec",
-          label: "分支判断",
-          short: "判断",
-          icon: "service",
-          action: "place",
-          nodeType: "decision",
-          semanticKind: "decision",
-          defaultName: "条件判断",
-          defaultW: 110,
-          defaultH: 60,
-        },
-        {
-          id: "act_flow",
-          label: "控制流",
-          short: "控制流",
-          icon: "edge",
-          action: "edge",
-          edgeKind: "control-flow",
-        },
-      ],
-      advanced: [
-        {
-          id: "act_final",
-          label: "结束节点",
-          short: "结束",
-          icon: "final",
-          action: "place",
-          nodeType: "final-node",
-          semanticKind: "final_node",
-          defaultName: "结束",
-          defaultW: 30,
-          defaultH: 30,
-        },
-      ],
-    };
-  }
-  return TOOLBOX_MAP["class"]!;
+  return getToolboxGroupsForDiagram(kind);
 }
 
 export type PaletteCategory =
@@ -1134,4 +563,84 @@ export function buildNodeViewUpdateOp(
       ...patch,
     },
   };
+}
+
+/** 创建或更新包节点 BatchOp */
+export function buildCreatePackageOps(
+  name: string,
+  parentId?: string | null
+): BatchOp[] {
+  const trimmed = name.trim();
+  if (!trimmed) return [];
+  return [
+    {
+      op: "upsert_package",
+      ref_id: "pkg_new",
+      name: trimmed,
+      parent_id: parentId ?? null,
+    },
+  ];
+}
+
+/** 创建新图表 BatchOp（自动回填图种默认分层 level） */
+export function buildCreateDiagramOps(params: {
+  kind: DiagramKind;
+  name: string;
+  level?: DiagramLevel;
+  ownerPackageId?: string | null;
+  ownerElementId?: string | null;
+  parentDiagramId?: string | null;
+}): { diagramRefId: string; ops: BatchOp[] } {
+  const meta = getDiagramKindMeta(params.kind);
+  const diagramRefId = "diag_new";
+  const resolvedName = params.name.trim() || meta.label;
+  return {
+    diagramRefId,
+    ops: [
+      {
+        op: "create_diagram",
+        ref_id: diagramRefId,
+        kind: params.kind,
+        name: resolvedName,
+        level: params.level ?? meta.defaultLevel,
+        owner_package_id: params.ownerPackageId ?? null,
+        owner_element_id: params.ownerElementId ?? null,
+        parent_diagram_id: params.parentDiagramId ?? null,
+        agent_added: false,
+      },
+    ],
+  };
+}
+
+/** 将模型库已有语义元素投影到目标画布（按图种与元素类型自动推断 node_type 与默认尺寸） */
+export function buildProjectExistingElementToDiagramOps(params: {
+  diagram: DiagramDocument;
+  element: SemanticElement;
+  x: number;
+  y: number;
+}): BatchOp[] {
+  const { diagram, element, x, y } = params;
+  const spec = inferNodePresentationDefaults(diagram.kind, element.kind);
+  return [
+    {
+      op: "add_node_presentation",
+      diagram_id: diagram.id,
+      element_id: element.id,
+      node_type: spec.nodeType,
+      x: Math.round(x),
+      y: Math.round(y),
+      w: spec.w,
+      h: spec.h,
+      pinned: false,
+      parent_node_id: null,
+      view: {
+        show_attributes: true,
+        show_operations: true,
+        hide_private: false,
+        color_token: "",
+        edge_style: "orthogonal",
+        collapsed: false,
+      },
+    },
+  ];
 }

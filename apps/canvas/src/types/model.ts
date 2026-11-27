@@ -312,6 +312,8 @@ export interface EdgePresentation {
   kind: RelationKind;
   source_node_id: string;
   target_node_id: string;
+  source_handle?: string | null;
+  target_handle?: string | null;
   label: string;
   style: EdgeRouteStyle;
   waypoints: Point2D[];
@@ -641,6 +643,8 @@ export type BatchOp =
       kind: RelationKind;
       source_node_id: string;
       target_node_id: string;
+      source_handle?: string | null;
+      target_handle?: string | null;
       label?: string;
       style?: EdgeRouteStyle;
       waypoints?: Point2D[];
@@ -652,6 +656,11 @@ export type BatchOp =
       op: "update_edge_presentation";
       diagram_id: string;
       edge_id: string;
+      kind?: RelationKind;
+      source_node_id?: string;
+      target_node_id?: string;
+      source_handle?: string | null;
+      target_handle?: string | null;
       label?: string;
       style?: EdgeRouteStyle;
       waypoints?: Point2D[];

@@ -29,6 +29,7 @@ import type {
   ErDisplayMode,
   NodePresentation,
   ProjectDocument,
+  RelationEnd,
   RelationKind,
   RequirementCategory,
   RequirementPriority,
@@ -101,6 +102,11 @@ export function RightInspector({
   const [memberDslInput, setMemberDslInput] = useState("");
 
   const [edgeLabel, setEdgeLabel] = useState("");
+  const [edgeStereotype, setEdgeStereotype] = useState("");
+  const [edgeSrcRole, setEdgeSrcRole] = useState("");
+  const [edgeSrcMult, setEdgeSrcMult] = useState("");
+  const [edgeTgtRole, setEdgeTgtRole] = useState("");
+  const [edgeTgtMult, setEdgeTgtMult] = useState("");
 
   const elemDiagIndex = buildElementDiagramIndex(project);
   const traceRowMap = new Map(
@@ -187,8 +193,22 @@ export function RightInspector({
   useEffect(() => {
     if (selectedEdge) {
       setEdgeLabel(selectedEdge.label);
+      setEdgeStereotype(selectedRelation?.stereotype ?? "");
+      setEdgeSrcRole(selectedRelation?.source_end.role ?? "");
+      setEdgeSrcMult(selectedRelation?.source_end.multiplicity ?? "");
+      setEdgeTgtRole(selectedRelation?.target_end.role ?? "");
+      setEdgeTgtMult(selectedRelation?.target_end.multiplicity ?? "");
     }
-  }, [selectedEdge?.id, selectedEdge?.label]);
+  }, [
+    selectedEdge?.id,
+    selectedEdge?.label,
+    selectedRelation?.id,
+    selectedRelation?.stereotype,
+    selectedRelation?.source_end.role,
+    selectedRelation?.source_end.multiplicity,
+    selectedRelation?.target_end.role,
+    selectedRelation?.target_end.multiplicity,
+  ]);
 
   const renderRequirementInspector = () => {
     if (!selectedReq && selectedClause) {
@@ -844,22 +864,64 @@ export function RightInspector({
           activeDiagram.kind === "entity-relationship"
             ? ["er-identifying", "er-non-identifying"]
             : activeDiagram.kind === "state-machine"
-              ? ["transition"]
+              ? ["transition", "note-link"]
               : activeDiagram.kind === "data-flow"
-                ? ["data-flow"]
-                : [
-                    "association",
-                    "generalization",
-                    "realization",
-                    "composition",
-                    "aggregation",
-                    "dependency",
-                    "include",
-                    "extend",
-                    "sync-message",
-                    "async-message",
-                    "return-message",
-                  ];
+                ? ["data-flow", "control-flow", "note-link"]
+                : activeDiagram.kind === "activity"
+                  ? ["control-flow", "data-flow", "note-link"]
+                  : activeDiagram.kind === "requirement"
+                    ? ["derive", "satisfy", "verify", "trace", "dependency", "note-link"]
+                    : activeDiagram.kind === "sequence" ||
+                        activeDiagram.kind === "communication" ||
+                        activeDiagram.kind === "timing"
+                      ? ["sync-message", "async-message", "return-message", "note-link"]
+                      : [
+                          "association",
+                          "generalization",
+                          "realization",
+                          "composition",
+                          "aggregation",
+                          "dependency",
+                          "include",
+                          "extend",
+                          "trace",
+                          "note-link",
+                        ];
+
+        const commitRelationPatch = (
+          summary: string,
+          patch: Partial<{
+            kind: RelationKind;
+            name: string;
+            stereotype: string | null;
+            source_end: RelationEnd;
+            target_end: RelationEnd;
+          }>
+        ) => {
+          if (!selectedRelation) return;
+          void onCommitBatch(summary, [
+            {
+              op: "upsert_relation",
+              id: selectedRelation.id,
+              kind: patch.kind ?? selectedRelation.kind,
+              name: patch.name ?? selectedRelation.name,
+              source_id: selectedRelation.source_id,
+              target_id: selectedRelation.target_id,
+              stereotype:
+                patch.stereotype !== undefined
+                  ? patch.stereotype
+                  : (selectedRelation.stereotype ?? null),
+              guard: selectedRelation.guard ?? null,
+              effect: selectedRelation.effect ?? null,
+              source_end: patch.source_end ?? selectedRelation.source_end,
+              target_end: patch.target_end ?? selectedRelation.target_end,
+            },
+          ]);
+        };
+
+        const isTargetNavigable =
+          selectedRelation?.target_end.navigable ??
+          selectedEdge.kind !== "association";
 
         return (
           <>
@@ -914,46 +976,19 @@ export function RightInspector({
                   value={selectedEdge.kind}
                   onChange={(e) => {
                     const nextKind = e.target.value as RelationKind;
-                    const ops: BatchOp[] = [];
-                    if (selectedRelation) {
-                      ops.push({
-                        op: "upsert_relation",
-                        id: selectedRelation.id,
+                    void onCommitBatch(`修改关系类型为 ${nextKind}`, [
+                      {
+                        op: "update_edge_presentation",
+                        diagram_id: activeDiagram.id,
+                        edge_id: selectedEdge.id,
                         kind: nextKind,
-                        name: selectedRelation.name,
-                        source_id: selectedRelation.source_id,
-                        target_id: selectedRelation.target_id,
-                        stereotype: selectedRelation.stereotype ?? null,
-                        guard: selectedRelation.guard ?? null,
-                        effect: selectedRelation.effect ?? null,
-                        source_end: selectedRelation.source_end,
-                        target_end: selectedRelation.target_end,
-                      });
-                    }
-                    // 重新更新边展示通过 remove + add 或者仅修改关系，这里删除旧边再加新边以保留 kind
-                    ops.push({
-                      op: "remove_edge_presentation",
-                      diagram_id: activeDiagram.id,
-                      edge_id: selectedEdge.id,
-                    });
-                    ops.push({
-                      op: "add_edge_presentation",
-                      id: selectedEdge.id,
-                      diagram_id: activeDiagram.id,
-                      relation_id: selectedEdge.relation_id ?? null,
-                      kind: nextKind,
-                      source_node_id: selectedEdge.source_node_id,
-                      target_node_id: selectedEdge.target_node_id,
-                      label: selectedEdge.label,
-                      style: selectedEdge.style,
-                      waypoints: selectedEdge.waypoints,
-                      y_offset: selectedEdge.y_offset ?? null,
-                      source_label: selectedEdge.source_label ?? null,
-                      target_label: selectedEdge.target_label ?? null,
-                    });
-                    void onCommitBatch(`修改关系类型为 ${nextKind}`, ops);
+                      },
+                    ]);
                   }}
                 >
+                  {!relKinds.includes(selectedEdge.kind) && (
+                    <option value={selectedEdge.kind}>{selectedEdge.kind}</option>
+                  )}
                   {relKinds.map((k) => (
                     <option key={k} value={k}>
                       {k}
@@ -983,6 +1018,139 @@ export function RightInspector({
               </div>
             </div>
 
+            {selectedRelation && (
+              <>
+                <div className="field-group">
+                  <label className="field-label">构造型 (Stereotype)</label>
+                  <input
+                    className="field-input"
+                    value={edgeStereotype}
+                    onChange={(e) => setEdgeStereotype(e.target.value)}
+                    placeholder="如 «use», «bind», «include»"
+                    onBlur={() => {
+                      const nextStereo = edgeStereotype.trim() || null;
+                      if (nextStereo !== (selectedRelation.stereotype ?? null)) {
+                        commitRelationPatch("更新关系构造型", {
+                          stereotype: nextStereo,
+                        });
+                      }
+                    }}
+                  />
+                </div>
+
+                <label
+                  className="toggle-row"
+                  style={{ cursor: "pointer", marginBottom: 8 }}
+                >
+                  <span>目标端导航箭头 (Navigable)</span>
+                  <input
+                    type="checkbox"
+                    checked={isTargetNavigable}
+                    onChange={(e) =>
+                      commitRelationPatch("切换目标端导航箭头", {
+                        target_end: {
+                          ...selectedRelation.target_end,
+                          navigable: e.target.checked,
+                        },
+                      })
+                    }
+                  />
+                </label>
+
+                <div className="field-row-2">
+                  <div>
+                    <label className="field-label">源端角色名 (Role)</label>
+                    <input
+                      className="field-input"
+                      value={edgeSrcRole}
+                      onChange={(e) => setEdgeSrcRole(e.target.value)}
+                      placeholder="如 owner"
+                      onBlur={() => {
+                        const nextRole = edgeSrcRole.trim() || null;
+                        if (nextRole !== (selectedRelation.source_end.role ?? null)) {
+                          commitRelationPatch("更新源端角色名", {
+                            source_end: {
+                              ...selectedRelation.source_end,
+                              role: nextRole,
+                            },
+                          });
+                        }
+                      }}
+                    />
+                  </div>
+                  <div>
+                    <label className="field-label">源端多重性</label>
+                    <input
+                      className="field-input"
+                      value={edgeSrcMult}
+                      onChange={(e) => setEdgeSrcMult(e.target.value)}
+                      placeholder="1 / 0..1 / *"
+                      onBlur={() => {
+                        const nextMult = edgeSrcMult.trim() || null;
+                        if (
+                          nextMult !==
+                          (selectedRelation.source_end.multiplicity ?? null)
+                        ) {
+                          commitRelationPatch("更新源端多重性", {
+                            source_end: {
+                              ...selectedRelation.source_end,
+                              multiplicity: nextMult,
+                            },
+                          });
+                        }
+                      }}
+                    />
+                  </div>
+                </div>
+
+                <div className="field-row-2">
+                  <div>
+                    <label className="field-label">目标端角色名 (Role)</label>
+                    <input
+                      className="field-input"
+                      value={edgeTgtRole}
+                      onChange={(e) => setEdgeTgtRole(e.target.value)}
+                      placeholder="如 items"
+                      onBlur={() => {
+                        const nextRole = edgeTgtRole.trim() || null;
+                        if (nextRole !== (selectedRelation.target_end.role ?? null)) {
+                          commitRelationPatch("更新目标端角色名", {
+                            target_end: {
+                              ...selectedRelation.target_end,
+                              role: nextRole,
+                            },
+                          });
+                        }
+                      }}
+                    />
+                  </div>
+                  <div>
+                    <label className="field-label">目标端多重性</label>
+                    <input
+                      className="field-input"
+                      value={edgeTgtMult}
+                      onChange={(e) => setEdgeTgtMult(e.target.value)}
+                      placeholder="0..* / 1..*"
+                      onBlur={() => {
+                        const nextMult = edgeTgtMult.trim() || null;
+                        if (
+                          nextMult !==
+                          (selectedRelation.target_end.multiplicity ?? null)
+                        ) {
+                          commitRelationPatch("更新目标端多重性", {
+                            target_end: {
+                              ...selectedRelation.target_end,
+                              multiplicity: nextMult,
+                            },
+                          });
+                        }
+                      }}
+                    />
+                  </div>
+                </div>
+              </>
+            )}
+
             {activeDiagram.kind === "entity-relationship" &&
               selectedRelation && (
                 <div className="field-row-2">
@@ -992,21 +1160,12 @@ export function RightInspector({
                       className="field-select"
                       value={selectedRelation.source_end.cardinality ?? "one"}
                       onChange={(e) =>
-                        void onCommitBatch("更新 ER 源端基数", [
-                          {
-                            op: "upsert_relation",
-                            id: selectedRelation.id,
-                            kind: selectedRelation.kind,
-                            name: selectedRelation.name,
-                            source_id: selectedRelation.source_id,
-                            target_id: selectedRelation.target_id,
-                            source_end: {
-                              ...selectedRelation.source_end,
-                              cardinality: e.target.value as ErCardinality,
-                            },
-                            target_end: selectedRelation.target_end,
+                        commitRelationPatch("更新 ER 源端基数", {
+                          source_end: {
+                            ...selectedRelation.source_end,
+                            cardinality: e.target.value as ErCardinality,
                           },
-                        ])
+                        })
                       }
                     >
                       <option value="one">1 (||)</option>
@@ -1023,21 +1182,12 @@ export function RightInspector({
                         selectedRelation.target_end.cardinality ?? "one-many"
                       }
                       onChange={(e) =>
-                        void onCommitBatch("更新 ER 目标端基数", [
-                          {
-                            op: "upsert_relation",
-                            id: selectedRelation.id,
-                            kind: selectedRelation.kind,
-                            name: selectedRelation.name,
-                            source_id: selectedRelation.source_id,
-                            target_id: selectedRelation.target_id,
-                            source_end: selectedRelation.source_end,
-                            target_end: {
-                              ...selectedRelation.target_end,
-                              cardinality: e.target.value as ErCardinality,
-                            },
+                        commitRelationPatch("更新 ER 目标端基数", {
+                          target_end: {
+                            ...selectedRelation.target_end,
+                            cardinality: e.target.value as ErCardinality,
                           },
-                        ])
+                        })
                       }
                     >
                       <option value="one">1 (||)</option>
@@ -1068,6 +1218,26 @@ export function RightInspector({
             >
               从当前图移除连线
             </button>
+            {selectedRelation && (
+              <button
+                className="tx-action-btn"
+                style={{
+                  width: "100%",
+                  marginTop: 6,
+                  color: "var(--status-danger)",
+                }}
+                onClick={() =>
+                  void onCommitBatch("从模型库彻底删除关系", [
+                    {
+                      op: "delete_relation",
+                      id: selectedRelation.id,
+                    },
+                  ])
+                }
+              >
+                从模型库彻底删除关系
+              </button>
+            )}
           </>
         );
       }

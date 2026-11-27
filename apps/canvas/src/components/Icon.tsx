@@ -43,7 +43,21 @@ export type IconName =
   | "genEdge"
   | "compEdge"
   | "note"
-  | "trash";
+  | "trash"
+  | "package"
+  | "component"
+  | "node"
+  | "artifact"
+  | "port"
+  | "decision"
+  | "fork"
+  | "swimlane"
+  | "requirement"
+  | "testcase"
+  | "topic"
+  | "text"
+  | "navEdge"
+  | "selfLoop";
 
 const ICON_PATHS: Record<IconName, string> = {
   brand:
@@ -110,48 +124,107 @@ const ICON_PATHS: Record<IconName, string> = {
   note: '<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"></path><path d="M14 3v6h6"></path>',
   trash:
     '<path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14"></path>',
+  package:
+    '<path d="M3 7a1.5 1.5 0 0 1 1.5-1.5H10l1.5 2H19.5A1.5 1.5 0 0 1 21 9v10a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 19z"></path><path d="M3 8.5h18"></path>',
+  component:
+    '<rect x="6" y="4" width="15" height="16" rx="1.5"></rect><rect x="3" y="7" width="6" height="3.5" rx="0.5"></rect><rect x="3" y="13.5" width="6" height="3.5" rx="0.5"></rect>',
+  node: '<path d="M4 8l4-4h12v12l-4 4H4z"></path><path d="M4 8h12v12M16 8l4-4"></path>',
+  artifact:
+    '<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"></path><path d="M14 3v6h6M8 13h8M8 17h5"></path>',
+  port: '<rect x="5" y="5" width="14" height="14" rx="1.5"></rect><rect x="2" y="9.5" width="5" height="5" rx="0.5" fill="currentColor"></rect>',
+  decision: '<path d="M12 3l9 9-9 9-9-9z"></path>',
+  fork: '<path d="M4 12h16" stroke-width="3" stroke-linecap="round"></path><path d="M12 4v8M8 12v8M16 12v8"></path>',
+  swimlane:
+    '<rect x="3" y="4" width="18" height="16" rx="1.5"></rect><path d="M12 4v16M3 8.5h18"></path>',
+  requirement:
+    '<rect x="3" y="4" width="18" height="16" rx="1.5"></rect><path d="M3 10h18M7 14h10M7 17h6"></path>',
+  testcase:
+    '<rect x="3" y="4" width="18" height="16" rx="1.5"></rect><path d="m8 12 2.5 2.5L16 9"></path>',
+  topic:
+    '<rect x="3" y="7" width="12" height="10" rx="5"></rect><path d="M15 12h6M18 8l3 4-3 4"></path>',
+  text: '<path d="M5 6h14M12 6v13M9 19h6"></path>',
+  navEdge: '<path d="M4 12h15M14 7l5 5-5 5"></path>',
+  selfLoop:
+    '<path d="M8 17H6a3 3 0 0 1-3-3V8a3 3 0 0 1 3-3h9a3 3 0 0 1 3 3v4"></path><path d="m15 9 3 3 3-3"></path>',
 };
 
+/**
+ * 完整覆盖全部 36 种 SemanticKind 的图标映射函数。
+ */
 export function iconNameForSemanticKind(kind: SemanticKind): IconName {
   switch (kind) {
-    case "table":
-      return "table";
+    case "class":
+    case "abstract_class":
+    case "value_object":
+      return "class";
+    case "interface":
+      return "interface";
+    case "enum":
+    case "er_domain":
+      return "enum";
+    case "service":
+      return "service";
+    case "component":
+      return "component";
+    case "node":
+      return "node";
+    case "artifact":
+      return "artifact";
+    case "port":
+      return "port";
     case "actor":
       return "actor";
     case "use_case":
       return "usecase";
     case "system_boundary":
       return "boundary";
-    case "service":
-      return "service";
-    case "interface":
-      return "interface";
-    case "enum":
-      return "enum";
-    case "process":
-      return "process";
-    case "external_entity":
-      return "entity";
-    case "data_store":
-      return "store";
-    case "state":
-      return "state";
-    case "initial_state":
-    case "initial_node":
-      return "init";
-    case "final_state":
-    case "final_node":
-      return "final";
     case "lifeline":
       return "lifeline";
     case "combined_fragment":
       return "fragment";
+    case "action":
+    case "process":
+      return "process";
+    case "decision":
+    case "choice_state":
+      return "decision";
+    case "fork_join":
+      return "fork";
+    case "swimlane":
+      return "swimlane";
+    case "initial_node":
+    case "initial_state":
+      return "init";
+    case "final_node":
+    case "final_state":
+      return "final";
+    case "object_node":
+    case "external_entity":
+      return "entity";
+    case "state":
+      return "state";
+    case "data_store":
+      return "store";
+    case "table":
+      return "table";
+    case "requirement":
+      return "requirement";
+    case "test_case":
+      return "testcase";
+    case "mind_topic":
+      return "topic";
     case "note":
-    case "text":
       return "note";
-    default:
-      return "class";
+    case "text":
+      return "text";
   }
+}
+
+/**
+ * 语义元素图标别名（等价于 iconNameForSemanticKind）。
+ */
+export function iconForElementKind(kind: SemanticKind): IconName {
+  return iconNameForSemanticKind(kind);
 }
 
 export interface IconProps {

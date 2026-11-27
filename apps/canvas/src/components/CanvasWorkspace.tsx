@@ -1,11 +1,10 @@
 /**
  * `@xyflow/react` 多标签建模画布工作区：
- * - 管理 `📄 项目需求` 与打开的图表标签页、新建图表弹窗；
- * - 左上情境父子图面包屑（L0 ➔ L1 ➔ L2 + `↑ 返回父图`）；
- * - 挂载全局 SVG `<defs>`（UML / IE Crow's Foot 端点标记）；
- * - 支持图元放置模式、两步或拖拽连线模式、双击浮动 `QuickEditBar`、右键菜单、
- *   从模型树拖拽需求到节点建立绑定、`Delete`（仅移除视图投影）与 `Ctrl+Delete`（级联删库）；
- * - 右下角集成 `整理布局`（调用 `run_session_layout`）、缩放、Minimap 与 `Coverage Lens` 开关。
+ * - 记忆每张图的独立视口并在切换后无跳变恢复，彻底修复拖动节点视角跳回问题；
+ * - 支持 `ConnectionMode.Loose` 12 锚点自由连线、自环连线、连线端点重连 (`onReconnect`) 与边右键/双击编辑；
+ * - 未激活特定线工具时拖拽或点击连线自动弹出 `RelationPickerPopup` 智能语义关系选择器；
+ * - 支持从左侧模型树拖拽语义元素直接投影至画布、包容器节点创建与节点尺寸调整持久化；
+ * - 升级新建图表弹窗以卡片分类网格完整覆盖全部 15 种图表类型并支持选择归属包。
  */
 
 import {
@@ -14,11 +13,13 @@ import {
   useMemo,
   useRef,
   useState,
+  type DragEvent,
   type MouseEvent as ReactMouseEvent,
 } from "react";
 import {
   Background,
   BackgroundVariant,
+  ConnectionMode,
   MiniMap,
   ReactFlow,
   ReactFlowProvider,
@@ -29,18 +30,28 @@ import {
   type NodeChange,
   type NodeTypes,
   type OnNodeDrag,
+  type OnReconnect,
+  type Viewport,
 } from "@xyflow/react";
 import {
+  ALL_DIAGRAM_KINDS,
+  getDiagramKindMeta,
+  getToolboxGroupsForDiagram,
+  getValidRelationsForConnection,
+  type RelationOption,
+  type ToolboxItem,
+} from "../store/astahMetamodel";
+import {
   BUILTIN_REQ_VIEW_ID,
+  buildCreatePackageOps,
   buildDeleteElementOp,
   buildDiagramBreadcrumbs,
   buildElementDiagramIndex,
   buildNodeViewUpdateOp,
+  buildProjectExistingElementToDiagramOps,
   buildRemoveNodePresentationOp,
   buildToggleRequirementBindingOp,
   getChildDiagramsOfElement,
-  getDiagramKindMeta,
-  type ToolboxItem,
 } from "../store/workbenchHelpers";
 import type {
   BatchOp,
@@ -58,6 +69,7 @@ import { ModelingEdge, type ModelingFlowEdge } from "./edges/ModelingEdge";
 import { Icon } from "./Icon";
 import { PolymorphicNode, type ModelingFlowNode } from "./nodes/PolymorphicNode";
 import { QuickEditBar } from "./QuickEditBar";
+import { RelationPickerPopup } from "./RelationPickerPopup";
 
 const nodeTypes: NodeTypes = {
   polymorphic: PolymorphicNode,
@@ -66,6 +78,17 @@ const nodeTypes: NodeTypes = {
 const edgeTypes: EdgeTypes = {
   modeling: ModelingEdge,
 };
+
+const CONTAINER_NODE_TYPES = new Set([
+  "system-boundary",
+  "system_boundary",
+  "boundary",
+  "swimlane",
+  "combined-fragment",
+  "combined_fragment",
+  "fragment",
+  "package",
+]);
 
 export interface CanvasWorkspaceProps {
   project: ProjectDocument;
@@ -85,6 +108,18 @@ export interface CanvasWorkspaceProps {
   onRunLayout: (diagramId: string, preservePinned: boolean) => Promise<void>;
   onZoomChange: (zoomPct: number) => void;
   onNotify: (msg: string) => void;
+}
+
+interface PendingConnectionPicker {
+  x: number;
+  y: number;
+  sourceNodeId: string;
+  targetNodeId: string;
+  sourceHandle: string | null;
+  targetHandle: string | null;
+  sourceTitle: string;
+  targetTitle: string;
+  options: RelationOption[];
 }
 
 function defaultEdgeLabelForKind(kind: RelationKind): string {
@@ -125,23 +160,56 @@ function CanvasInner({
   onZoomChange,
   onNotify,
 }: CanvasWorkspaceProps) {
-  const { fitView, screenToFlowPosition, zoomIn, zoomOut, setCenter, getZoom } =
-    useReactFlow();
+  const {
+    fitView,
+    screenToFlowPosition,
+    zoomIn,
+    zoomOut,
+    setCenter,
+    setViewport,
+    getZoom,
+  } = useReactFlow();
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
+  // 持久化记忆每张图表当前的平移与缩放状态，切换标签后无跳变恢复
+  const viewportByDiagramRef = useRef<Record<string, Viewport>>({});
+  // 防止节点数组变化导致同一 focusNodeRequest 重复触发 setCenter
+  const handledFocusNonceRef = useRef<number | null>(null);
+  // 追踪画布指针最新屏幕坐标用于连线关系选择器浮层定位
+  const lastPointerPosRef = useRef<{ x: number; y: number }>({ x: 420, y: 280 });
+
   const [flowNodes, setFlowNodes] = useState<ModelingFlowNode[]>([]);
   const [flowEdges, setFlowEdges] = useState<ModelingFlowEdge[]>([]);
   const [minimapOpen, setMinimapOpen] = useState(false);
   const [pendingLinkSourceNodeId, setPendingLinkSourceNodeId] = useState<string | null>(
     null
   );
+  const [pendingConnectionPicker, setPendingConnectionPicker] =
+    useState<PendingConnectionPicker | null>(null);
   const [quickEditNodeId, setQuickEditNodeId] = useState<string | null>(null);
   const [quickEditPos, setQuickEditPos] = useState<{ left: number; top: number }>({
     left: 60,
     top: 60,
   });
+  const [edgeLabelEdit, setEdgeLabelEdit] = useState<{
+    edgeId: string;
+    x: number;
+    y: number;
+    value: string;
+  } | null>(null);
   const [contextMenu, setContextMenu] = useState<{
     nodeId: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [paneContextMenu, setPaneContextMenu] = useState<{
+    x: number;
+    y: number;
+    flowX: number;
+    flowY: number;
+  } | null>(null);
+  const [edgeContextMenu, setEdgeContextMenu] = useState<{
+    edgeId: string;
     x: number;
     y: number;
   } | null>(null);
@@ -163,6 +231,13 @@ function CanvasInner({
     () => buildDiagramBreadcrumbs(project.diagrams, activeDiagram.id),
     [project.diagrams, activeDiagram.id]
   );
+
+  const closeAllFloatingMenus = useCallback(() => {
+    setContextMenu(null);
+    setPaneContextMenu(null);
+    setEdgeContextMenu(null);
+    setDrillMenu(null);
+  }, []);
 
   const handleDrillDown = useCallback(
     (nodeId: string, childDiagrams: DiagramDocument[]) => {
@@ -200,6 +275,21 @@ function CanvasInner({
     [project.elements, project.requirements, onCommitBatch, onNotify]
   );
 
+  const handleResizeNode = useCallback(
+    (nodeId: string, w: number, h: number) => {
+      void onCommitBatch("调整节点尺寸", [
+        {
+          op: "update_node_presentation",
+          diagram_id: activeDiagram.id,
+          node_id: nodeId,
+          w: Math.max(24, Math.round(w)),
+          h: Math.max(20, Math.round(h)),
+        },
+      ]);
+    },
+    [activeDiagram.id, onCommitBatch]
+  );
+
   // 将后端 DiagramDocument 同步为 React Flow 节点与边
   useEffect(() => {
     const selectedNodeId = selection.type === "node" ? selection.nodeId : null;
@@ -212,17 +302,13 @@ function CanvasInner({
       const childDiagrams = np.element_id
         ? getChildDiagramsOfElement(project, np.element_id)
         : [];
-      const isBoundaryOrFrag =
-        np.node_type === "system-boundary" ||
-        np.node_type === "boundary" ||
-        np.node_type === "combined-fragment" ||
-        np.node_type === "fragment";
+      const isContainer = CONTAINER_NODE_TYPES.has(np.node_type.toLowerCase());
       return {
         id: np.id,
         type: "polymorphic",
         position: { x: np.x, y: np.y },
         selected: selectedNodeId === np.id,
-        zIndex: isBoundaryOrFrag ? 0 : 5,
+        zIndex: isContainer ? 0 : 5,
         data: {
           presentation: np,
           element,
@@ -234,9 +320,13 @@ function CanvasInner({
           isLinkSource: pendingLinkSourceNodeId === np.id,
           onDrillDown: handleDrillDown,
           onDropRequirement: handleDropRequirement,
+          onResizeNode: handleResizeNode,
         },
       };
     });
+
+    // 容器型节点排在前面，确保内部业务图元可优先接收指针点击
+    mappedNodes.sort((a, b) => (a.zIndex ?? 5) - (b.zIndex ?? 5));
 
     const nodeIds = new Set(activeDiagram.nodes.map((n) => n.id));
     const mappedEdges: ModelingFlowEdge[] = activeDiagram.edges
@@ -246,6 +336,9 @@ function CanvasInner({
         type: "modeling",
         source: ep.source_node_id,
         target: ep.target_node_id,
+        sourceHandle: ep.source_handle ?? undefined,
+        targetHandle: ep.target_handle ?? undefined,
+        reconnectable: true,
         selected: selectedEdgeId === ep.id,
         data: {
           presentation: ep,
@@ -266,30 +359,59 @@ function CanvasInner({
     pendingLinkSourceNodeId,
     handleDrillDown,
     handleDropRequirement,
+    handleResizeNode,
   ]);
 
-  // 切换到新图表时适应视口 & 清空工具临时连线态
+  // 仅在切换图表 ID 时恢复或首次自适应视口，绝不随节点变更重置视角
   useEffect(() => {
     setPendingLinkSourceNodeId(null);
+    setPendingConnectionPicker(null);
     setQuickEditNodeId(null);
-    setContextMenu(null);
-    setDrillMenu(null);
+    setEdgeLabelEdit(null);
+    closeAllFloatingMenus();
+
+    const saved = viewportByDiagramRef.current[activeDiagram.id];
+    if (saved) {
+      void setViewport(saved, { duration: 0 });
+      onZoomChange(Math.round(saved.zoom * 100));
+      return;
+    }
+
+    if (
+      activeDiagram.zoom > 0 &&
+      (activeDiagram.pan_x !== 0 || activeDiagram.pan_y !== 0)
+    ) {
+      const persisted: Viewport = {
+        x: activeDiagram.pan_x,
+        y: activeDiagram.pan_y,
+        zoom: activeDiagram.zoom,
+      };
+      viewportByDiagramRef.current[activeDiagram.id] = persisted;
+      void setViewport(persisted, { duration: 0 });
+      onZoomChange(Math.round(persisted.zoom * 100));
+      return;
+    }
+
     const timer = setTimeout(() => {
       if (activeDiagram.nodes.length > 0) {
-        void fitView({ padding: 0.16, duration: 180 });
+        void fitView({ padding: 0.16, duration: 150 });
+      } else {
+        void setViewport({ x: 0, y: 0, zoom: 1 }, { duration: 0 });
       }
       onZoomChange(Math.round(getZoom() * 100));
     }, 40);
     return () => clearTimeout(timer);
   }, [activeDiagram.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // 定位并居中聚焦指定节点
+  // 定位并居中聚焦指定节点（每个 focusNodeRequest nonce 仅处理一次）
   useEffect(() => {
     if (!focusNodeRequest) return;
+    if (focusNodeRequest.nonce === handledFocusNonceRef.current) return;
     const target = activeDiagram.nodes.find(
       (n) => n.id === focusNodeRequest.nodeId
     );
     if (target) {
+      handledFocusNonceRef.current = focusNodeRequest.nonce;
       void setCenter(target.x + target.w / 2, target.y + target.h / 2, {
         zoom: Math.max(getZoom(), 0.9),
         duration: 240,
@@ -297,9 +419,9 @@ function CanvasInner({
     }
   }, [focusNodeRequest, activeDiagram.nodes, setCenter, getZoom]);
 
-  // 取消工具时清掉待连线起点
+  // 取消连线工具时清掉待连线起点
   useEffect(() => {
-    if (!activeTool || activeTool.action !== "edge") {
+    if (!activeTool || activeTool.mode !== "edge") {
       setPendingLinkSourceNodeId(null);
     }
   }, [activeTool]);
@@ -309,37 +431,55 @@ function CanvasInner({
   }, []);
 
   const handleNodeDragStop: OnNodeDrag<ModelingFlowNode> = useCallback(
-    (_ev, node) => {
-      const orig = activeDiagram.nodes.find((n) => n.id === node.id);
-      if (!orig) return;
-      const nx = Math.round(node.position.x);
-      const ny = Math.round(node.position.y);
-      if (Math.abs(nx - orig.x) < 1 && Math.abs(ny - orig.y) < 1) {
-        return;
+    (_ev, node, draggedNodes) => {
+      const targets =
+        draggedNodes && draggedNodes.length > 0 ? draggedNodes : [node];
+      const updates: NodeMoveUpdate[] = [];
+      for (const item of targets) {
+        const orig = activeDiagram.nodes.find((n) => n.id === item.id);
+        if (!orig) continue;
+        const nx = Math.round(item.position.x);
+        const ny = Math.round(item.position.y);
+        if (Math.abs(nx - orig.x) < 1 && Math.abs(ny - orig.y) < 1) {
+          continue;
+        }
+        updates.push({ node_id: item.id, x: nx, y: ny });
       }
-      void onMoveNodes(activeDiagram.id, [{ node_id: node.id, x: nx, y: ny }]);
+      if (updates.length > 0) {
+        void onMoveNodes(activeDiagram.id, updates);
+      }
     },
     [activeDiagram.id, activeDiagram.nodes, onMoveNodes]
   );
 
   const createEdgeBetweenNodes = useCallback(
-    async (
-      sourceNodeId: string,
-      targetNodeId: string,
-      kind: RelationKind,
-      defaultLabel?: string
-    ) => {
-      if (sourceNodeId === targetNodeId) {
-        onNotify("请选择不同的目标节点创建关系");
-        return;
-      }
+    async (params: {
+      sourceNodeId: string;
+      targetNodeId: string;
+      sourceHandle?: string | null;
+      targetHandle?: string | null;
+      kind: RelationKind;
+      label?: string;
+      navigableTarget?: boolean;
+      stereotype?: string;
+    }) => {
+      const {
+        sourceNodeId,
+        targetNodeId,
+        sourceHandle,
+        targetHandle,
+        kind,
+        label: customLabel,
+        navigableTarget,
+        stereotype,
+      } = params;
       const srcNode = activeDiagram.nodes.find((n) => n.id === sourceNodeId);
       const tgtNode = activeDiagram.nodes.find((n) => n.id === targetNodeId);
       if (!srcNode || !tgtNode) return;
 
       const ops: BatchOp[] = [];
       let relRef: string | null = null;
-      const label = defaultLabel ?? defaultEdgeLabelForKind(kind);
+      const label = customLabel ?? defaultEdgeLabelForKind(kind);
 
       if (srcNode.element_id && tgtNode.element_id) {
         relRef = "$rel_new";
@@ -352,14 +492,20 @@ function CanvasInner({
           name: label,
           source_id: srcNode.element_id,
           target_id: tgtNode.element_id,
+          stereotype: stereotype ?? null,
           source_end: isEr ? { cardinality: "one", multiplicity: "1" } : {},
           target_end: isEr
             ? {
                 cardinality:
                   kind === "er-identifying" ? "one-many" : "zero-many",
                 multiplicity: kind === "er-identifying" ? "1..*" : "0..*",
+                ...(navigableTarget !== undefined
+                  ? { navigable: navigableTarget }
+                  : {}),
               }
-            : {},
+            : navigableTarget !== undefined
+              ? { navigable: navigableTarget }
+              : {},
         });
       }
 
@@ -370,139 +516,259 @@ function CanvasInner({
         kind,
         source_node_id: srcNode.id,
         target_node_id: tgtNode.id,
+        source_handle: sourceHandle ?? null,
+        target_handle: targetHandle ?? null,
         label,
         style:
           activeDiagram.kind === "class" ||
-          activeDiagram.kind === "entity-relationship"
+          activeDiagram.kind === "entity-relationship" ||
+          activeDiagram.kind === "component" ||
+          activeDiagram.kind === "deployment"
             ? "orthogonal"
             : "straight",
       });
 
       await onCommitBatch(`创建连线 (${kind})`, ops);
     },
-    [activeDiagram, onCommitBatch, onNotify]
+    [activeDiagram, onCommitBatch]
+  );
+
+  const openRelationPickerForNodes = useCallback(
+    (params: {
+      sourceNodeId: string;
+      targetNodeId: string;
+      sourceHandle?: string | null;
+      targetHandle?: string | null;
+      clientX?: number;
+      clientY?: number;
+    }) => {
+      const sourceNode =
+        activeDiagram.nodes.find((n) => n.id === params.sourceNodeId) ?? null;
+      const targetNode =
+        activeDiagram.nodes.find((n) => n.id === params.targetNodeId) ?? null;
+      if (!sourceNode || !targetNode) return;
+
+      const sourceElement = sourceNode.element_id
+        ? (project.elements[sourceNode.element_id] ?? null)
+        : null;
+      const targetElement = targetNode.element_id
+        ? (project.elements[targetNode.element_id] ?? null)
+        : null;
+
+      const options = getValidRelationsForConnection({
+        diagramKind: activeDiagram.kind,
+        sourceElement,
+        sourceNode,
+        targetElement,
+        targetNode,
+      });
+      if (options.length === 0) return;
+
+      const rawX = params.clientX ?? lastPointerPosRef.current.x;
+      const rawY = params.clientY ?? lastPointerPosRef.current.y;
+      const clampedX = Math.max(12, Math.min(window.innerWidth - 280, rawX));
+      const clampedY = Math.max(12, Math.min(window.innerHeight - 340, rawY));
+
+      setPendingConnectionPicker({
+        x: clampedX,
+        y: clampedY,
+        sourceNodeId: params.sourceNodeId,
+        targetNodeId: params.targetNodeId,
+        sourceHandle: params.sourceHandle ?? null,
+        targetHandle: params.targetHandle ?? null,
+        sourceTitle: sourceElement?.name ?? sourceNode.custom_title ?? "源图元",
+        targetTitle: targetElement?.name ?? targetNode.custom_title ?? "目标图元",
+        options,
+      });
+    },
+    [activeDiagram.kind, activeDiagram.nodes, project.elements]
   );
 
   const handleConnect = useCallback(
     (conn: Connection) => {
       if (!conn.source || !conn.target) return;
-      const defaultKind: RelationKind =
-        activeTool?.action === "edge" && activeTool.edgeKind
-          ? activeTool.edgeKind
-          : activeDiagram.kind === "data-flow"
-            ? "data-flow"
-            : activeDiagram.kind === "state-machine"
-              ? "transition"
-              : activeDiagram.kind === "sequence"
-                ? "sync-message"
-                : activeDiagram.kind === "entity-relationship"
-                  ? "er-non-identifying"
-                  : "association";
-      void createEdgeBetweenNodes(
-        conn.source,
-        conn.target,
-        defaultKind,
-        activeTool?.defaultEdgeLabel
-      );
+      if (activeTool?.mode === "edge" && activeTool.edgeKind) {
+        void createEdgeBetweenNodes({
+          sourceNodeId: conn.source,
+          targetNodeId: conn.target,
+          sourceHandle: conn.sourceHandle,
+          targetHandle: conn.targetHandle,
+          kind: activeTool.edgeKind,
+          label: activeTool.defaultEdgeLabel,
+          navigableTarget: activeTool.navigableTarget,
+          stereotype: activeTool.stereotype,
+        });
+        return;
+      }
+
+      openRelationPickerForNodes({
+        sourceNodeId: conn.source,
+        targetNodeId: conn.target,
+        sourceHandle: conn.sourceHandle,
+        targetHandle: conn.targetHandle,
+      });
     },
-    [activeDiagram.kind, activeTool, createEdgeBetweenNodes]
+    [activeTool, createEdgeBetweenNodes, openRelationPickerForNodes]
+  );
+
+  const handleReconnect: OnReconnect<ModelingFlowEdge> = useCallback(
+    (oldEdge, newConn) => {
+      if (!newConn.source || !newConn.target) return;
+      void onCommitBatch("重连线端点", [
+        {
+          op: "update_edge_presentation",
+          diagram_id: activeDiagram.id,
+          edge_id: oldEdge.id,
+          source_node_id: newConn.source,
+          target_node_id: newConn.target,
+          source_handle: newConn.sourceHandle ?? null,
+          target_handle: newConn.targetHandle ?? null,
+        },
+      ]);
+    },
+    [activeDiagram.id, onCommitBatch]
+  );
+
+  const placeToolAtFlowPos = useCallback(
+    (tool: ToolboxItem, flowPos: { x: number; y: number }, clearTool: boolean) => {
+      const w = tool.defaultW ?? (tool.mode === "package" ? 240 : 180);
+      const h = tool.defaultH ?? (tool.mode === "package" ? 160 : 100);
+      const x = Math.max(10, Math.round(flowPos.x - w / 2));
+      const y = Math.max(10, Math.round(flowPos.y - h / 2));
+      const seqHint = project.next_seq;
+
+      if (tool.mode === "package") {
+        const pkgName = `${tool.defaultName ?? "新包"}${seqHint}`;
+        const ops: BatchOp[] = [
+          ...buildCreatePackageOps(
+            pkgName,
+            activeDiagram.owner_package_id ?? null
+          ),
+          {
+            op: "add_node_presentation",
+            diagram_id: activeDiagram.id,
+            element_id: null,
+            custom_title: pkgName,
+            node_type: "package",
+            x,
+            y,
+            w,
+            h,
+            pinned: true,
+          },
+        ];
+        void onCommitBatch(`新建包容器 ${pkgName}`, ops).then(() => {
+          if (clearTool) onCancelTool();
+        });
+        return;
+      }
+
+      if (!tool.nodeType) return;
+      const ops: BatchOp[] = [];
+      let elRef: string | null = null;
+
+      if (tool.semanticKind) {
+        elRef = "$el_new";
+        const pkgId =
+          activeDiagram.owner_package_id ??
+          project.packages[0]?.id ??
+          null;
+        const baseName =
+          tool.semanticKind === "table"
+            ? `t_entity_${seqHint}`
+            : tool.semanticKind === "class" ||
+                tool.semanticKind === "interface" ||
+                tool.semanticKind === "service" ||
+                tool.semanticKind === "enum" ||
+                tool.semanticKind === "component" ||
+                tool.semanticKind === "node"
+              ? `${tool.defaultName ?? "Element"}${seqHint}`
+              : tool.defaultName ?? tool.label;
+
+        ops.push({
+          op: "upsert_element",
+          ref_id: elRef,
+          kind: tool.semanticKind,
+          name: baseName,
+          logical_name:
+            tool.semanticKind === "table" ? "新建数据表" : null,
+          package_id: pkgId,
+          code:
+            tool.semanticKind === "process"
+              ? `P${seqHint}`
+              : tool.semanticKind === "data_store"
+                ? `D${seqHint}`
+                : null,
+          stereotypes: tool.stereotype ? [tool.stereotype] : [],
+          description: "画布交互新建语义元素",
+          columns:
+            tool.semanticKind === "table"
+              ? [
+                  {
+                    name: "id",
+                    logical_name: "主键",
+                    data_type: "BIGINT",
+                    pk: true,
+                    fk: false,
+                    not_null: true,
+                    unique: true,
+                    default_value: null,
+                  },
+                ]
+              : [],
+          enum_literals:
+            tool.semanticKind === "enum"
+              ? ["INIT", "ACTIVE", "CLOSED"]
+              : [],
+          state_behaviors:
+            tool.semanticKind === "state" ? { entry: "onEnter()" } : null,
+        });
+      }
+
+      ops.push({
+        op: "add_node_presentation",
+        diagram_id: activeDiagram.id,
+        element_id: elRef,
+        custom_title: elRef ? null : tool.defaultName ?? tool.label,
+        custom_guard:
+          tool.nodeType === "combined-fragment" ? "[条件成立]" : null,
+        custom_else:
+          tool.nodeType === "combined-fragment" ? "[否则]" : null,
+        node_type: tool.nodeType,
+        x,
+        y,
+        w,
+        h,
+        pinned: true,
+      });
+
+      void onCommitBatch(`放置图元 ${tool.label}`, ops).then(() => {
+        if (clearTool) onCancelTool();
+      });
+    },
+    [
+      activeDiagram.id,
+      activeDiagram.owner_package_id,
+      onCancelTool,
+      onCommitBatch,
+      project.next_seq,
+      project.packages,
+    ]
   );
 
   const handlePaneClick = useCallback(
     (ev: ReactMouseEvent) => {
-      setContextMenu(null);
-      setDrillMenu(null);
+      closeAllFloatingMenus();
       setQuickEditNodeId(null);
+      setEdgeLabelEdit(null);
+      setPendingConnectionPicker(null);
 
-      if (activeTool?.action === "place" && activeTool.nodeType) {
+      if (
+        activeTool &&
+        (activeTool.mode === "node" || activeTool.mode === "package")
+      ) {
         const flowPos = screenToFlowPosition({ x: ev.clientX, y: ev.clientY });
-        const w = activeTool.defaultW ?? 180;
-        const h = activeTool.defaultH ?? 100;
-        const x = Math.max(10, Math.round(flowPos.x - w / 2));
-        const y = Math.max(10, Math.round(flowPos.y - h / 2));
-
-        const ops: BatchOp[] = [];
-        let elRef: string | null = null;
-
-        if (activeTool.semanticKind) {
-          elRef = "$el_new";
-          const pkgId =
-            activeDiagram.owner_package_id ??
-            project.packages[0]?.id ??
-            null;
-          const seqHint = project.next_seq;
-          const baseName =
-            activeTool.semanticKind === "table"
-              ? `t_entity_${seqHint}`
-              : activeTool.semanticKind === "class" ||
-                  activeTool.semanticKind === "interface" ||
-                  activeTool.semanticKind === "service" ||
-                  activeTool.semanticKind === "enum"
-                ? `${activeTool.defaultName ?? "Element"}${seqHint}`
-                : activeTool.defaultName ?? activeTool.label;
-
-          ops.push({
-            op: "upsert_element",
-            ref_id: elRef,
-            kind: activeTool.semanticKind,
-            name: baseName,
-            logical_name:
-              activeTool.semanticKind === "table" ? "新建数据表" : null,
-            package_id: pkgId,
-            code:
-              activeTool.semanticKind === "process"
-                ? `P${seqHint}`
-                : activeTool.semanticKind === "data_store"
-                  ? `D${seqHint}`
-                  : null,
-            stereotypes: activeTool.stereotype ? [activeTool.stereotype] : [],
-            description: "画布交互新建语义元素",
-            columns:
-              activeTool.semanticKind === "table"
-                ? [
-                    {
-                      name: "id",
-                      logical_name: "主键",
-                      data_type: "BIGINT",
-                      pk: true,
-                      fk: false,
-                      not_null: true,
-                      unique: true,
-                      default_value: null,
-                    },
-                  ]
-                : [],
-            enum_literals:
-              activeTool.semanticKind === "enum"
-                ? ["INIT", "ACTIVE", "CLOSED"]
-                : [],
-            state_behaviors:
-              activeTool.semanticKind === "state"
-                ? { entry: "onEnter()" }
-                : null,
-          });
-        }
-
-        ops.push({
-          op: "add_node_presentation",
-          diagram_id: activeDiagram.id,
-          element_id: elRef,
-          custom_title: elRef ? null : activeTool.defaultName ?? activeTool.label,
-          custom_guard:
-            activeTool.nodeType === "combined-fragment" ? "[条件成立]" : null,
-          custom_else:
-            activeTool.nodeType === "combined-fragment" ? "[否则]" : null,
-          node_type: activeTool.nodeType,
-          x,
-          y,
-          w,
-          h,
-          pinned: true,
-        });
-
-        void onCommitBatch(`放置图元 ${activeTool.label}`, ops).then(() => {
-          onCancelTool();
-        });
+        placeToolAtFlowPos(activeTool, flowPos, true);
         return;
       }
 
@@ -510,35 +776,62 @@ function CanvasInner({
     },
     [
       activeTool,
-      activeDiagram.id,
-      activeDiagram.owner_package_id,
-      project.packages,
-      project.next_seq,
-      screenToFlowPosition,
-      onCommitBatch,
-      onCancelTool,
+      closeAllFloatingMenus,
       onSelect,
+      placeToolAtFlowPos,
+      screenToFlowPosition,
     ]
   );
 
-  const handleNodeClick = useCallback(
-    (_ev: ReactMouseEvent, node: ModelingFlowNode) => {
-      setContextMenu(null);
-      setDrillMenu(null);
+  const handlePaneContextMenu = useCallback(
+    (ev: ReactMouseEvent | MouseEvent) => {
+      ev.preventDefault();
+      closeAllFloatingMenus();
+      setQuickEditNodeId(null);
+      setEdgeLabelEdit(null);
+      const flowPos = screenToFlowPosition({ x: ev.clientX, y: ev.clientY });
+      setPaneContextMenu({
+        x: Math.min(window.innerWidth - 230, ev.clientX),
+        y: Math.min(window.innerHeight - 260, ev.clientY),
+        flowX: flowPos.x,
+        flowY: flowPos.y,
+      });
+    },
+    [closeAllFloatingMenus, screenToFlowPosition]
+  );
 
-      if (activeTool?.action === "edge" && activeTool.edgeKind) {
+  const handleNodeClick = useCallback(
+    (ev: ReactMouseEvent, node: ModelingFlowNode) => {
+      closeAllFloatingMenus();
+      setEdgeLabelEdit(null);
+
+      if (activeTool?.mode === "edge" && activeTool.edgeKind) {
         if (!pendingLinkSourceNodeId) {
           setPendingLinkSourceNodeId(node.id);
           return;
         }
         const srcId = pendingLinkSourceNodeId;
         setPendingLinkSourceNodeId(null);
-        void createEdgeBetweenNodes(
-          srcId,
-          node.id,
-          activeTool.edgeKind,
-          activeTool.defaultEdgeLabel
-        ).then(() => onCancelTool());
+        void createEdgeBetweenNodes({
+          sourceNodeId: srcId,
+          targetNodeId: node.id,
+          kind: activeTool.edgeKind,
+          label: activeTool.defaultEdgeLabel,
+          navigableTarget: activeTool.navigableTarget,
+          stereotype: activeTool.stereotype,
+        }).then(() => onCancelTool());
+        return;
+      }
+
+      if (pendingLinkSourceNodeId) {
+        const srcId = pendingLinkSourceNodeId;
+        setPendingLinkSourceNodeId(null);
+        openRelationPickerForNodes({
+          sourceNodeId: srcId,
+          targetNodeId: node.id,
+          clientX: ev.clientX,
+          clientY: ev.clientY,
+        });
         return;
       }
 
@@ -551,10 +844,12 @@ function CanvasInner({
     },
     [
       activeTool,
-      pendingLinkSourceNodeId,
+      closeAllFloatingMenus,
       createEdgeBetweenNodes,
       onCancelTool,
       onSelect,
+      openRelationPickerForNodes,
+      pendingLinkSourceNodeId,
     ]
   );
 
@@ -579,6 +874,7 @@ function CanvasInner({
     (ev: ReactMouseEvent, node: ModelingFlowNode) => {
       ev.preventDefault();
       ev.stopPropagation();
+      closeAllFloatingMenus();
       const pres = node.data.presentation;
       onSelect({
         type: "node",
@@ -588,16 +884,17 @@ function CanvasInner({
       setContextMenu({
         nodeId: node.id,
         x: Math.min(window.innerWidth - 230, ev.clientX),
-        y: Math.min(window.innerHeight - 230, ev.clientY),
+        y: Math.min(window.innerHeight - 240, ev.clientY),
       });
     },
-    [onSelect]
+    [closeAllFloatingMenus, onSelect]
   );
 
   const handleEdgeClick = useCallback(
     (_ev: ReactMouseEvent, edge: ModelingFlowEdge) => {
-      setContextMenu(null);
+      closeAllFloatingMenus();
       setQuickEditNodeId(null);
+      setEdgeLabelEdit(null);
       const pres = edge.data?.presentation;
       onSelect({
         type: "edge",
@@ -605,8 +902,92 @@ function CanvasInner({
         relationId: pres?.relation_id ?? null,
       });
     },
-    [onSelect]
+    [closeAllFloatingMenus, onSelect]
   );
+
+  const handleEdgeDoubleClick = useCallback(
+    (ev: ReactMouseEvent, edge: ModelingFlowEdge) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      closeAllFloatingMenus();
+      const pres = edge.data?.presentation;
+      const rel = edge.data?.relation ?? null;
+      onSelect({
+        type: "edge",
+        edgeId: edge.id,
+        relationId: pres?.relation_id ?? null,
+      });
+      setEdgeLabelEdit({
+        edgeId: edge.id,
+        x: Math.max(12, Math.min(window.innerWidth - 260, ev.clientX - 110)),
+        y: Math.max(12, Math.min(window.innerHeight - 90, ev.clientY - 24)),
+        value: pres?.label ?? rel?.name ?? "",
+      });
+    },
+    [closeAllFloatingMenus, onSelect]
+  );
+
+  const handleEdgeContextMenu = useCallback(
+    (ev: ReactMouseEvent, edge: ModelingFlowEdge) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      closeAllFloatingMenus();
+      const pres = edge.data?.presentation;
+      onSelect({
+        type: "edge",
+        edgeId: edge.id,
+        relationId: pres?.relation_id ?? null,
+      });
+      setEdgeContextMenu({
+        edgeId: edge.id,
+        x: Math.min(window.innerWidth - 230, ev.clientX),
+        y: Math.min(window.innerHeight - 230, ev.clientY),
+      });
+    },
+    [closeAllFloatingMenus, onSelect]
+  );
+
+  const handleDragOver = useCallback((ev: DragEvent<HTMLDivElement>) => {
+    if (ev.dataTransfer.types.includes("application/x-astahrust-element-id")) {
+      ev.preventDefault();
+      ev.dataTransfer.dropEffect = "copy";
+    }
+  }, []);
+
+  const handleDrop = useCallback(
+    (ev: DragEvent<HTMLDivElement>) => {
+      const elementId = ev.dataTransfer.getData(
+        "application/x-astahrust-element-id"
+      );
+      if (!elementId) return;
+      ev.preventDefault();
+      const element = project.elements[elementId];
+      if (!element) return;
+
+      const flowPos = screenToFlowPosition({ x: ev.clientX, y: ev.clientY });
+      const ops = buildProjectExistingElementToDiagramOps({
+        diagram: activeDiagram,
+        element,
+        x: Math.max(10, flowPos.x - 90),
+        y: Math.max(10, flowPos.y - 50),
+      });
+
+      void onCommitBatch(`投影元素 ${element.name} 至当前图`, ops).then(() => {
+        onNotify(`已将「${element.name}」投影至当前画布`);
+      });
+    },
+    [
+      activeDiagram,
+      onCommitBatch,
+      onNotify,
+      project.elements,
+      screenToFlowPosition,
+    ]
+  );
+
+  const handleCanvasMouseMove = useCallback((ev: ReactMouseEvent<HTMLDivElement>) => {
+    lastPointerPosRef.current = { x: ev.clientX, y: ev.clientY };
+  }, []);
 
   const quickEditNode: NodePresentation | null = quickEditNodeId
     ? (activeDiagram.nodes.find((n) => n.id === quickEditNodeId) ?? null)
@@ -625,13 +1006,64 @@ function CanvasInner({
     ? getChildDiagramsOfElement(project, ctxNode.element_id)
     : [];
 
+  const ctxEdge = edgeContextMenu
+    ? (activeDiagram.edges.find((e) => e.id === edgeContextMenu.edgeId) ?? null)
+    : null;
+  const ctxRelation = ctxEdge?.relation_id
+    ? (project.relations[ctxEdge.relation_id] ?? null)
+    : null;
+
+  const paneCoreTools = useMemo(() => {
+    const groups = getToolboxGroupsForDiagram(activeDiagram.kind);
+    return groups.common.filter((t) => t.mode === "node").slice(0, 3);
+  }, [activeDiagram.kind]);
+
+  const commitEdgeLabelEdit = useCallback(() => {
+    if (!edgeLabelEdit) return;
+    const targetEdge = activeDiagram.edges.find(
+      (e) => e.id === edgeLabelEdit.edgeId
+    );
+    if (!targetEdge) {
+      setEdgeLabelEdit(null);
+      return;
+    }
+    const nextLabel = edgeLabelEdit.value.trim();
+    const ops: BatchOp[] = [
+      {
+        op: "update_edge_presentation",
+        diagram_id: activeDiagram.id,
+        edge_id: targetEdge.id,
+        label: nextLabel,
+      },
+    ];
+    if (targetEdge.relation_id && project.relations[targetEdge.relation_id]) {
+      const rel = project.relations[targetEdge.relation_id];
+      ops.push({
+        op: "upsert_relation",
+        id: rel.id,
+        kind: rel.kind,
+        name: nextLabel,
+        source_id: rel.source_id,
+        target_id: rel.target_id,
+        stereotype: rel.stereotype ?? null,
+        guard: rel.guard ?? null,
+        effect: rel.effect ?? null,
+        source_end: rel.source_end,
+        target_end: rel.target_end,
+      });
+    }
+    setEdgeLabelEdit(null);
+    void onCommitBatch("修改连线标签", ops);
+  }, [activeDiagram.edges, activeDiagram.id, edgeLabelEdit, onCommitBatch, project.relations]);
+
   return (
     <div
       ref={viewportRef}
+      onMouseMove={handleCanvasMouseMove}
       className={`canvas-viewport${
-        activeTool?.action === "place"
+        activeTool && (activeTool.mode === "node" || activeTool.mode === "package")
           ? " mode-place"
-          : activeTool?.action === "edge"
+          : activeTool?.mode === "edge"
             ? " mode-edge"
             : ""
       }`}
@@ -882,11 +1314,11 @@ function CanvasInner({
       {activeTool && (
         <div className="place-banner">
           <span>
-            {activeTool.action === "place"
+            {activeTool.mode === "node" || activeTool.mode === "package"
               ? `在画布空白处单击放置「${activeTool.label}」`
               : pendingLinkSourceNodeId
                 ? `请点击目标节点完成「${activeTool.label}」`
-                : `请依次点击源节点与目标节点创建「${activeTool.label}」（也可直接拖拽端口连线）`}
+                : `请依次点击源节点与目标节点创建「${activeTool.label}」（也可从任意锚点直接拖拽连线）`}
           </span>
           <button className="qe-btn" onClick={onCancelTool}>
             取消 (Esc)
@@ -899,21 +1331,29 @@ function CanvasInner({
         edges={flowEdges}
         nodeTypes={nodeTypes}
         edgeTypes={edgeTypes}
+        connectionMode={ConnectionMode.Loose}
+        edgesReconnectable
         onNodesChange={onNodesChange}
         onNodeDragStop={handleNodeDragStop}
         onConnect={handleConnect}
+        onReconnect={handleReconnect}
         onPaneClick={handlePaneClick}
+        onPaneContextMenu={handlePaneContextMenu}
         onNodeClick={handleNodeClick}
         onNodeDoubleClick={handleNodeDoubleClick}
         onNodeContextMenu={handleNodeContextMenu}
         onEdgeClick={handleEdgeClick}
-        onMoveEnd={(_ev, viewport) =>
-          onZoomChange(Math.round(viewport.zoom * 100))
-        }
+        onEdgeDoubleClick={handleEdgeDoubleClick}
+        onEdgeContextMenu={handleEdgeContextMenu}
+        onDragOver={handleDragOver}
+        onDrop={handleDrop}
+        onMoveEnd={(_ev, viewport) => {
+          viewportByDiagramRef.current[activeDiagram.id] = viewport;
+          onZoomChange(Math.round(viewport.zoom * 100));
+        }}
         deleteKeyCode={null}
         minZoom={0.25}
         maxZoom={2.2}
-        fitView
         proOptions={{ hideAttribution: true }}
       >
         <Background
@@ -931,6 +1371,32 @@ function CanvasInner({
         )}
       </ReactFlow>
 
+      {/* 未激活特定线工具时拖拽连线松手弹出的智能关系选择器 */}
+      {pendingConnectionPicker && (
+        <RelationPickerPopup
+          x={pendingConnectionPicker.x}
+          y={pendingConnectionPicker.y}
+          sourceTitle={pendingConnectionPicker.sourceTitle}
+          targetTitle={pendingConnectionPicker.targetTitle}
+          options={pendingConnectionPicker.options}
+          onSelect={(option) => {
+            const pending = pendingConnectionPicker;
+            setPendingConnectionPicker(null);
+            void createEdgeBetweenNodes({
+              sourceNodeId: pending.sourceNodeId,
+              targetNodeId: pending.targetNodeId,
+              sourceHandle: pending.sourceHandle,
+              targetHandle: pending.targetHandle,
+              kind: option.kind,
+              label: option.defaultLabel,
+              navigableTarget: option.navigableTarget,
+              stereotype: option.stereotype,
+            });
+          }}
+          onCancel={() => setPendingConnectionPicker(null)}
+        />
+      )}
+
       {/* 双击节点浮动 QuickEdit 条 */}
       <QuickEditBar
         open={quickEditNode !== null}
@@ -943,6 +1409,47 @@ function CanvasInner({
         onCommitBatch={onCommitBatch}
         onError={onNotify}
       />
+
+      {/* 双击连线或右键修改标签时的内联编辑浮层 */}
+      {edgeLabelEdit && (
+        <div
+          className="edge-inline-editor"
+          style={{
+            position: "fixed",
+            left: edgeLabelEdit.x,
+            top: edgeLabelEdit.y,
+            zIndex: 95,
+          }}
+          onClick={(ev) => ev.stopPropagation()}
+        >
+          <input
+            autoFocus
+            className="field-input"
+            value={edgeLabelEdit.value}
+            placeholder="输入连线标签..."
+            onChange={(e) =>
+              setEdgeLabelEdit((prev) =>
+                prev ? { ...prev, value: e.target.value } : null
+              )
+            }
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                commitEdgeLabelEdit();
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                setEdgeLabelEdit(null);
+              }
+            }}
+          />
+          <button className="qe-btn primary" onClick={commitEdgeLabelEdit}>
+            确定
+          </button>
+          <button className="qe-btn" onClick={() => setEdgeLabelEdit(null)}>
+            取消
+          </button>
+        </div>
+      )}
 
       {/* 右下角浮动布局、Coverage Lens 与缩放控制条 */}
       <div className="canvas-controls">
@@ -1014,28 +1521,17 @@ function CanvasInner({
         </div>
       </div>
 
-      {/* 右键菜单 */}
+      {/* 节点右键菜单 */}
       {contextMenu && ctxNode && (
         <div
-          style={{
-            position: "fixed",
-            left: contextMenu.x,
-            top: contextMenu.y,
-            minWidth: 215,
-            padding: 4,
-            background: "var(--popover-bg)",
-            border: "1px solid var(--border-default)",
-            borderRadius: 6,
-            boxShadow: "var(--popover-shadow)",
-            zIndex: 90,
-          }}
+          className="canvas-context-menu"
+          style={{ left: contextMenu.x, top: contextMenu.y }}
           onClick={(ev) => ev.stopPropagation()}
         >
           {ctxChildDiags.map((sd) => (
             <button
               key={sd.id}
-              className="qe-btn"
-              style={{ width: "100%", textAlign: "left", marginBottom: 2 }}
+              className="qe-btn canvas-menu-item"
               onClick={() => {
                 setContextMenu(null);
                 onActivateDiagram(sd.id);
@@ -1045,8 +1541,7 @@ function CanvasInner({
             </button>
           ))}
           <button
-            className="qe-btn"
-            style={{ width: "100%", textAlign: "left", marginBottom: 2 }}
+            className="qe-btn canvas-menu-item"
             onClick={() => {
               setContextMenu(null);
               setQuickEditPos({ left: 100, top: 80 });
@@ -1057,8 +1552,7 @@ function CanvasInner({
           </button>
           {ctxElement && (
             <button
-              className="qe-btn"
-              style={{ width: "100%", textAlign: "left", marginBottom: 2 }}
+              className="qe-btn canvas-menu-item"
               onClick={() => {
                 setContextMenu(null);
                 void onCommitBatch("切换隐藏 private 成员", [
@@ -1075,8 +1569,7 @@ function CanvasInner({
           )}
           <div className="menu-sep" />
           <button
-            className="qe-btn"
-            style={{ width: "100%", textAlign: "left", marginBottom: 2 }}
+            className="qe-btn canvas-menu-item"
             onClick={() => {
               setContextMenu(null);
               void onCommitBatch("从当前图移除图元", [
@@ -1088,12 +1581,7 @@ function CanvasInner({
           </button>
           {ctxElement && (
             <button
-              className="qe-btn"
-              style={{
-                width: "100%",
-                textAlign: "left",
-                color: "var(--status-danger)",
-              }}
+              className="qe-btn canvas-menu-item danger"
               onClick={() => {
                 setContextMenu(null);
                 void onCommitBatch(`彻底删除元素 ${ctxElement.name}`, [
@@ -1107,21 +1595,237 @@ function CanvasInner({
         </div>
       )}
 
+      {/* 画布空白处右键菜单 */}
+      {paneContextMenu && (
+        <div
+          className="canvas-context-menu"
+          style={{ left: paneContextMenu.x, top: paneContextMenu.y }}
+          onClick={(ev) => ev.stopPropagation()}
+        >
+          {paneCoreTools.map((tool) => (
+            <button
+              key={tool.id}
+              className="qe-btn canvas-menu-item"
+              onClick={() => {
+                const pos = { x: paneContextMenu.flowX, y: paneContextMenu.flowY };
+                setPaneContextMenu(null);
+                placeToolAtFlowPos(tool, pos, false);
+              }}
+            >
+              + 新建 {tool.short}
+            </button>
+          ))}
+          <button
+            className="qe-btn canvas-menu-item"
+            onClick={() => {
+              const pos = { x: paneContextMenu.flowX, y: paneContextMenu.flowY };
+              setPaneContextMenu(null);
+              placeToolAtFlowPos(
+                {
+                  id: "ctx_pkg",
+                  label: "子系统包",
+                  short: "包",
+                  icon: "package",
+                  action: "place",
+                  mode: "package",
+                  nodeType: "package",
+                  defaultName: "新包",
+                  defaultW: 240,
+                  defaultH: 160,
+                },
+                pos,
+                false
+              );
+            }}
+          >
+            + 添加包容器 (Package)
+          </button>
+          <button
+            className="qe-btn canvas-menu-item"
+            onClick={() => {
+              const pos = { x: paneContextMenu.flowX, y: paneContextMenu.flowY };
+              setPaneContextMenu(null);
+              placeToolAtFlowPos(
+                {
+                  id: "ctx_note",
+                  label: "注释框",
+                  short: "注释框",
+                  icon: "note",
+                  action: "place",
+                  mode: "node",
+                  nodeType: "note",
+                  semanticKind: "note",
+                  stereotype: "«note»",
+                  defaultName: "说明备注",
+                  defaultW: 180,
+                  defaultH: 90,
+                },
+                pos,
+                false
+              );
+            }}
+          >
+            + 添加注释 (Note)
+          </button>
+          <div className="menu-sep" />
+          <button
+            className="qe-btn canvas-menu-item"
+            onClick={() => {
+              setPaneContextMenu(null);
+              void fitView({ padding: 0.16, duration: 180 });
+            }}
+          >
+            自适应视口 (Fit View)
+          </button>
+          <button
+            className="qe-btn canvas-menu-item"
+            disabled={busy}
+            onClick={() => {
+              setPaneContextMenu(null);
+              void onRunLayout(activeDiagram.id, true);
+            }}
+          >
+            自动整理布局
+          </button>
+        </div>
+      )}
+
+      {/* 连线右键菜单 */}
+      {edgeContextMenu && ctxEdge && (
+        <div
+          className="canvas-context-menu"
+          style={{ left: edgeContextMenu.x, top: edgeContextMenu.y }}
+          onClick={(ev) => ev.stopPropagation()}
+        >
+          <button
+            className="qe-btn canvas-menu-item"
+            onClick={() => {
+              const pos = { x: edgeContextMenu.x, y: edgeContextMenu.y };
+              setEdgeContextMenu(null);
+              setEdgeLabelEdit({
+                edgeId: ctxEdge.id,
+                x: Math.max(12, Math.min(window.innerWidth - 260, pos.x)),
+                y: Math.max(12, Math.min(window.innerHeight - 90, pos.y)),
+                value: ctxEdge.label || ctxRelation?.name || "",
+              });
+            }}
+          >
+            修改连线标签
+          </button>
+          {ctxRelation && (
+            <button
+              className="qe-btn canvas-menu-item"
+              onClick={() => {
+                setEdgeContextMenu(null);
+                const curNav =
+                  ctxRelation.target_end.navigable ??
+                  ctxEdge.kind !== "association";
+                void onCommitBatch("切换目标端导航箭头", [
+                  {
+                    op: "upsert_relation",
+                    id: ctxRelation.id,
+                    kind: ctxRelation.kind,
+                    name: ctxRelation.name,
+                    source_id: ctxRelation.source_id,
+                    target_id: ctxRelation.target_id,
+                    stereotype: ctxRelation.stereotype ?? null,
+                    guard: ctxRelation.guard ?? null,
+                    effect: ctxRelation.effect ?? null,
+                    source_end: ctxRelation.source_end,
+                    target_end: {
+                      ...ctxRelation.target_end,
+                      navigable: !curNav,
+                    },
+                  },
+                ]);
+              }}
+            >
+              {(ctxRelation.target_end.navigable ??
+              ctxEdge.kind !== "association")
+                ? "切换目标端箭头：设为无箭头"
+                : "切换目标端箭头：设为单向导航"}
+            </button>
+          )}
+          <button
+            className="qe-btn canvas-menu-item"
+            onClick={() => {
+              setEdgeContextMenu(null);
+              const ops: BatchOp[] = [
+                {
+                  op: "update_edge_presentation",
+                  diagram_id: activeDiagram.id,
+                  edge_id: ctxEdge.id,
+                  source_node_id: ctxEdge.target_node_id,
+                  target_node_id: ctxEdge.source_node_id,
+                  source_handle: ctxEdge.target_handle ?? null,
+                  target_handle: ctxEdge.source_handle ?? null,
+                  source_label: ctxEdge.target_label ?? null,
+                  target_label: ctxEdge.source_label ?? null,
+                },
+              ];
+              if (ctxRelation) {
+                ops.push({
+                  op: "upsert_relation",
+                  id: ctxRelation.id,
+                  kind: ctxRelation.kind,
+                  name: ctxRelation.name,
+                  source_id: ctxRelation.target_id,
+                  target_id: ctxRelation.source_id,
+                  stereotype: ctxRelation.stereotype ?? null,
+                  guard: ctxRelation.guard ?? null,
+                  effect: ctxRelation.effect ?? null,
+                  source_end: ctxRelation.target_end,
+                  target_end: ctxRelation.source_end,
+                });
+              }
+              void onCommitBatch("反转连线方向", ops);
+            }}
+          >
+            反转连线方向
+          </button>
+          <button
+            className="qe-btn canvas-menu-item"
+            onClick={() => {
+              setEdgeContextMenu(null);
+              void onCommitBatch("切换连线路由样式", [
+                {
+                  op: "update_edge_presentation",
+                  diagram_id: activeDiagram.id,
+                  edge_id: ctxEdge.id,
+                  style:
+                    ctxEdge.style === "straight" ? "orthogonal" : "straight",
+                },
+              ]);
+            }}
+          >
+            {ctxEdge.style === "straight"
+              ? "切换为正交折线路由"
+              : "切换为直线路由"}
+          </button>
+          <div className="menu-sep" />
+          <button
+            className="qe-btn canvas-menu-item danger"
+            onClick={() => {
+              setEdgeContextMenu(null);
+              void onCommitBatch("移除当前连线", [
+                {
+                  op: "remove_edge_presentation",
+                  diagram_id: activeDiagram.id,
+                  edge_id: ctxEdge.id,
+                },
+              ]);
+            }}
+          >
+            删除连线 (Delete)
+          </button>
+        </div>
+      )}
+
       {/* 多个子图快速选择浮层 */}
       {drillMenu && (
         <div
-          style={{
-            position: "fixed",
-            left: drillMenu.x,
-            top: drillMenu.y,
-            minWidth: 210,
-            padding: 6,
-            background: "var(--popover-bg)",
-            border: "1px solid var(--border-default)",
-            borderRadius: 6,
-            boxShadow: "var(--popover-shadow)",
-            zIndex: 90,
-          }}
+          className="canvas-context-menu"
+          style={{ left: drillMenu.x, top: drillMenu.y, padding: 6 }}
         >
           <div
             style={{
@@ -1150,7 +1854,9 @@ function CanvasInner({
               }}
             >
               <span>{sd.name}</span>
-              <span className="kbd-hint">{getDiagramKindMeta(sd.kind).short}</span>
+              <span className="kbd-hint">
+                {getDiagramKindMeta(sd.kind).shortBadge}
+              </span>
             </button>
           ))}
         </div>
@@ -1164,24 +1870,32 @@ export interface DiagramTabsBarProps {
   openTabIds: string[];
   activeTabId: string;
   busy: boolean;
+  createDiagramModalRequest?: {
+    nonce: number;
+    ownerPackageId?: string | null;
+    kind?: DiagramKind;
+  } | null;
   onSelectTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
   onCreateDiagram: (
     kind: DiagramKind,
+    name: string,
     level: DiagramLevel,
-    name: string
+    ownerPackageId?: string | null
   ) => Promise<void>;
 }
 
-const CREATABLE_DIAGRAM_KINDS: Array<{ kind: DiagramKind; label: string }> = [
-  { kind: "class", label: "UML 类图 (Class)" },
-  { kind: "use-case", label: "UML 用例图 (Use Case)" },
-  { kind: "sequence", label: "UML 时序图 (Sequence)" },
-  { kind: "state-machine", label: "UML 状态机图 (State)" },
-  { kind: "data-flow", label: "DFD 数据流图 (Data Flow)" },
-  { kind: "entity-relationship", label: "ER 实体关系图" },
-  { kind: "activity", label: "UML 活动图 (Activity)" },
-  { kind: "component", label: "UML 组件图 (Component)" },
+type DiagramCategoryFilter =
+  | "all"
+  | "uml"
+  | "data_flow"
+  | "requirement_mind";
+
+const CATEGORY_TABS: Array<{ key: DiagramCategoryFilter; label: string }> = [
+  { key: "all", label: "全部 15 种" },
+  { key: "uml", label: "UML 建模 (10)" },
+  { key: "data_flow", label: "ER / DFD (2)" },
+  { key: "requirement_mind", label: "需求 / 导图 / 矩阵 (3)" },
 ];
 
 export function DiagramTabsBar({
@@ -1189,17 +1903,47 @@ export function DiagramTabsBar({
   openTabIds,
   activeTabId,
   busy,
+  createDiagramModalRequest,
   onSelectTab,
   onCloseTab,
   onCreateDiagram,
 }: DiagramTabsBarProps) {
   const [newOpen, setNewOpen] = useState(false);
+  const [categoryFilter, setCategoryFilter] =
+    useState<DiagramCategoryFilter>("all");
   const [newKind, setNewKind] = useState<DiagramKind>("class");
   const [newLevel, setNewLevel] = useState<DiagramLevel>("L1");
   const [newName, setNewName] = useState("");
+  const [newOwnerPackageId, setNewOwnerPackageId] = useState<string>("");
 
   const unusedRefs = Object.keys(buildElementDiagramIndex(project)).length;
   void unusedRefs;
+
+  const makeSuggestedName = useCallback(
+    (kind: DiagramKind, level: DiagramLevel) => {
+      const seq = Object.keys(project.diagrams).length + 1;
+      return `${level} · ${getDiagramKindMeta(kind).label} ${seq}`;
+    },
+    [project.diagrams]
+  );
+
+  // 响应来自模型树等外部入口的预设新建图表请求
+  useEffect(() => {
+    if (!createDiagramModalRequest) return;
+    const targetKind = createDiagramModalRequest.kind ?? "class";
+    const meta = getDiagramKindMeta(targetKind);
+    setCategoryFilter("all");
+    setNewKind(targetKind);
+    setNewLevel(meta.defaultLevel);
+    setNewOwnerPackageId(createDiagramModalRequest.ownerPackageId ?? "");
+    setNewName(makeSuggestedName(targetKind, meta.defaultLevel));
+    setNewOpen(true);
+  }, [createDiagramModalRequest?.nonce]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const filteredKinds = useMemo(() => {
+    if (categoryFilter === "all") return ALL_DIAGRAM_KINDS;
+    return ALL_DIAGRAM_KINDS.filter((k) => k.category === categoryFilter);
+  }, [categoryFilter]);
 
   return (
     <div className="diagram-tabs-bar">
@@ -1212,7 +1956,7 @@ export function DiagramTabsBar({
         const title = isBuiltin ? "📄 项目需求" : diag!.name;
         const tag = isBuiltin
           ? "需求"
-          : getDiagramKindMeta(diag!.kind).short;
+          : getDiagramKindMeta(diag!.kind).shortBadge;
 
         return (
           <div
@@ -1242,94 +1986,136 @@ export function DiagramTabsBar({
         className="add-tab-btn"
         title="新建建模图表"
         onClick={() => {
-          setNewName(
-            `${newLevel} · ${getDiagramKindMeta(newKind).label} ${Object.keys(project.diagrams).length + 1}`
-          );
-          setNewOpen((v) => !v);
+          const meta = getDiagramKindMeta(newKind);
+          setNewName(makeSuggestedName(newKind, meta.defaultLevel));
+          setNewLevel(meta.defaultLevel);
+          setNewOpen(true);
         }}
       >
         <Icon name="plus" size={13} />
       </button>
 
       {newOpen && (
-        <div
-          style={{
-            position: "fixed",
-            top: 72,
-            left: 270,
-            width: 300,
-            padding: 10,
-            background: "var(--popover-bg)",
-            border: "1px solid var(--border-default)",
-            borderRadius: 6,
-            boxShadow: "var(--popover-shadow)",
-            zIndex: 80,
-          }}
-        >
+        <div className="modal-backdrop" onClick={() => setNewOpen(false)}>
           <div
-            style={{
-              fontWeight: 600,
-              fontSize: 12,
-              marginBottom: 8,
-              display: "flex",
-              justifyContent: "space-between",
-            }}
+            className="new-diagram-modal"
+            onClick={(ev) => ev.stopPropagation()}
           >
-            <span>新建建模图表</span>
-            <button
-              className="tab-close"
-              onClick={() => setNewOpen(false)}
-            >
-              <Icon name="close" size={12} />
-            </button>
-          </div>
-          <div className="field-group">
-            <label className="field-label">图表名称</label>
-            <input
-              className="field-input"
-              value={newName}
-              onChange={(e) => setNewName(e.target.value)}
-            />
-          </div>
-          <div className="field-row-2">
-            <div>
-              <label className="field-label">图种</label>
-              <select
-                className="field-select"
-                value={newKind}
-                onChange={(e) => setNewKind(e.target.value as DiagramKind)}
+            <div className="modal-head">
+              <span>新建建模图表（全 15 种专业视图）</span>
+              <button
+                className="icon-btn"
+                onClick={() => setNewOpen(false)}
               >
-                {CREATABLE_DIAGRAM_KINDS.map((k) => (
-                  <option key={k.kind} value={k.kind}>
-                    {k.label}
-                  </option>
+                <Icon name="close" size={14} />
+              </button>
+            </div>
+
+            <div className="new-diagram-modal-body">
+              <div className="diagram-kind-tabs">
+                {CATEGORY_TABS.map((tab) => (
+                  <button
+                    key={tab.key}
+                    className={`diagram-kind-tab${
+                      categoryFilter === tab.key ? " active" : ""
+                    }`}
+                    onClick={() => setCategoryFilter(tab.key)}
+                  >
+                    {tab.label}
+                  </button>
                 ))}
-              </select>
+              </div>
+
+              <div className="diagram-kind-grid">
+                {filteredKinds.map((meta) => {
+                  const selected = meta.kind === newKind;
+                  return (
+                    <button
+                      key={meta.kind}
+                      type="button"
+                      className={`diagram-kind-card${selected ? " active" : ""}`}
+                      onClick={() => {
+                        setNewKind(meta.kind);
+                        setNewLevel(meta.defaultLevel);
+                        setNewName(
+                          makeSuggestedName(meta.kind, meta.defaultLevel)
+                        );
+                      }}
+                    >
+                      <div className="diagram-kind-card-head">
+                        <span className="diagram-kind-title">{meta.label}</span>
+                        <span className="diagram-kind-badge">
+                          {meta.shortBadge}
+                        </span>
+                      </div>
+                      <div className="diagram-kind-desc">{meta.description}</div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="field-group" style={{ marginTop: 10 }}>
+                <label className="field-label">图表名称</label>
+                <input
+                  className="field-input"
+                  value={newName}
+                  onChange={(e) => setNewName(e.target.value)}
+                  placeholder="请输入新建图表名称"
+                />
+              </div>
+
+              <div className="field-row-2" style={{ marginBottom: 0 }}>
+                <div>
+                  <label className="field-label">架构层级</label>
+                  <select
+                    className="field-select"
+                    value={newLevel}
+                    onChange={(e) => setNewLevel(e.target.value as DiagramLevel)}
+                  >
+                    <option value="L0">L0 宏观边界</option>
+                    <option value="L1">L1 领域与交互</option>
+                    <option value="L2">L2 状态与物理表</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="field-label">归属包（可选）</label>
+                  <select
+                    className="field-select"
+                    value={newOwnerPackageId}
+                    onChange={(e) => setNewOwnerPackageId(e.target.value)}
+                  >
+                    <option value="">（项目根层级 / 无归属包）</option>
+                    {project.packages.map((pkg) => (
+                      <option key={pkg.id} value={pkg.id}>
+                        {pkg.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
             </div>
-            <div>
-              <label className="field-label">层级</label>
-              <select
-                className="field-select"
-                value={newLevel}
-                onChange={(e) => setNewLevel(e.target.value as DiagramLevel)}
+
+            <div className="new-diagram-modal-footer">
+              <button className="qe-btn" onClick={() => setNewOpen(false)}>
+                取消
+              </button>
+              <button
+                className="tx-action-btn primary"
+                disabled={busy || !newName.trim()}
+                onClick={async () => {
+                  await onCreateDiagram(
+                    newKind,
+                    newName.trim(),
+                    newLevel,
+                    newOwnerPackageId || null
+                  );
+                  setNewOpen(false);
+                }}
               >
-                <option value="L0">L0 宏观边界</option>
-                <option value="L1">L1 领域与交互</option>
-                <option value="L2">L2 状态与物理表</option>
-              </select>
+                创建并打开图表
+              </button>
             </div>
           </div>
-          <button
-            className="tx-action-btn primary"
-            style={{ width: "100%" }}
-            disabled={busy || !newName.trim()}
-            onClick={async () => {
-              await onCreateDiagram(newKind, newLevel, newName.trim());
-              setNewOpen(false);
-            }}
-          >
-            创建并打开图表
-          </button>
         </div>
       )}
     </div>
