@@ -86,15 +86,16 @@ pub fn export_svg(doc: &ProjectDocument, diagram_id: &str) -> Result<String, Str
         render_node_svg(&mut svg, diag, node, el);
     }
 
-    // Z-order 3.5: 时序图 10px 标准 Activation 激活矩形框
+    // Z-order 3.5: 时序图 10px 标准 Activation 激活矩形框与消息层级序号
     let node_map: BTreeMap<&str, &NodePresentation> =
         diag.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
-    let seq_activations = if diag.kind == DiagramKind::Sequence {
+    let (seq_activations, seq_numbers) = if diag.kind == DiagramKind::Sequence {
         let acts = compute_sequence_activations(diag, &doc.elements);
         render_sequence_activations_svg(&mut svg, &node_map, &acts);
-        acts
+        let nums = compute_sequence_message_numbers(diag);
+        (acts, nums)
     } else {
-        BTreeMap::new()
+        (BTreeMap::new(), BTreeMap::new())
     };
 
     // Z-order 4: 关系连线与标签
@@ -109,8 +110,10 @@ pub fn export_svg(doc: &ProjectDocument, diagram_id: &str) -> Result<String, Str
             diag,
             edge,
             rel,
+            &doc.elements,
             &node_map,
             &seq_activations,
+            &seq_numbers,
             parallel_slots[idx],
         );
     }
@@ -174,20 +177,20 @@ fn append_svg_defs(svg: &mut String) {
     <pattern id="engineering-grid" width="24" height="24" patternUnits="userSpaceOnUse">
       <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#EDF1F7" stroke-width="0.8"/>
     </pattern>
-    <marker id="arrow-open" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="10" markerHeight="10" orient="auto-start-reverse">
-      <path d="M 1 2 L 10 6 L 1 10" fill="none" stroke="#334155" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    <marker id="arrow-open" viewBox="0 0 12 12" refX="10.5" refY="6" markerWidth="10" markerHeight="10" orient="auto-start-reverse">
+      <path d="M 1.5 2.5 L 10.5 6 L 1.5 9.5" fill="none" stroke="#334155" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
     </marker>
-    <marker id="arrow-solid" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="10" markerHeight="10" orient="auto-start-reverse">
-      <path d="M 1 2 L 10 6 L 1 10 Z" fill="#334155" stroke="#334155" stroke-width="1"/>
+    <marker id="arrow-solid" viewBox="0 0 12 12" refX="10.5" refY="6" markerWidth="10" markerHeight="10" orient="auto-start-reverse">
+      <path d="M 1.5 2.5 L 10.5 6 L 1.5 9.5 Z" fill="#334155" stroke="#334155" stroke-width="1"/>
     </marker>
-    <marker id="arrow-hollow-triangle" viewBox="0 0 14 14" refX="12" refY="7" markerWidth="12" markerHeight="12" orient="auto-start-reverse">
-      <path d="M 1 2 L 12 7 L 1 12 Z" fill="#FFFFFF" stroke="#334155" stroke-width="1.5" stroke-linejoin="round"/>
+    <marker id="arrow-hollow-triangle" viewBox="0 0 14 14" refX="12.5" refY="7" markerWidth="12" markerHeight="12" orient="auto-start-reverse">
+      <path d="M 1.5 2 L 12.5 7 L 1.5 12 Z" fill="#FFFFFF" stroke="#334155" stroke-width="1.5" stroke-linejoin="round"/>
     </marker>
-    <marker id="diamond-filled" viewBox="0 0 16 12" refX="1" refY="6" markerWidth="14" markerHeight="10" orient="auto-start-reverse">
-      <path d="M 1 6 L 8 1.5 L 15 6 L 8 10.5 Z" fill="#334155" stroke="#334155" stroke-width="1.2"/>
+    <marker id="diamond-filled" viewBox="0 0 16 12" refX="1.5" refY="6" markerWidth="14" markerHeight="10" orient="auto">
+      <path d="M 1.5 6 L 8.5 1.5 L 15.5 6 L 8.5 10.5 Z" fill="#334155" stroke="#334155" stroke-width="1.2"/>
     </marker>
-    <marker id="diamond-hollow" viewBox="0 0 16 12" refX="1" refY="6" markerWidth="14" markerHeight="10" orient="auto-start-reverse">
-      <path d="M 1 6 L 8 1.5 L 15 6 L 8 10.5 Z" fill="#FFFFFF" stroke="#334155" stroke-width="1.4"/>
+    <marker id="diamond-hollow" viewBox="0 0 16 12" refX="1.5" refY="6" markerWidth="14" markerHeight="10" orient="auto">
+      <path d="M 1.5 6 L 8.5 1.5 L 15.5 6 L 8.5 10.5 Z" fill="#FFFFFF" stroke="#334155" stroke-width="1.4"/>
     </marker>
     <marker id="crows-one" viewBox="0 0 16 14" refX="14" refY="7" markerWidth="14" markerHeight="12" orient="auto-start-reverse">
       <line x1="10" y1="2" x2="10" y2="12" stroke="#334155" stroke-width="1.5"/>
@@ -250,7 +253,7 @@ fn render_combined_fragment_svg(
     let _ = writeln!(svg, r#"  <g data-node-id="{}">"#, escape_xml(&node.id));
     let _ = writeln!(
         svg,
-        r##"    <rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" fill="#F8FAFC" fill-opacity="0.4" stroke="#475569" stroke-width="1.3"/>"##,
+        r##"    <rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" fill="none" stroke="#475569" stroke-width="1.3"/>"##,
         node.x, node.y, node.w, node.h
     );
     let tag_w = (operator.len() as f64 * 8.5 + 24.0).clamp(48.0, 120.0);
@@ -334,7 +337,7 @@ fn render_node_svg(
             let _ = writeln!(
                 svg,
                 r##"    <circle cx="{cx:.1}" cy="{cy:.1}" r="{:.1}" fill="#1E293B"/>"##,
-                (r - 4.5).max(4.0)
+                (r * (2.0 / 3.0)).max(4.0)
             );
         }
         Some(SemanticKind::ChoiceState | SemanticKind::Decision) => {
@@ -483,6 +486,8 @@ fn render_node_svg(
             );
         }
         Some(SemanticKind::DataStore) => {
+            // Gane-Sarson 数据存储：上下水平线 + 最左侧封口竖线 + 编号分割竖线，右侧完全开口
+            let code_w = 28.0;
             let _ = writeln!(
                 svg,
                 r##"    <rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" fill="#F0FDFA" stroke="none"/>"##,
@@ -490,13 +495,9 @@ fn render_node_svg(
             );
             let _ = writeln!(
                 svg,
-                r##"    <path d="M {:.1} {:.1} H {:.1} M {:.1} {:.1} V {:.1} M {:.1} {:.1} H {:.1}" fill="none" stroke="#0F766E" stroke-width="1.6"/>"##,
+                r##"    <path class="dfd-datastore-outline" d="M {:.1} {:.1} H {:.1} V {:.1} H {:.1}" fill="none" stroke="#0F766E" stroke-width="1.6"/>"##,
                 node.x + node.w,
                 node.y,
-                node.x,
-                node.x,
-                node.y,
-                node.y + node.h,
                 node.x,
                 node.y + node.h,
                 node.x + node.w
@@ -504,16 +505,16 @@ fn render_node_svg(
             let _ = writeln!(
                 svg,
                 r##"    <line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="#0F766E" stroke-width="1.3"/>"##,
-                node.x + 24.0,
+                node.x + code_w,
                 node.y,
-                node.x + 24.0,
+                node.x + code_w,
                 node.y + node.h
             );
             if let Some(code) = el.and_then(|e| e.code.as_deref()) {
                 let _ = writeln!(
                     svg,
                     r##"    <text x="{:.1}" y="{:.1}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#0F766E">{}</text>"##,
-                    node.x + 12.0,
+                    node.x + code_w / 2.0,
                     node.y + node.h / 2.0 + 4.0,
                     escape_xml(code)
                 );
@@ -521,7 +522,7 @@ fn render_node_svg(
             let _ = writeln!(
                 svg,
                 r##"    <text x="{:.1}" y="{:.1}" text-anchor="middle" font-size="12.5" font-weight="600" fill="#134E4A">{}</text>"##,
-                node.x + 24.0 + (node.w - 24.0) / 2.0,
+                node.x + code_w + (node.w - code_w) / 2.0,
                 node.y + node.h / 2.0 + 4.0,
                 escape_xml(node_display_title(el, node))
             );
@@ -625,6 +626,9 @@ fn render_node_svg(
                 node.y + 34.0,
                 escape_xml(&title)
             );
+        }
+        Some(SemanticKind::Node) => {
+            render_deployment_node_svg(svg, node, el);
         }
         _ => {
             render_class_like_svg(svg, node, el, resolved);
@@ -996,6 +1000,63 @@ fn render_er_relationship_svg(
     );
 }
 
+/// 绘制 UML 部署节点（`SemanticKind::Node`）右上 45° 斜二测 3D 立方体轮廓。
+fn render_deployment_node_svg(
+    svg: &mut String,
+    node: &NodePresentation,
+    el: Option<&SemanticElement>,
+) {
+    let d = 8.0_f64.min(node.w * 0.18).min(node.h * 0.25);
+    let fx = node.x;
+    let fy = node.y + d;
+    let fw = (node.w - d).max(20.0);
+    let fh = (node.h - d).max(20.0);
+
+    // 顶面与右侧面 45° 斜二测透视棱面
+    let _ = writeln!(
+        svg,
+        r##"    <polygon class="uml-node-top" points="{fx:.1},{fy:.1} {:.1},{:.1} {:.1},{:.1} {:.1},{fy:.1}" fill="#F1F5F9" stroke="#334155" stroke-width="1.4" stroke-linejoin="round"/>"##,
+        fx + d,
+        node.y,
+        fx + fw + d,
+        node.y,
+        fx + fw
+    );
+    let _ = writeln!(
+        svg,
+        r##"    <polygon class="uml-node-side" points="{:.1},{fy:.1} {:.1},{:.1} {:.1},{:.1} {:.1},{:.1}" fill="#E2E8F0" stroke="#334155" stroke-width="1.4" stroke-linejoin="round"/>"##,
+        fx + fw,
+        fx + fw + d,
+        node.y,
+        fx + fw + d,
+        node.y + fh,
+        fx + fw,
+        fy + fh
+    );
+    let _ = writeln!(
+        svg,
+        r##"    <rect class="uml-node-front" x="{fx:.1}" y="{fy:.1}" width="{fw:.1}" height="{fh:.1}" fill="#FFFFFF" stroke="#334155" stroke-width="1.6"/>"##
+    );
+
+    let stereo = el.and_then(|e| e.stereotypes.first().map(String::as_str));
+    if let Some(st) = stereo {
+        let _ = writeln!(
+            svg,
+            r##"    <text x="{:.1}" y="{:.1}" text-anchor="middle" font-size="10.5" fill="#475569">&lt;&lt;{}&gt;&gt;</text>"##,
+            fx + fw / 2.0,
+            fy + 16.0,
+            escape_xml(st)
+        );
+    }
+    let title_y = if stereo.is_some() { fy + 34.0 } else { fy + 24.0 };
+    let _ = writeln!(
+        svg,
+        r##"    <text x="{:.1}" y="{title_y:.1}" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0F172A">{}</text>"##,
+        fx + fw / 2.0,
+        escape_xml(node_display_title(el, node))
+    );
+}
+
 fn render_class_like_svg(
     svg: &mut String,
     node: &NodePresentation,
@@ -1007,6 +1068,23 @@ fn render_class_like_svg(
         r##"    <rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="6" fill="#FFFFFF" stroke="#334155" stroke-width="1.6"/>"##,
         node.x, node.y, node.w, node.h
     );
+
+    // UML 2.x Component：右上角绘制标准 16×16 小组件图标（白色填充主体与左侧两只遮断边框小耳）
+    if resolved == Some(SemanticKind::Component) {
+        let bx = node.x + node.w - 24.0;
+        let by = node.y + 8.0;
+        let _ = writeln!(
+            svg,
+            r##"    <g class="uml-component-icon">
+      <rect x="{:.1}" y="{by:.1}" width="12.0" height="16.0" fill="#FFFFFF" stroke="#334155" stroke-width="1.2"/>
+      <rect x="{bx:.1}" y="{:.1}" width="8.0" height="4.0" fill="#FFFFFF" stroke="#334155" stroke-width="1.2"/>
+      <rect x="{bx:.1}" y="{:.1}" width="8.0" height="4.0" fill="#FFFFFF" stroke="#334155" stroke-width="1.2"/>
+    </g>"##,
+            bx + 4.0,
+            by + 3.0,
+            by + 9.0
+        );
+    }
 
     let default_stereo = match resolved {
         Some(SemanticKind::Interface) => Some("interface"),
@@ -1032,7 +1110,8 @@ fn render_class_like_svg(
         );
     }
 
-    let font_style = if resolved == Some(SemanticKind::AbstractClass) {
+    let is_abstract = resolved == Some(SemanticKind::AbstractClass) || has_stereotype(el, "abstract");
+    let font_style = if is_abstract {
         r#" font-style="italic""#
     } else {
         ""
@@ -1593,6 +1672,75 @@ fn compute_sequence_activations<'a>(
     merged
 }
 
+/// 内部调用栈帧，用于对齐 Astah `SequenceDiagramHelper` 的树形层级消息编号。
+struct SeqCallFrame<'a> {
+    caller: &'a str,
+    callee: &'a str,
+    seq: String,
+    child_count: usize,
+}
+
+/// 计算时序图非返回消息的层级序号（`1`、`1.1`、`1.2`、`2`）。
+///
+/// 按 `y_offset` 升序扫描非 `NoteLink` 消息，配对 `SyncMessage` / `ReturnMessage`：
+/// `ReturnMessage` 跳过不编号且不占号，仅触发调用栈回退配对。
+fn compute_sequence_message_numbers<'a>(
+    diag: &'a DiagramDocument,
+) -> BTreeMap<&'a str, String> {
+    let mut ordered_edges: Vec<(usize, &EdgePresentation, f64)> = diag
+        .edges
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.kind != RelationKind::NoteLink)
+        .map(|(idx, e)| (idx, e, e.y_offset.unwrap_or(120.0 + idx as f64 * 54.0)))
+        .collect();
+    ordered_edges.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+
+    let mut numbers = BTreeMap::new();
+    let mut call_stack: Vec<SeqCallFrame<'a>> = Vec::new();
+    let mut top_counter: usize = 0;
+
+    for &(_, edge, _) in &ordered_edges {
+        let s = edge.source_node_id.as_str();
+        let t = edge.target_node_id.as_str();
+
+        if edge.kind == RelationKind::ReturnMessage {
+            // 返回消息跳过不编号、不占号；从栈顶向下寻找匹配的调用帧并弹出
+            if let Some(pos) = call_stack
+                .iter()
+                .rposition(|f| f.callee == s && f.caller == t)
+                .or_else(|| call_stack.iter().rposition(|f| f.callee == s))
+            {
+                call_stack.truncate(pos);
+            }
+            continue;
+        }
+
+        let seq = if let Some(pos) = call_stack.iter().rposition(|f| f.callee == s) {
+            call_stack.truncate(pos + 1);
+            call_stack[pos].child_count += 1;
+            format!("{}.{}", call_stack[pos].seq, call_stack[pos].child_count)
+        } else {
+            call_stack.clear();
+            top_counter += 1;
+            top_counter.to_string()
+        };
+
+        numbers.insert(edge.id.as_str(), seq.clone());
+
+        if s != t {
+            call_stack.push(SeqCallFrame {
+                caller: s,
+                callee: t,
+                seq,
+                child_count: 0,
+            });
+        }
+    }
+
+    numbers
+}
+
 /// 绘制时序图标准 10px 宽 `Activation` 激活矩形框。
 fn render_sequence_activations_svg(
     svg: &mut String,
@@ -1656,13 +1804,16 @@ fn compute_parallel_edge_slots(diag: &DiagramDocument) -> Vec<(usize, usize)> {
     slots
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_edge_svg(
     svg: &mut String,
     diag: &DiagramDocument,
     edge: &EdgePresentation,
     rel: Option<&SemanticRelation>,
+    elements: &BTreeMap<String, SemanticElement>,
     node_map: &BTreeMap<&str, &NodePresentation>,
     seq_activations: &BTreeMap<&str, Vec<(f64, f64)>>,
+    seq_numbers: &BTreeMap<&str, String>,
     parallel_slot: (usize, usize),
 ) {
     let (Some(src), Some(tgt)) = (
@@ -1671,6 +1822,15 @@ fn render_edge_svg(
     ) else {
         return;
     };
+
+    let src_kind = resolve_node_kind(
+        src.element_id.as_deref().and_then(|id| elements.get(id)),
+        src,
+    );
+    let tgt_kind = resolve_node_kind(
+        tgt.element_id.as_deref().and_then(|id| elements.get(id)),
+        tgt,
+    );
 
     let (slot, total) = parallel_slot;
     let is_self_loop = src.id == tgt.id;
@@ -1756,13 +1916,13 @@ fn render_edge_svg(
             .as_deref()
             .and_then(|h| resolve_handle_anchor(src, h))
             .map(|(p, _)| p)
-            .unwrap_or_else(|| clip_ray_to_rect(scx, scy, c1.x, c1.y, src));
+            .unwrap_or_else(|| clip_ray_to_node(scx, scy, c1.x, c1.y, src, src_kind));
         let end = edge
             .target_handle
             .as_deref()
             .and_then(|h| resolve_handle_anchor(tgt, h))
             .map(|(p, _)| p)
-            .unwrap_or_else(|| clip_ray_to_rect(tcx, tcy, c2.x, c2.y, tgt));
+            .unwrap_or_else(|| clip_ray_to_node(tcx, tcy, c2.x, c2.y, tgt, tgt_kind));
         (vec![start, c1, c2, end], None, false)
     } else {
         let scx = src.x + src.w / 2.0;
@@ -1785,10 +1945,10 @@ fn render_edge_svg(
             .unwrap_or(Point2D { x: scx, y: scy });
         let start = src_anchor
             .map(|(p, _)| p)
-            .unwrap_or_else(|| clip_ray_to_rect(scx, scy, p_tgt_hint.x, p_tgt_hint.y, src));
+            .unwrap_or_else(|| clip_ray_to_node(scx, scy, p_tgt_hint.x, p_tgt_hint.y, src, src_kind));
         let end = tgt_anchor
             .map(|(p, _)| p)
-            .unwrap_or_else(|| clip_ray_to_rect(tcx, tcy, p_src_hint.x, p_src_hint.y, tgt));
+            .unwrap_or_else(|| clip_ray_to_node(tcx, tcy, p_src_hint.x, p_src_hint.y, tgt, tgt_kind));
         (vec![start, end], None, false)
     };
 
@@ -1854,7 +2014,21 @@ fn render_edge_svg(
         }
     }
 
-    let full_label = compose_edge_label(edge, rel);
+    let raw_label = compose_edge_label(edge, rel);
+    let full_label = if diag.kind == DiagramKind::Sequence && !raw_label.is_empty() {
+        if let Some(seq) = seq_numbers.get(edge.id.as_str()) {
+            let prefix = format!("{seq}:");
+            if raw_label.starts_with(&prefix) {
+                raw_label
+            } else {
+                format!("{seq}: {raw_label}")
+            }
+        } else {
+            raw_label
+        }
+    } else {
+        raw_label
+    };
     if !full_label.is_empty() {
         let (label_x, label_y) = if let Some(lp) = custom_label_pt {
             (lp.x, lp.y)
@@ -1911,6 +2085,69 @@ fn render_edge_svg(
     }
 
     svg.push_str("  </g>\n");
+}
+
+/// 按节点几何形状（椭圆、菱形、圆或矩形）计算从中心 `(cx, cy)` 射向 `(tx, ty)` 的精确边界交点，
+/// 确保斜向连线与箭头严丝合缝贴在轮廓边缘而不悬空或穿透。
+fn clip_ray_to_node(
+    cx: f64,
+    cy: f64,
+    tx: f64,
+    ty: f64,
+    node: &NodePresentation,
+    kind: Option<SemanticKind>,
+) -> Point2D {
+    let dx = tx - cx;
+    let dy = ty - cy;
+    if dx.abs() < 1e-6 && dy.abs() < 1e-6 {
+        return Point2D { x: cx, y: cy };
+    }
+    match kind {
+        Some(SemanticKind::UseCase | SemanticKind::ErAttribute) => {
+            let rx = (node.w / 2.0).max(1.0);
+            let ry = (node.h / 2.0).max(1.0);
+            let denom = ((dx / rx).powi(2) + (dy / ry).powi(2)).sqrt();
+            let t = if denom > 1e-9 { 1.0 / denom } else { 0.0 };
+            Point2D {
+                x: cx + dx * t,
+                y: cy + dy * t,
+            }
+        }
+        Some(SemanticKind::Decision | SemanticKind::ChoiceState | SemanticKind::ErRelationship) => {
+            let hw = (node.w / 2.0).max(1.0);
+            let hh = (node.h / 2.0).max(1.0);
+            let denom = dx.abs() / hw + dy.abs() / hh;
+            let t = if denom > 1e-9 { 1.0 / denom } else { 0.0 };
+            Point2D {
+                x: cx + dx * t,
+                y: cy + dy * t,
+            }
+        }
+        Some(
+            SemanticKind::InitialNode
+            | SemanticKind::InitialState
+            | SemanticKind::FinalNode
+            | SemanticKind::FinalState
+            | SemanticKind::DfdAnchor,
+        ) => {
+            let r = match kind {
+                Some(SemanticKind::InitialNode | SemanticKind::InitialState) => {
+                    (node.w.min(node.h) / 2.0 - 2.0).max(8.0)
+                }
+                Some(SemanticKind::FinalNode | SemanticKind::FinalState) => {
+                    (node.w.min(node.h) / 2.0 - 2.0).max(10.0)
+                }
+                _ => (node.w.min(node.h) / 2.0 - 2.0).max(12.0),
+            };
+            let len = (dx * dx + dy * dy).sqrt();
+            let t = if len > 1e-9 { r / len } else { 0.0 };
+            Point2D {
+                x: cx + dx * t,
+                y: cy + dy * t,
+            }
+        }
+        _ => clip_ray_to_rect(cx, cy, tx, ty, node),
+    }
 }
 
 fn clip_ray_to_rect(cx: f64, cy: f64, tx: f64, ty: f64, r: &NodePresentation) -> Point2D {

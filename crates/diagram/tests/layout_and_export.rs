@@ -796,3 +796,181 @@ fn parallel_bidirectional_edges_normal_offset_no_overlap() {
         "两条平行边文字标签位置不应重叠: ({lx0}, {ly0}) vs ({lx1}, {ly1})"
     );
 }
+
+#[test]
+fn sequence_message_hierarchical_numbering_and_fragment_transparent_svg() {
+    let mut doc = ProjectDocument::new("p_seq_num", "SeqNumbering", "");
+    doc.elements
+        .insert("l1".into(), SemanticElement::minimal("l1", SemanticKind::Lifeline, "Buyer"));
+    doc.elements
+        .insert("l2".into(), SemanticElement::minimal("l2", SemanticKind::Lifeline, "OrderSvc"));
+    doc.elements
+        .insert("l3".into(), SemanticElement::minimal("l3", SemanticKind::Lifeline, "StockSvc"));
+    doc.elements
+        .insert("cf".into(), SemanticElement::minimal("cf", SemanticKind::CombinedFragment, "alt"));
+
+    let mut diag =
+        DiagramDocument::empty("d_seq_num", DiagramKind::Sequence, "CheckoutSeq", DiagramLevel::L2);
+    let mut n1 = NodePresentation::for_element("n1", "l1", "lifeline", 40.0, 48.0);
+    n1.w = 130.0;
+    n1.h = 360.0;
+    let mut n2 = NodePresentation::for_element("n2", "l2", "lifeline", 240.0, 48.0);
+    n2.w = 130.0;
+    n2.h = 360.0;
+    let mut n3 = NodePresentation::for_element("n3", "l3", "lifeline", 440.0, 48.0);
+    n3.w = 130.0;
+    n3.h = 360.0;
+    let mut n_cf = NodePresentation::for_element("n_cf", "cf", "combined_fragment", 20.0, 145.0);
+    n_cf.w = 570.0;
+    n_cf.h = 150.0;
+    n_cf.custom_guard = Some("inStock".into());
+
+    let mk_seq_edge = |id: &str, kind: RelationKind, src: &str, tgt: &str, label: &str, y: f64| {
+        let mut e = make_edge(id, kind, src, tgt, label);
+        e.y_offset = Some(y);
+        e
+    };
+
+    diag.nodes = vec![n1, n2, n3, n_cf];
+    diag.edges = vec![
+        mk_seq_edge("m1", RelationKind::SyncMessage, "n1", "n2", "placeOrder(buyerId)", 120.0),
+        mk_seq_edge("m2", RelationKind::SyncMessage, "n2", "n3", "reserveStock(items)", 168.0),
+        mk_seq_edge("r2", RelationKind::ReturnMessage, "n3", "n2", "reservedOk", 208.0),
+        mk_seq_edge("m3", RelationKind::SyncMessage, "n2", "n3", "confirmStock()", 248.0),
+        mk_seq_edge("r1", RelationKind::ReturnMessage, "n2", "n1", "orderReceipt", 292.0),
+        mk_seq_edge("m4", RelationKind::SyncMessage, "n1", "n2", "2: notifyBuyer()", 338.0),
+    ];
+    doc.diagrams.insert("d_seq_num".into(), diag);
+
+    let svg = export_svg(&doc, "d_seq_num").unwrap();
+    // 非返回消息按层级栈精确编号，返回消息不编号不占号，已带前缀时不重复拼接
+    assert!(svg.contains("1: placeOrder(buyerId)"));
+    assert!(svg.contains("1.1: reserveStock(items)"));
+    assert!(svg.contains("1.2: confirmStock()"));
+    assert!(svg.contains("2: notifyBuyer()"));
+    assert!(!svg.contains("2: 2: notifyBuyer()"));
+    assert!(svg.contains(">reservedOk<"));
+    assert!(svg.contains(">orderReceipt<"));
+    assert!(!svg.contains("1.3:"));
+    assert!(!svg.contains("3:"));
+
+    // CombinedFragment 主矩形必须使用 fill="none" 避免遮挡内部生命线与消息
+    let cf_section_start = svg.find(r#"data-node-id="n_cf""#).unwrap();
+    let cf_section_end = svg[cf_section_start..].find("</g>").unwrap() + cf_section_start;
+    let cf_svg = &svg[cf_section_start..cf_section_end];
+    assert!(cf_svg.contains(r#"<rect "#) && cf_svg.contains(r#"fill="none""#));
+    assert!(cf_svg.contains(r#"<polygon "#) && cf_svg.contains(r##"fill="#E2E8F0""##));
+}
+
+#[test]
+fn uml2_component_3d_node_open_datastore_and_clip_svg() {
+    let mut doc = ProjectDocument::new("p_details", "SvgDetails", "");
+
+    doc.elements.insert(
+        "abs".into(),
+        SemanticElement::minimal("abs", SemanticKind::AbstractClass, "AbstractOrder"),
+    );
+    doc.elements.insert(
+        "cmp".into(),
+        SemanticElement::minimal("cmp", SemanticKind::Component, "OrderEngine"),
+    );
+    doc.elements.insert(
+        "nd".into(),
+        SemanticElement::minimal("nd", SemanticKind::Node, "AppClusterNode"),
+    );
+    let mut ds = SemanticElement::minimal("ds", SemanticKind::DataStore, "OrderLedger");
+    ds.code = Some("D1".into());
+    doc.elements.insert("ds".into(), ds);
+    doc.elements.insert(
+        "uc".into(),
+        SemanticElement::minimal("uc", SemanticKind::UseCase, "SubmitOrder"),
+    );
+    doc.elements.insert(
+        "rel_node".into(),
+        SemanticElement::minimal("rel_node", SemanticKind::ErRelationship, "Owns"),
+    );
+
+    let mut diag = DiagramDocument::empty("d_details", DiagramKind::Deployment, "Arch", DiagramLevel::L1);
+    let mut n_abs = NodePresentation::for_element("n_abs", "abs", "abstract_class", 40.0, 40.0);
+    n_abs.w = 180.0;
+    n_abs.h = 84.0;
+    let mut n_cmp = NodePresentation::for_element("n_cmp", "cmp", "component", 280.0, 40.0);
+    n_cmp.w = 190.0;
+    n_cmp.h = 84.0;
+    let mut n_nd = NodePresentation::for_element("n_nd", "nd", "node", 530.0, 40.0);
+    n_nd.w = 190.0;
+    n_nd.h = 84.0;
+    let mut n_ds = NodePresentation::for_element("n_ds", "ds", "data_store", 40.0, 200.0);
+    n_ds.w = 180.0;
+    n_ds.h = 54.0;
+    let mut n_uc = NodePresentation::for_element("n_uc", "uc", "use_case", 300.0, 200.0);
+    n_uc.w = 160.0;
+    n_uc.h = 70.0;
+    let mut n_rel = NodePresentation::for_element("n_rel", "rel_node", "er_relationship", 540.0, 200.0);
+    n_rel.w = 140.0;
+    n_rel.h = 76.0;
+
+    diag.nodes = vec![n_abs, n_cmp, n_nd, n_ds, n_uc, n_rel];
+
+    let mut e_gen = make_edge("e_gen", RelationKind::Generalization, "n_cmp", "n_abs", "");
+    e_gen.style = EdgeRouteStyle::Straight;
+    let mut e_agg = make_edge("e_agg", RelationKind::Aggregation, "n_nd", "n_cmp", "");
+    e_agg.style = EdgeRouteStyle::Straight;
+    let mut e_df = make_edge("e_df", RelationKind::DataFlow, "n_ds", "n_uc", "writes");
+    e_df.style = EdgeRouteStyle::Straight;
+    let mut e_diag = make_edge("e_diag", RelationKind::Association, "n_uc", "n_rel", "");
+    e_diag.style = EdgeRouteStyle::Straight;
+
+    diag.edges = vec![e_gen, e_agg, e_df, e_diag];
+    doc.diagrams.insert("d_details".into(), diag);
+
+    let svg = export_svg(&doc, "d_details").unwrap();
+
+    // 1. 抽象类类名斜体
+    assert!(svg.contains(r#"font-style="italic""#));
+
+    // 2. UML 2.x Component 右上角 16×16 小组件图标（主体宽12 + 两只左侧小耳）
+    assert!(svg.contains(r#"class="uml-component-icon""#));
+    assert!(svg.contains(r##"width="12.0" height="16.0" fill="#FFFFFF""##));
+    assert!(svg.contains(r##"width="8.0" height="4.0" fill="#FFFFFF""##));
+
+    // 3. Node 部署节点右上 45° 斜二测 3D 立方体轮廓
+    assert!(svg.contains(r#"class="uml-node-top""#));
+    assert!(svg.contains(r#"class="uml-node-side""#));
+    assert!(svg.contains(r#"class="uml-node-front""#));
+
+    // 4. DataStore 右开口（M x+w y H x V y+h H x+w，无闭合右边框）
+    assert!(svg.contains(r#"class="dfd-datastore-outline" d="M 220.0 200.0 H 40.0 V 254.0 H 220.0""#));
+    assert!(svg.contains(">D1<"));
+
+    // 5. 空心三角/空心菱形不透底白底与 DataFlow 开放箭头
+    assert!(svg.contains(r##"<marker id="arrow-hollow-triangle" viewBox="0 0 14 14" refX="12.5""##));
+    assert!(svg.contains(r##"<marker id="diamond-hollow" viewBox="0 0 16 12" refX="1.5" refY="6" markerWidth="14" markerHeight="10" orient="auto">"##));
+    assert!(svg.contains(r##"marker-end="url(#arrow-open)""##));
+
+    // 6. 椭圆/菱形射线裁剪：n_uc (cx=380, cy=235) 与 n_rel (cx=610, cy=238) 连线端点
+    // 绝不应该停在外接矩形左右竖边（460.0 或 540.0）外悬空，而应精确落在椭圆/菱形轮廓上
+    let diag_edge_start = svg.find(r#"data-edge-id="e_diag""#).unwrap();
+    let diag_edge_end = svg[diag_edge_start..].find("</g>").unwrap() + diag_edge_start;
+    let diag_edge_svg = &svg[diag_edge_start..diag_edge_end];
+    assert!(diag_edge_svg.contains("points=\""));
+    let pts_start = diag_edge_svg.find("points=\"").unwrap() + 8;
+    let pts_end = diag_edge_svg[pts_start..].find('"').unwrap() + pts_start;
+    let coords: Vec<f64> = diag_edge_svg[pts_start..pts_end]
+        .split([' ', ','])
+        .map(|s| s.parse::<f64>().unwrap())
+        .collect();
+    let (sx, sy, tx, ty) = (coords[0], coords[1], coords[2], coords[3]);
+    // 椭圆方程验证：((sx - 380)/80)^2 + ((sy - 235)/35)^2 ≈ 1.0
+    let ellipse_val = ((sx - 380.0) / 80.0).powi(2) + ((sy - 235.0) / 35.0).powi(2);
+    assert!(
+        (ellipse_val - 1.0).abs() < 0.02,
+        "UseCase 椭圆射线裁剪点 ({sx}, {sy}) 未落在椭圆边界上: {ellipse_val}"
+    );
+    // 菱形方程验证：|tx - 610|/70 + |ty - 238|/38 ≈ 1.0
+    let diamond_val = (tx - 610.0).abs() / 70.0 + (ty - 238.0).abs() / 38.0;
+    assert!(
+        (diamond_val - 1.0).abs() < 0.02,
+        "ErRelationship 菱形射线裁剪点 ({tx}, {ty}) 未落在菱形边界上: {diamond_val}"
+    );
+}
