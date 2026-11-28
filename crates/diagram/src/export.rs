@@ -1,12 +1,12 @@
 //! 矢量 SVG 与标准 Mermaid 文本导出模块。
 //!
 //! - [`export_svg`]：生成完整自包含、具备工程纸面底色、标准 `<marker>` 箭头与 IE Crow's Foot
-//!   基数端点、支持全部 UML / ER / DFD / 时序图 / 用例图 / 状态机图元精细绘制及 XML 安全转义的矢量图；
+//!   基数端点、支持全部 16 种图表（含时间图波形刻度与追溯/CRUD 矩阵矢量表）及 XML 安全转义的矢量图；
 //! - [`export_mermaid`]：按 [`DiagramKind`] 输出标准 Mermaid 文本（`classDiagram`、`sequenceDiagram`、
-//!   `stateDiagram-v2`、`erDiagram` 与 `flowchart TD`）。
+//!   `stateDiagram-v2`、`erDiagram`、`gantt`、`flowchart LR` 与 `flowchart TD`）。
 
 use crate::layout::{
-    is_container_node, node_display_title, resolve_node_kind, visibility_symbol,
+    estimate_text_width, is_container_node, node_display_title, resolve_node_kind, visibility_symbol,
 };
 use astahrust_model::{
     DiagramDocument, DiagramKind, EdgePresentation, ErCardinality, ErDisplayMode,
@@ -39,6 +39,10 @@ pub fn export_svg(doc: &ProjectDocument, diagram_id: &str) -> Result<String, Str
         .get(diagram_id)
         .ok_or_else(|| format!("Diagram not found: `{diagram_id}`"))?;
 
+    if diag.kind == DiagramKind::Matrix {
+        return Ok(export_matrix_svg(doc, diag));
+    }
+
     let (min_x, min_y, width, height) = compute_svg_viewbox(diag);
     let mut svg = String::with_capacity(8192);
 
@@ -59,11 +63,41 @@ pub fn export_svg(doc: &ProjectDocument, diagram_id: &str) -> Result<String, Str
         r#"  <rect x="{min_x:.1}" y="{min_y:.1}" width="{width:.1}" height="{height:.1}" fill="url(#engineering-grid)"/>"#
     );
 
+    let parent_ids: BTreeSet<&str> = diag
+        .nodes
+        .iter()
+        .filter_map(|n| n.parent_node_id.as_deref())
+        .collect();
+    let is_timing_track = |el: Option<&SemanticElement>, node: &NodePresentation| -> bool {
+        diag.kind == DiagramKind::Timing
+            && matches!(
+                resolve_node_kind(el, node),
+                Some(SemanticKind::Lifeline | SemanticKind::Actor)
+            )
+    };
+    let is_dynamic_parent = |el: Option<&SemanticElement>, node: &NodePresentation| -> bool {
+        diag.kind != DiagramKind::Timing
+            && diag.kind != DiagramKind::Sequence
+            && !is_container_node(el, node)
+            && !matches!(resolve_node_kind(el, node), Some(SemanticKind::CombinedFragment))
+            && parent_ids.contains(node.id.as_str())
+    };
+
     // Z-order 1: 容器（SystemBoundary / Swimlane）
     for node in &diag.nodes {
         let el = node.element_id.as_deref().and_then(|id| doc.elements.get(id));
         if is_container_node(el, node) {
             render_container_svg(&mut svg, node, el);
+        }
+    }
+
+    // Z-order 1.5: 时间图横向轨道背景与嵌套父容器（部署节点/复合结构类）
+    for node in &diag.nodes {
+        let el = node.element_id.as_deref().and_then(|id| doc.elements.get(id));
+        if is_timing_track(el, node) {
+            render_timing_track_svg(&mut svg, node, el);
+        } else if is_dynamic_parent(el, node) {
+            render_node_svg(&mut svg, diag, node, el);
         }
     }
 
@@ -80,6 +114,8 @@ pub fn export_svg(doc: &ProjectDocument, diagram_id: &str) -> Result<String, Str
         let el = node.element_id.as_deref().and_then(|id| doc.elements.get(id));
         if is_container_node(el, node)
             || matches!(resolve_node_kind(el, node), Some(SemanticKind::CombinedFragment))
+            || is_timing_track(el, node)
+            || is_dynamic_parent(el, node)
         {
             continue;
         }
@@ -116,6 +152,11 @@ pub fn export_svg(doc: &ProjectDocument, diagram_id: &str) -> Result<String, Str
             &seq_numbers,
             parallel_slots[idx],
         );
+    }
+
+    // Z-order 5: 时间图底部横向时间刻度标尺（t0, t1, t2...）
+    if diag.kind == DiagramKind::Timing {
+        render_timing_ruler_svg(&mut svg, diag, &doc.elements);
     }
 
     svg.push_str("</svg>\n");
@@ -161,6 +202,10 @@ fn compute_svg_viewbox(diag: &DiagramDocument) -> (f64, f64, f64, f64) {
                 max_y = max_y.max(node.y + node.h + 42.0);
             }
         }
+    }
+
+    if diag.kind == DiagramKind::Timing {
+        max_y += 56.0;
     }
 
     let pad = 48.0;
@@ -370,7 +415,11 @@ fn render_node_svg(
             );
         }
         Some(SemanticKind::Lifeline) => {
-            render_lifeline_svg(svg, node, el);
+            if diag.kind == DiagramKind::Communication {
+                render_communication_object_svg(svg, node, el);
+            } else {
+                render_lifeline_svg(svg, node, el);
+            }
         }
         Some(SemanticKind::Actor) => {
             if diag.kind == DiagramKind::Sequence {
@@ -429,7 +478,25 @@ fn render_node_svg(
             );
         }
         Some(SemanticKind::State) => {
-            render_state_svg(svg, node, el);
+            if diag.kind == DiagramKind::Timing {
+                render_timing_state_svg(svg, node, el);
+            } else {
+                render_state_svg(svg, node, el);
+            }
+        }
+        Some(SemanticKind::ObjectNode) => {
+            let _ = writeln!(
+                svg,
+                r##"    <rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="2" fill="#F0F9FF" stroke="#0284C7" stroke-width="1.6"/>"##,
+                node.x, node.y, node.w, node.h
+            );
+            let _ = writeln!(
+                svg,
+                r##"    <text x="{:.1}" y="{:.1}" text-anchor="middle" font-size="12" font-weight="600" fill="#0C4A6E">{}</text>"##,
+                node.x + node.w / 2.0,
+                node.y + node.h / 2.0 + 4.0,
+                escape_xml(node_display_title(el, node))
+            );
         }
         Some(SemanticKind::Process) => {
             let cx = node.x + node.w / 2.0;
@@ -658,6 +725,180 @@ fn render_lifeline_svg(svg: &mut String, node: &NodePresentation, el: Option<&Se
         node.y + head_h,
         node.y + node.h
     );
+}
+
+/// 绘制通信图中的协作对象矩形框（无垂直生命线虚线尾）。
+fn render_communication_object_svg(
+    svg: &mut String,
+    node: &NodePresentation,
+    el: Option<&SemanticElement>,
+) {
+    let _ = writeln!(
+        svg,
+        r##"    <rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="4" fill="#FFFFFF" stroke="#334155" stroke-width="1.6"/>"##,
+        node.x, node.y, node.w, node.h
+    );
+    let _ = writeln!(
+        svg,
+        r##"    <text x="{:.1}" y="{:.1}" text-anchor="middle" font-size="12.5" font-weight="600" text-decoration="underline" fill="#0F172A">{}</text>"##,
+        node.x + node.w / 2.0,
+        node.y + node.h / 2.0 + 4.0,
+        escape_xml(node_display_title(el, node))
+    );
+}
+
+/// 绘制时间图横向生命线时间轨道（轨道标题栏 + 时间波形基线）。
+fn render_timing_track_svg(
+    svg: &mut String,
+    node: &NodePresentation,
+    el: Option<&SemanticElement>,
+) {
+    let label_w = 148.0_f64.min(node.w * 0.34);
+    let title = escape_xml(node_display_title(el, node));
+    let _ = writeln!(
+        svg,
+        r#"  <g class="timing-track" data-node-id="{}">"#,
+        escape_xml(&node.id)
+    );
+    let _ = writeln!(
+        svg,
+        r##"    <rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="6" fill="#F8FAFC" stroke="#475569" stroke-width="1.4"/>"##,
+        node.x, node.y, node.w, node.h
+    );
+    let _ = writeln!(
+        svg,
+        r##"    <rect x="{:.1}" y="{:.1}" width="{label_w:.1}" height="{:.1}" rx="6" fill="#E2E8F0" stroke="#475569" stroke-width="1.1"/>"##,
+        node.x, node.y, node.h
+    );
+    let _ = writeln!(
+        svg,
+        r##"    <text x="{:.1}" y="{:.1}" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0F172A">{title}</text>"##,
+        node.x + label_w / 2.0,
+        node.y + node.h / 2.0 + 4.0
+    );
+    let baseline_y = node.y + node.h / 2.0;
+    let _ = writeln!(
+        svg,
+        r##"    <line x1="{:.1}" y1="{baseline_y:.1}" x2="{:.1}" y2="{baseline_y:.1}" stroke="#94A3B8" stroke-width="1.2" stroke-dasharray="4,3"/>"##,
+        node.x + label_w + 8.0,
+        node.x + node.w - 12.0
+    );
+    svg.push_str("  </g>\n");
+}
+
+/// 绘制时间图轨道内的时间状态波形带。
+fn render_timing_state_svg(
+    svg: &mut String,
+    node: &NodePresentation,
+    el: Option<&SemanticElement>,
+) {
+    let bevel = 8.0_f64.min(node.w * 0.12);
+    let x0 = node.x;
+    let x1 = node.x + node.w;
+    let y0 = node.y;
+    let y1 = node.y + node.h;
+    let ym = (y0 + y1) / 2.0;
+    let _ = writeln!(
+        svg,
+        r##"    <polygon class="timing-state-band" points="{x0:.1},{ym:.1} {:.1},{y0:.1} {:.1},{y0:.1} {x1:.1},{ym:.1} {:.1},{y1:.1} {:.1},{y1:.1}" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.6" stroke-linejoin="round"/>"##,
+        x0 + bevel,
+        x1 - bevel,
+        x1 - bevel,
+        x0 + bevel
+    );
+    let _ = writeln!(
+        svg,
+        r##"    <text x="{:.1}" y="{:.1}" text-anchor="middle" font-size="12" font-weight="700" fill="#1E3A8A">{}</text>"##,
+        node.x + node.w / 2.0,
+        ym + 4.0,
+        escape_xml(node_display_title(el, node))
+    );
+}
+
+/// 在时间图所有轨道底部绘制横向时间刻度标尺（`t0, t1, t2...`）与竖向时间参照线。
+fn render_timing_ruler_svg(
+    svg: &mut String,
+    diag: &DiagramDocument,
+    elements: &BTreeMap<String, SemanticElement>,
+) {
+    let tracks: Vec<&NodePresentation> = diag
+        .nodes
+        .iter()
+        .filter(|n| {
+            let el = n.element_id.as_deref().and_then(|id| elements.get(id));
+            matches!(
+                resolve_node_kind(el, n),
+                Some(SemanticKind::Lifeline | SemanticKind::Actor)
+            )
+        })
+        .collect();
+    if tracks.is_empty() {
+        return;
+    }
+
+    let min_track_x = tracks.iter().map(|t| t.x).fold(f64::INFINITY, f64::min);
+    let min_track_y = tracks.iter().map(|t| t.y).fold(f64::INFINITY, f64::min);
+    let max_track_right = tracks
+        .iter()
+        .map(|t| t.x + t.w)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let max_track_bottom = tracks
+        .iter()
+        .map(|t| t.y + t.h)
+        .fold(f64::NEG_INFINITY, f64::max);
+
+    let timeline_start = (min_track_x + 156.0).min(max_track_right - 80.0);
+    let timeline_end = (max_track_right - 16.0).max(timeline_start + 120.0);
+    let ruler_y = max_track_bottom + 24.0;
+
+    // 收集状态节点切换时刻或生成均匀 5 个时间刻度点 t0..t4
+    let mut tick_xs: Vec<f64> = Vec::new();
+    for node in &diag.nodes {
+        let el = node.element_id.as_deref().and_then(|id| elements.get(id));
+        if !matches!(
+            resolve_node_kind(el, node),
+            Some(SemanticKind::Lifeline | SemanticKind::Actor | SemanticKind::Note | SemanticKind::Text)
+        ) {
+            let sx = node.x.clamp(timeline_start, timeline_end);
+            if !tick_xs.iter().any(|&x| (x - sx).abs() < 28.0) {
+                tick_xs.push(sx);
+            }
+        }
+    }
+    tick_xs.sort_by(|a, b| a.total_cmp(b));
+    if tick_xs.len() < 4 {
+        tick_xs.clear();
+        let steps = 5;
+        for i in 0..steps {
+            let ratio = i as f64 / (steps - 1) as f64;
+            tick_xs.push(timeline_start + (timeline_end - timeline_start) * ratio);
+        }
+    }
+
+    svg.push_str(r#"  <g class="timing-ruler">"#);
+    svg.push('\n');
+    let _ = writeln!(
+        svg,
+        r##"    <line x1="{timeline_start:.1}" y1="{ruler_y:.1}" x2="{timeline_end:.1}" y2="{ruler_y:.1}" stroke="#334155" stroke-width="1.6"/>"##
+    );
+    for (idx, &tx) in tick_xs.iter().enumerate() {
+        let _ = writeln!(
+            svg,
+            r##"    <line x1="{tx:.1}" y1="{min_track_y:.1}" x2="{tx:.1}" y2="{ruler_y:.1}" stroke="#CBD5E1" stroke-width="1" stroke-dasharray="3,3"/>"##
+        );
+        let _ = writeln!(
+            svg,
+            r##"    <line x1="{tx:.1}" y1="{:.1}" x2="{tx:.1}" y2="{:.1}" stroke="#334155" stroke-width="1.5"/>"##,
+            ruler_y - 5.0,
+            ruler_y + 5.0
+        );
+        let _ = writeln!(
+            svg,
+            r##"    <text x="{tx:.1}" y="{:.1}" text-anchor="middle" font-size="11" font-weight="600" fill="#1E293B">t{idx}</text>"##,
+            ruler_y + 19.0
+        );
+    }
+    svg.push_str("  </g>\n");
 }
 
 fn render_actor_svg(svg: &mut String, node: &NodePresentation, el: Option<&SemanticElement>) {
@@ -1093,6 +1334,7 @@ fn render_class_like_svg(
         Some(SemanticKind::Service) => Some("service"),
         Some(SemanticKind::ValueObject) => Some("valueObject"),
         Some(SemanticKind::Component) => Some("component"),
+        Some(SemanticKind::Artifact) => Some("artifact"),
         _ => None,
     };
     let stereo = el
@@ -2347,6 +2589,8 @@ fn compose_edge_label(edge: &EdgePresentation, rel: Option<&SemanticRelation>) -
 /// - `Sequence` -> `sequenceDiagram`
 /// - `StateMachine` -> `stateDiagram-v2`
 /// - `EntityRelationship` -> `erDiagram`
+/// - `Timing` -> `gantt`
+/// - `Matrix` -> `flowchart LR`
 /// - 其余图种 -> `flowchart TD`
 pub fn export_mermaid(doc: &ProjectDocument, diagram_id: &str) -> Result<String, String> {
     let diag = doc
@@ -2359,6 +2603,8 @@ pub fn export_mermaid(doc: &ProjectDocument, diagram_id: &str) -> Result<String,
         DiagramKind::Sequence => Ok(export_mermaid_sequence(doc, diag)),
         DiagramKind::StateMachine => Ok(export_mermaid_state(doc, diag)),
         DiagramKind::EntityRelationship => Ok(export_mermaid_er(doc, diag)),
+        DiagramKind::Timing => Ok(export_mermaid_timing(doc, diag)),
+        DiagramKind::Matrix => Ok(export_mermaid_matrix(doc, diag)),
         _ => Ok(export_mermaid_flowchart(doc, diag)),
     }
 }
@@ -2735,12 +2981,17 @@ fn export_mermaid_flowchart(doc: &ProjectDocument, diag: &DiagramDocument) -> St
         id_map.insert(node.id.as_str(), mermaid_ident(&node.id));
     }
 
+    let parent_ids: BTreeSet<&str> = diag
+        .nodes
+        .iter()
+        .filter_map(|n| n.parent_node_id.as_deref())
+        .collect();
     let mut rendered_nodes: BTreeSet<&str> = BTreeSet::new();
 
-    // 先输出容器 subgraph 及其直接子节点
+    // 先输出容器 subgraph（SystemBoundary / Swimlane 或带子节点的父容器）及其直接子节点
     for node in &diag.nodes {
         let el = node.element_id.as_deref().and_then(|id| doc.elements.get(id));
-        if !is_container_node(el, node) {
+        if !is_container_node(el, node) && !parent_ids.contains(node.id.as_str()) {
             continue;
         }
         let cid = &id_map[node.id.as_str()];
@@ -2830,4 +3081,516 @@ fn write_flowchart_node(
         _ => format!("{mid}[\"{title}\"]"),
     };
     let _ = writeln!(out, "{indent}{shape}");
+}
+
+/// 导出时间图（`Timing`）为合法的 Mermaid `gantt` 阶段时间轴文本。
+fn export_mermaid_timing(doc: &ProjectDocument, diag: &DiagramDocument) -> String {
+    let mut out = String::from("gantt\n");
+    let _ = writeln!(out, "    title {}", escape_mermaid_label(&diag.name));
+    out.push_str("    dateFormat X\n");
+    out.push_str("    axisFormat %s\n");
+
+    let mut tracks: Vec<&NodePresentation> = diag
+        .nodes
+        .iter()
+        .filter(|n| {
+            let el = n.element_id.as_deref().and_then(|id| doc.elements.get(id));
+            matches!(
+                resolve_node_kind(el, n),
+                Some(SemanticKind::Lifeline | SemanticKind::Actor)
+            )
+        })
+        .collect();
+    tracks.sort_by(|a, b| a.y.total_cmp(&b.y).then_with(|| a.id.cmp(&b.id)));
+
+    let mut rendered_states: BTreeSet<&str> = BTreeSet::new();
+    for track in &tracks {
+        let t_el = track
+            .element_id
+            .as_deref()
+            .and_then(|id| doc.elements.get(id));
+        let _ = writeln!(
+            out,
+            "    section {}",
+            escape_mermaid_label(node_display_title(t_el, track))
+        );
+        let mut states: Vec<&NodePresentation> = diag
+            .nodes
+            .iter()
+            .filter(|n| n.parent_node_id.as_deref() == Some(track.id.as_str()))
+            .collect();
+        states.sort_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.id.cmp(&b.id)));
+
+        if states.is_empty() {
+            let tid = mermaid_ident(&track.id);
+            let _ = writeln!(out, "    Idle : {tid}_idle, 0, 10");
+        } else {
+            for (idx, st) in states.iter().enumerate() {
+                rendered_states.insert(st.id.as_str());
+                let s_el = st.element_id.as_deref().and_then(|id| doc.elements.get(id));
+                let title = escape_mermaid_label(node_display_title(s_el, st));
+                let sid = mermaid_ident(&st.id);
+                let start = idx * 10;
+                let end = start + 10;
+                let _ = writeln!(out, "    {title} : {sid}, {start}, {end}");
+            }
+        }
+    }
+
+    let orphan_states: Vec<&NodePresentation> = diag
+        .nodes
+        .iter()
+        .filter(|n| {
+            let el = n.element_id.as_deref().and_then(|id| doc.elements.get(id));
+            !matches!(
+                resolve_node_kind(el, n),
+                Some(SemanticKind::Lifeline | SemanticKind::Actor)
+            ) && !rendered_states.contains(n.id.as_str())
+        })
+        .collect();
+    if !orphan_states.is_empty() {
+        out.push_str("    section Events\n");
+        for (idx, st) in orphan_states.iter().enumerate() {
+            let s_el = st.element_id.as_deref().and_then(|id| doc.elements.get(id));
+            let title = escape_mermaid_label(node_display_title(s_el, st));
+            let sid = mermaid_ident(&st.id);
+            let start = idx * 10;
+            let _ = writeln!(out, "    {title} : milestone, {sid}, {start}, 0");
+        }
+    }
+
+    if tracks.is_empty() && orphan_states.is_empty() {
+        out.push_str("    section Timeline\n    t0 : t0, 0, 10\n");
+    }
+
+    out
+}
+
+/// 追溯矩阵内部行/列/单元格数据模型（供 SVG 与 Mermaid 共享）。
+struct MatrixRow {
+    id: String,
+    label: String,
+    req_id: Option<String>,
+    element_ids: Vec<String>,
+}
+
+struct MatrixCol<'a> {
+    id: &'a str,
+    label: String,
+    kind: SemanticKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum MatrixBadge {
+    Trace = 1,
+    ReadWrite = 2,
+    Verify = 3,
+    Satisfy = 4,
+}
+
+impl MatrixBadge {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Satisfy => "✓ Satisfy",
+            Self::Verify => "✓ Verify",
+            Self::ReadWrite => "R·W",
+            Self::Trace => "• Trace",
+        }
+    }
+
+    fn colors(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Satisfy => ("#DCFCE7", "#166534"),
+            Self::Verify => ("#DBEAFE", "#1E40AF"),
+            Self::ReadWrite => ("#FEF3C7", "#92400E"),
+            Self::Trace => ("#F3E8FF", "#6B21A8"),
+        }
+    }
+}
+
+struct MatrixModel<'a> {
+    rows: Vec<MatrixRow>,
+    cols: Vec<MatrixCol<'a>>,
+    cells: Vec<Vec<Option<MatrixBadge>>>,
+}
+
+fn build_matrix_model<'a>(doc: &'a ProjectDocument, _diag: &DiagramDocument) -> MatrixModel<'a> {
+    let mut rows: Vec<MatrixRow> = Vec::new();
+    let mut paired_req_elements: BTreeSet<&str> = BTreeSet::new();
+
+    // 1. 收集所有正式 RequirementSpec 行，并聚合绑定到同一需求的 Requirement 语义元素
+    let mut reqs: Vec<_> = doc.requirements.values().collect();
+    reqs.sort_by(|a, b| a.code.cmp(&b.code).then_with(|| a.id.cmp(&b.id)));
+    for req in reqs {
+        let mut el_ids = Vec::new();
+        for el in doc.elements.values() {
+            if el.kind == SemanticKind::Requirement
+                && (el.requirement_ids.contains(&req.id)
+                    || el.code.as_deref() == Some(req.code.as_str()))
+            {
+                el_ids.push(el.id.clone());
+                paired_req_elements.insert(el.id.as_str());
+            }
+        }
+        rows.push(MatrixRow {
+            id: req.id.clone(),
+            label: format!("{} {}", req.code, req.title),
+            req_id: Some(req.id.clone()),
+            element_ids: el_ids,
+        });
+    }
+
+    // 2. 补充独立 Requirement 与 UseCase 语义元素行
+    let mut extra_rows: Vec<&SemanticElement> = doc
+        .elements
+        .values()
+        .filter(|el| {
+            matches!(el.kind, SemanticKind::Requirement | SemanticKind::UseCase)
+                && !paired_req_elements.contains(el.id.as_str())
+        })
+        .collect();
+    extra_rows.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.name.cmp(&b.name)));
+    for el in extra_rows {
+        let label = match el.code.as_deref().filter(|c| !c.trim().is_empty()) {
+            Some(c) => format!("{c} {}", el.name),
+            None => el.name.clone(),
+        };
+        rows.push(MatrixRow {
+            id: el.id.clone(),
+            label,
+            req_id: el.requirement_ids.first().cloned(),
+            element_ids: vec![el.id.clone()],
+        });
+    }
+
+    // 3. 收集核心领域类 / 组件 / ER 实体 / 测试用例列
+    let mut col_elements: Vec<&SemanticElement> = doc
+        .elements
+        .values()
+        .filter(|el| {
+            matches!(
+                el.kind,
+                SemanticKind::Class
+                    | SemanticKind::Interface
+                    | SemanticKind::AbstractClass
+                    | SemanticKind::Service
+                    | SemanticKind::Component
+                    | SemanticKind::Table
+                    | SemanticKind::ErEntity
+                    | SemanticKind::TestCase
+                    | SemanticKind::DataStore
+                    | SemanticKind::Process
+            )
+        })
+        .collect();
+    col_elements.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.name.cmp(&b.name)));
+
+    let cols: Vec<MatrixCol<'a>> = col_elements
+        .iter()
+        .map(|el| MatrixCol {
+            id: el.id.as_str(),
+            label: el.name.clone(),
+            kind: el.kind,
+        })
+        .collect();
+
+    // 4. 计算单元格追溯与 CRUD 标记
+    let mut cells = vec![vec![None; cols.len()]; rows.len()];
+    for (r_idx, row) in rows.iter().enumerate() {
+        let req_opt = row.req_id.as_deref().and_then(|id| doc.requirements.get(id));
+        for (c_idx, col) in cols.iter().enumerate() {
+            let mut best: Option<MatrixBadge> = None;
+            let mut promote = |b: MatrixBadge| {
+                if best.is_none_or(|cur| b > cur) {
+                    best = Some(b);
+                }
+            };
+
+            if let Some(col_el) = doc.elements.get(col.id) {
+                if let Some(req_id) = row.req_id.as_deref() {
+                    if col_el.requirement_ids.iter().any(|id| id == req_id) {
+                        let badge = match col.kind {
+                            SemanticKind::TestCase => MatrixBadge::Verify,
+                            SemanticKind::Table | SemanticKind::ErEntity | SemanticKind::DataStore => {
+                                MatrixBadge::ReadWrite
+                            }
+                            _ => MatrixBadge::Satisfy,
+                        };
+                        promote(badge);
+                    }
+                }
+            }
+
+            if let Some(req) = req_opt {
+                if req
+                    .acceptance_criteria
+                    .iter()
+                    .any(|ac| ac.verified_by_element_ids.iter().any(|id| id == col.id))
+                {
+                    promote(MatrixBadge::Verify);
+                }
+                if req
+                    .ooad
+                    .objects
+                    .iter()
+                    .any(|o| o.element_id.as_deref() == Some(col.id))
+                {
+                    promote(MatrixBadge::Trace);
+                }
+            }
+
+            for rel in doc.relations.values() {
+                let matches_pair = row.element_ids.iter().any(|eid| {
+                    (rel.source_id == *eid && rel.target_id == col.id)
+                        || (rel.target_id == *eid && rel.source_id == col.id)
+                });
+                if !matches_pair {
+                    continue;
+                }
+                let badge = match rel.kind {
+                    RelationKind::Satisfy => MatrixBadge::Satisfy,
+                    RelationKind::Verify => MatrixBadge::Verify,
+                    RelationKind::DataFlow
+                    | RelationKind::Association
+                    | RelationKind::Dependency
+                    | RelationKind::Realization => {
+                        if matches!(
+                            col.kind,
+                            SemanticKind::Table | SemanticKind::ErEntity | SemanticKind::DataStore
+                        ) {
+                            MatrixBadge::ReadWrite
+                        } else {
+                            MatrixBadge::Trace
+                        }
+                    }
+                    RelationKind::Trace | RelationKind::Derive => MatrixBadge::Trace,
+                    _ => MatrixBadge::Trace,
+                };
+                promote(badge);
+            }
+
+            cells[r_idx][c_idx] = best;
+        }
+    }
+
+    MatrixModel { rows, cols, cells }
+}
+
+/// 渲染自适应 CRUD / 需求追溯矩阵矢量表 `<svg>`。
+fn export_matrix_svg(doc: &ProjectDocument, diag: &DiagramDocument) -> String {
+    let model = build_matrix_model(doc, diag);
+    let pad = 32.0;
+    let title_h = 46.0;
+    let header_h = 48.0;
+    let row_h = 36.0;
+    let legend_h = 40.0;
+
+    let row_header_w = model
+        .rows
+        .iter()
+        .map(|r| estimate_text_width(&r.label, 7.6) + 28.0)
+        .fold(200.0, f64::max)
+        .clamp(190.0, 340.0);
+    let col_w = model
+        .cols
+        .iter()
+        .map(|c| estimate_text_width(&c.label, 7.4) + 26.0)
+        .fold(112.0, f64::max)
+        .clamp(108.0, 180.0);
+
+    let cols_count = model.cols.len().max(1);
+    let rows_count = model.rows.len().max(1);
+    let table_w = row_header_w + cols_count as f64 * col_w;
+    let table_h = header_h + rows_count as f64 * row_h;
+    let svg_w = (table_w + pad * 2.0).max(560.0);
+    let svg_h = (title_h + table_h + legend_h + pad * 2.0).max(320.0);
+
+    let mut svg = String::with_capacity(4096);
+    let _ = writeln!(
+        svg,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {svg_w:.1} {svg_h:.1}" width="{svg_w:.0}" height="{svg_h:.0}" font-family="Inter, 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif">"#
+    );
+    append_svg_defs(&mut svg);
+    let _ = writeln!(
+        svg,
+        r##"  <rect x="0" y="0" width="{svg_w:.1}" height="{svg_h:.1}" fill="#FAFBFD"/>"##
+    );
+    let _ = writeln!(
+        svg,
+        r#"  <rect x="0" y="0" width="{svg_w:.1}" height="{svg_h:.1}" fill="url(#engineering-grid)"/>"#
+    );
+
+    let linked_count: usize = model
+        .cells
+        .iter()
+        .flat_map(|r| r.iter())
+        .filter(|c| c.is_some())
+        .count();
+    let _ = writeln!(
+        svg,
+        r##"  <text x="{pad:.1}" y="{:.1}" font-size="16" font-weight="700" fill="#0F172A">{}（{} × {}）</text>"##,
+        pad + 18.0,
+        escape_xml(&diag.name),
+        model.rows.len(),
+        model.cols.len()
+    );
+    let _ = writeln!(
+        svg,
+        r##"  <text x="{pad:.1}" y="{:.1}" font-size="11.5" fill="#475569">全链路需求追溯与 CRUD 映射矩阵 · 已建立 {linked_count} 项映射关系</text>"##,
+        pad + 36.0
+    );
+
+    let tx = pad;
+    let ty = pad + title_h;
+    svg.push_str(r#"  <g class="trace-matrix-table">"#);
+    svg.push('\n');
+    let _ = writeln!(
+        svg,
+        r##"    <rect x="{tx:.1}" y="{ty:.1}" width="{table_w:.1}" height="{table_h:.1}" rx="6" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.4"/>"##
+    );
+    let _ = writeln!(
+        svg,
+        r##"    <rect x="{tx:.1}" y="{ty:.1}" width="{table_w:.1}" height="{header_h:.1}" rx="6" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="1.2"/>"##
+    );
+    let _ = writeln!(
+        svg,
+        r##"    <text x="{:.1}" y="{:.1}" font-size="12" font-weight="700" fill="#1E293B">需求 / 用例 ╲ 核心元素</text>"##,
+        tx + 12.0,
+        ty + header_h / 2.0 + 4.0
+    );
+
+    // 列标题
+    for (c_idx, col) in model.cols.iter().enumerate() {
+        let cx = tx + row_header_w + c_idx as f64 * col_w;
+        let _ = writeln!(
+            svg,
+            r##"    <line x1="{cx:.1}" y1="{ty:.1}" x2="{cx:.1}" y2="{:.1}" stroke="#E2E8F0" stroke-width="1"/>"##,
+            ty + table_h
+        );
+        let _ = writeln!(
+            svg,
+            r##"    <text x="{:.1}" y="{:.1}" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0F172A">{}</text>"##,
+            cx + col_w / 2.0,
+            ty + 21.0,
+            escape_xml(&col.label)
+        );
+        let _ = writeln!(
+            svg,
+            r##"    <text x="{:.1}" y="{:.1}" text-anchor="middle" font-size="9.5" fill="#64748B">{:?}</text>"##,
+            cx + col_w / 2.0,
+            ty + 37.0,
+            col.kind
+        );
+    }
+
+    // 数据行与单元格徽章
+    if model.rows.is_empty() {
+        let _ = writeln!(
+            svg,
+            r##"    <text x="{:.1}" y="{:.1}" text-anchor="middle" font-size="12" fill="#64748B">暂无可追溯的需求或用例条目</text>"##,
+            tx + table_w / 2.0,
+            ty + header_h + row_h / 2.0 + 4.0
+        );
+    } else {
+        for (r_idx, row) in model.rows.iter().enumerate() {
+            let ry = ty + header_h + r_idx as f64 * row_h;
+            if r_idx % 2 == 1 {
+                let _ = writeln!(
+                    svg,
+                    r##"    <rect x="{tx:.1}" y="{ry:.1}" width="{table_w:.1}" height="{row_h:.1}" fill="#F8FAFC"/>"##
+                );
+            }
+            let _ = writeln!(
+                svg,
+                r##"    <line x1="{tx:.1}" y1="{ry:.1}" x2="{:.1}" y2="{ry:.1}" stroke="#E2E8F0" stroke-width="1"/>"##,
+                tx + table_w
+            );
+            let _ = writeln!(
+                svg,
+                r##"    <text x="{:.1}" y="{:.1}" font-size="11.5" font-weight="600" fill="#1E293B">{}</text>"##,
+                tx + 12.0,
+                ry + row_h / 2.0 + 4.0,
+                escape_xml(&row.label)
+            );
+
+            for (c_idx, badge_opt) in model.cells[r_idx].iter().enumerate() {
+                let cx = tx + row_header_w + c_idx as f64 * col_w;
+                if let Some(badge) = badge_opt {
+                    let (bg, fg) = badge.colors();
+                    let bw = (col_w - 14.0).max(76.0);
+                    let bh = 22.0;
+                    let bx = cx + (col_w - bw) / 2.0;
+                    let by = ry + (row_h - bh) / 2.0;
+                    let _ = writeln!(
+                        svg,
+                        r#"    <rect x="{bx:.1}" y="{by:.1}" width="{bw:.1}" height="{bh:.1}" rx="4" fill="{bg}"/>"#
+                    );
+                    let _ = writeln!(
+                        svg,
+                        r#"    <text x="{:.1}" y="{:.1}" text-anchor="middle" font-size="10.5" font-weight="700" fill="{fg}">{}</text>"#,
+                        cx + col_w / 2.0,
+                        by + 14.5,
+                        escape_xml(badge.text())
+                    );
+                } else {
+                    let _ = writeln!(
+                        svg,
+                        r##"    <text x="{:.1}" y="{:.1}" text-anchor="middle" font-size="11" fill="#CBD5E1">—</text>"##,
+                        cx + col_w / 2.0,
+                        ry + row_h / 2.0 + 4.0
+                    );
+                }
+            }
+        }
+    }
+    svg.push_str("  </g>\n");
+
+    // 底部图例
+    let ly = ty + table_h + 24.0;
+    let _ = writeln!(
+        svg,
+        r##"  <text x="{tx:.1}" y="{ly:.1}" font-size="11" fill="#475569">图例：✓ Satisfy（需求实现）  |  ✓ Verify（用例验证）  |  R·W（表/存储读写）  |  • Trace（追溯关联）</text>"##
+    );
+    svg.push_str("</svg>\n");
+    svg
+}
+
+/// 导出追溯矩阵（`Matrix`）为结构化 Mermaid `flowchart LR` 映射图。
+fn export_mermaid_matrix(doc: &ProjectDocument, diag: &DiagramDocument) -> String {
+    let model = build_matrix_model(doc, diag);
+    let mut out = String::from("flowchart LR\n");
+
+    out.push_str("    subgraph Rows[\"需求与用例基线\"]\n");
+    for row in &model.rows {
+        let rid = format!("row_{}", mermaid_ident(&row.id));
+        let _ = writeln!(out, "        {rid}[\"{}\"]", escape_mermaid_label(&row.label));
+    }
+    out.push_str("    end\n");
+
+    out.push_str("    subgraph Cols[\"领域类 / 组件 / 数据实体\"]\n");
+    for col in &model.cols {
+        let cid = format!("col_{}", mermaid_ident(col.id));
+        let _ = writeln!(out, "        {cid}[\"{}\"]", escape_mermaid_label(&col.label));
+    }
+    out.push_str("    end\n");
+
+    for (r_idx, row) in model.rows.iter().enumerate() {
+        let rid = format!("row_{}", mermaid_ident(&row.id));
+        for (c_idx, col) in model.cols.iter().enumerate() {
+            if let Some(badge) = model.cells[r_idx][c_idx] {
+                let cid = format!("col_{}", mermaid_ident(col.id));
+                let text = escape_mermaid_label(badge.text());
+                match badge {
+                    MatrixBadge::Satisfy | MatrixBadge::ReadWrite => {
+                        let _ = writeln!(out, "    {rid} -- \"{text}\" --> {cid}");
+                    }
+                    MatrixBadge::Verify | MatrixBadge::Trace => {
+                        let _ = writeln!(out, "    {rid} -. \"{text}\" .-> {cid}");
+                    }
+                }
+            }
+        }
+    }
+
+    out
 }

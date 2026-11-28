@@ -2,8 +2,9 @@
 //!
 //! 覆盖三大布局引擎：
 //! 1. 时序图二维约束布局（生命线顶部等距对齐 + 消息垂直步进 + 组合片段自适应包裹）；
-//! 2. 脑图树形布局（根节点向右子树加权展开）；
-//! 3. Sugiyama 分层有向图布局（DFS 破环、最长路径分层、重心法交叉最小化、网格定位、
+//! 2. 时间图横向多轨道布局（生命线横向时间轨道纵向等距排布 + 状态沿时间轴有序分布）；
+//! 3. 脑图树形布局（根节点向右子树加权展开）；
+//! 4. Sugiyama 分层有向图布局（DFS 破环、最长路径分层、重心法交叉最小化、网格定位、
 //!    `pinned` 节点坐标保护与碰撞推离、容器包围盒自适应与正交避让折线生成）。
 
 use astahrust_model::{
@@ -22,6 +23,12 @@ const SEQ_TOP_Y: f64 = 48.0;
 const SEQ_LIFELINE_MIN_STEP: f64 = 200.0;
 const SEQ_MSG_START_Y: f64 = 120.0;
 const SEQ_MSG_STEP_Y: f64 = 54.0;
+
+const TIMING_TRACK_MIN_W: f64 = 520.0;
+const TIMING_TRACK_MIN_H: f64 = 96.0;
+const TIMING_TRACK_LABEL_W: f64 = 148.0;
+const TIMING_TRACK_V_GAP: f64 = 28.0;
+const TIMING_STATE_H_GAP: f64 = 36.0;
 
 const MINDMAP_H_GAP: f64 = 72.0;
 const MINDMAP_V_GAP: f64 = 28.0;
@@ -190,7 +197,11 @@ pub fn estimate_node_size(
                 .map(|s| estimate_text_width(s, 7.2) + 24.0)
                 .unwrap_or(0.0);
             let w = title_w.max(stereo_w) + 40.0;
-            (w.clamp(132.0, 280.0), 260.0)
+            match kind {
+                DiagramKind::Timing => (w.clamp(TIMING_TRACK_MIN_W, 760.0), TIMING_TRACK_MIN_H),
+                DiagramKind::Communication => (w.clamp(132.0, 280.0), 56.0),
+                _ => (w.clamp(132.0, 280.0), 260.0),
+            }
         }
         Some(SemanticKind::CombinedFragment) => {
             let guard_w = node
@@ -253,7 +264,11 @@ pub fn estimate_node_size(
                 max_line_w = max_line_w.max(estimate_text_width(&format!("<<{stereo}>>"), 7.4));
             } else if matches!(
                 element.kind,
-                SemanticKind::Interface | SemanticKind::Enum | SemanticKind::Service | SemanticKind::Component
+                SemanticKind::Interface
+                    | SemanticKind::Enum
+                    | SemanticKind::Service
+                    | SemanticKind::Component
+                    | SemanticKind::Artifact
             ) {
                 max_line_w = max_line_w.max(estimate_text_width("<<stereotype>>", 7.4));
             }
@@ -330,6 +345,7 @@ pub fn estimate_node_size(
                         | SemanticKind::Service
                         | SemanticKind::ValueObject
                         | SemanticKind::Component
+                        | SemanticKind::Artifact
                 );
             let header_h = if has_stereo { 48.0 } else { 34.0 };
             let attr_h = if node.view.show_attributes {
@@ -494,9 +510,18 @@ pub fn auto_layout_diagram(
 
     // 第一步：统一刷新所有未折叠、非容器节点的确定性尺寸
     let diag_kind = diag.kind;
+    let parent_ids: BTreeSet<String> = diag
+        .nodes
+        .iter()
+        .filter_map(|n| n.parent_node_id.clone())
+        .collect();
     for node in &mut diag.nodes {
         let el = node.element_id.as_deref().and_then(|id| elements.get(id));
-        if !node.view.collapsed && !is_container_node(el, node) {
+        let acts_as_container = is_container_node(el, node)
+            || (diag_kind != DiagramKind::Sequence
+                && diag_kind != DiagramKind::Timing
+                && parent_ids.contains(&node.id));
+        if !node.view.collapsed && !acts_as_container {
             let (w, h) = estimate_node_size(el, node, diag_kind);
             node.w = w;
             node.h = h;
@@ -510,6 +535,7 @@ pub fn auto_layout_diagram(
     // 第二步：按图种分派布局算法
     match diag.kind {
         DiagramKind::Sequence => layout_sequence(diag, elements, preserve_pinned),
+        DiagramKind::Timing => layout_timing(diag, elements, preserve_pinned),
         DiagramKind::MindMap => layout_mindmap(diag, elements, preserve_pinned),
         DiagramKind::Class
         | DiagramKind::UseCase
@@ -522,7 +548,6 @@ pub fn auto_layout_diagram(
         | DiagramKind::DataFlow
         | DiagramKind::EntityRelationship
         | DiagramKind::Communication
-        | DiagramKind::Timing
         | DiagramKind::Matrix
         | DiagramKind::Flowchart => layout_sugiyama(diag, elements, preserve_pinned),
     }
@@ -807,6 +832,329 @@ fn layout_sequence(
     }
 }
 
+/// 分支 1.5：时间图（`Timing`）横向多轨道布局。
+///
+/// 将生命线（`Lifeline` / `Actor`）排布为纵向等距排列的横向时间轨道（最小宽度 `520.0`），
+/// 并将其关联的 `State` / 事件节点沿所属轨道时间轴横向有序分布、互不重叠。
+fn layout_timing(
+    diag: &mut DiagramDocument,
+    elements: &BTreeMap<String, SemanticElement>,
+    preserve_pinned: bool,
+) {
+    let mut track_indices: Vec<usize> = diag
+        .nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, n)| {
+            let el = n.element_id.as_deref().and_then(|id| elements.get(id));
+            matches!(resolve_node_kind(el, n), Some(SemanticKind::Lifeline)).then_some(idx)
+        })
+        .collect();
+
+    if track_indices.is_empty() {
+        track_indices = diag
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, n)| {
+                let el = n.element_id.as_deref().and_then(|id| elements.get(id));
+                matches!(resolve_node_kind(el, n), Some(SemanticKind::Actor)).then_some(idx)
+            })
+            .collect();
+    }
+
+    if track_indices.is_empty() {
+        layout_sugiyama(diag, elements, preserve_pinned);
+        return;
+    }
+
+    // 若生命线已有互异 Y 坐标则沿用其纵向次序，否则保留数组顺序
+    let has_distinct_y = track_indices
+        .windows(2)
+        .any(|w| (diag.nodes[w[0]].y - diag.nodes[w[1]].y).abs() > f64::EPSILON);
+    if has_distinct_y {
+        track_indices.sort_by(|&a, &b| {
+            diag.nodes[a]
+                .y
+                .total_cmp(&diag.nodes[b].y)
+                .then_with(|| a.cmp(&b))
+        });
+    }
+
+    let id_to_idx: BTreeMap<String, usize> = diag
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.id.clone(), i))
+        .collect();
+    let track_set: BTreeSet<usize> = track_indices.iter().copied().collect();
+
+    // 为每条时间轨道归集下属状态/事件节点
+    let mut node_track: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut other_indices: Vec<usize> = Vec::new();
+
+    for (idx, node) in diag.nodes.iter().enumerate() {
+        if track_set.contains(&idx) {
+            continue;
+        }
+        let el = node.element_id.as_deref().and_then(|id| elements.get(id));
+        let kind = resolve_node_kind(el, node);
+        if matches!(
+            kind,
+            Some(SemanticKind::Note | SemanticKind::Text | SemanticKind::SystemBoundary | SemanticKind::Swimlane)
+        ) {
+            other_indices.push(idx);
+            continue;
+        }
+        if let Some(pid) = node.parent_node_id.as_deref() {
+            if let Some(&t_idx) = id_to_idx.get(pid) {
+                if track_set.contains(&t_idx) {
+                    node_track.insert(idx, t_idx);
+                    continue;
+                }
+            }
+        }
+        // 次选：通过直接连边推断归属轨道
+        let mut linked_track = None;
+        for edge in &diag.edges {
+            let s = id_to_idx.get(&edge.source_node_id).copied();
+            let t = id_to_idx.get(&edge.target_node_id).copied();
+            if s == Some(idx) {
+                if let Some(ti) = t.filter(|ti| track_set.contains(ti)) {
+                    linked_track = Some(ti);
+                    break;
+                }
+            } else if t == Some(idx) {
+                if let Some(si) = s.filter(|si| track_set.contains(si)) {
+                    linked_track = Some(si);
+                    break;
+                }
+            }
+        }
+        if let Some(ti) = linked_track {
+            node_track.insert(idx, ti);
+        }
+    }
+
+    // 沿同轨道相邻状态链传递未直连的归属关系
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for edge in &diag.edges {
+            let (Some(&u), Some(&v)) = (
+                id_to_idx.get(&edge.source_node_id),
+                id_to_idx.get(&edge.target_node_id),
+            ) else {
+                continue;
+            };
+            if track_set.contains(&u) || track_set.contains(&v) {
+                continue;
+            }
+            if let Some(&ti) = node_track.get(&u) {
+                if !node_track.contains_key(&v) && !other_indices.contains(&v) {
+                    node_track.insert(v, ti);
+                    changed = true;
+                }
+            } else if let Some(&ti) = node_track.get(&v) {
+                if !node_track.contains_key(&u) && !other_indices.contains(&u) {
+                    node_track.insert(u, ti);
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    // 剩余未归属的普通状态/事件节点按最近 Y（或轮询）分配到轨道
+    let mut rr = 0usize;
+    for idx in 0..diag.nodes.len() {
+        if track_set.contains(&idx)
+            || node_track.contains_key(&idx)
+            || other_indices.contains(&idx)
+        {
+            continue;
+        }
+        let ny = diag.nodes[idx].y;
+        let chosen = if ny > 0.0 {
+            *track_indices
+                .iter()
+                .min_by(|&&a, &&b| {
+                    (diag.nodes[a].y - ny)
+                        .abs()
+                        .total_cmp(&(diag.nodes[b].y - ny).abs())
+                        .then_with(|| a.cmp(&b))
+                })
+                .unwrap_or(&track_indices[0])
+        } else {
+            let ti = track_indices[rr % track_indices.len()];
+            rr += 1;
+            ti
+        };
+        node_track.insert(idx, chosen);
+    }
+
+    // 计算各轨道左侧标题栏统一宽度，保证多轨道时间轴起点对齐
+    let label_zone_w = track_indices
+        .iter()
+        .map(|&ti| {
+            let n = &diag.nodes[ti];
+            let el = n.element_id.as_deref().and_then(|id| elements.get(id));
+            estimate_text_width(node_display_title(el, n), 8.2) + 32.0
+        })
+        .fold(TIMING_TRACK_LABEL_W, f64::max)
+        .clamp(132.0, 210.0);
+
+    // 逐轨道排列纵向位置与内部横向时间状态节点
+    let mut cur_y = CANVAS_MARGIN_Y;
+    let mut global_max_track_w = TIMING_TRACK_MIN_W;
+
+    // 第一趟：排布每条轨道及其内部状态节点并收集最大宽度以对齐所有轨道右端
+    for &t_idx in &track_indices {
+        let mut children: Vec<usize> = node_track
+            .iter()
+            .filter_map(|(&n_idx, &owner)| (owner == t_idx).then_some(n_idx))
+            .collect();
+
+        // 轨内拓扑排序（有向边前驱在左、后继在右），平局按原 x 与数组下标
+        let child_set: BTreeSet<usize> = children.iter().copied().collect();
+        let mut in_deg: BTreeMap<usize, usize> = children.iter().map(|&c| (c, 0)).collect();
+        let mut adj: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for edge in &diag.edges {
+            let (Some(&u), Some(&v)) = (
+                id_to_idx.get(&edge.source_node_id),
+                id_to_idx.get(&edge.target_node_id),
+            ) else {
+                continue;
+            };
+            if u != v && child_set.contains(&u) && child_set.contains(&v) {
+                let list = adj.entry(u).or_default();
+                if !list.contains(&v) {
+                    list.push(v);
+                    *in_deg.entry(v).or_insert(0) += 1;
+                }
+            }
+        }
+
+        let mut ordered_children: Vec<usize> = Vec::with_capacity(children.len());
+        let mut ready: Vec<usize> = children
+            .iter()
+            .copied()
+            .filter(|c| in_deg.get(c).copied().unwrap_or(0) == 0)
+            .collect();
+        let sort_key = |a: usize, b: usize| {
+            diag.nodes[a]
+                .x
+                .total_cmp(&diag.nodes[b].x)
+                .then_with(|| a.cmp(&b))
+        };
+        ready.sort_by(|&a, &b| sort_key(a, b));
+        while !ready.is_empty() {
+            let u = ready.remove(0);
+            ordered_children.push(u);
+            if let Some(nexts) = adj.get(&u) {
+                for &v in nexts {
+                    if let Some(d) = in_deg.get_mut(&v) {
+                        *d = d.saturating_sub(1);
+                        if *d == 0 {
+                            ready.push(v);
+                        }
+                    }
+                }
+                ready.sort_by(|&a, &b| sort_key(a, b));
+            }
+        }
+        if ordered_children.len() < children.len() {
+            children.sort_by(|&a, &b| sort_key(a, b));
+            for c in children {
+                if !ordered_children.contains(&c) {
+                    ordered_children.push(c);
+                }
+            }
+        }
+
+        let max_child_h = ordered_children
+            .iter()
+            .map(|&c| diag.nodes[c].h)
+            .fold(0.0, f64::max);
+        let track_h = TIMING_TRACK_MIN_H.max(max_child_h + 32.0);
+
+        let (track_x, track_y) = if preserve_pinned && diag.nodes[t_idx].pinned {
+            (diag.nodes[t_idx].x, diag.nodes[t_idx].y)
+        } else {
+            (CANVAS_MARGIN_X, cur_y)
+        };
+        diag.nodes[t_idx].x = track_x;
+        diag.nodes[t_idx].y = track_y;
+        diag.nodes[t_idx].h = track_h;
+
+        // 收集该轨道内已锁定状态节点的水平占用区间
+        let mut pinned_spans: Vec<(f64, f64)> = Vec::new();
+        if preserve_pinned {
+            for &c_idx in &ordered_children {
+                let cn = &diag.nodes[c_idx];
+                if cn.pinned {
+                    pinned_spans.push((cn.x, cn.x + cn.w));
+                }
+            }
+        }
+
+        let mut cursor_x = track_x + label_zone_w + 24.0;
+        let mut max_right = track_x + TIMING_TRACK_MIN_W;
+        let mut max_bottom = track_y + track_h;
+
+        for &c_idx in &ordered_children {
+            let cn = &mut diag.nodes[c_idx];
+            if preserve_pinned && cn.pinned {
+                max_right = max_right.max(cn.x + cn.w + 32.0);
+                max_bottom = max_bottom.max(cn.y + cn.h + 16.0);
+                continue;
+            }
+            loop {
+                let cand_end = cursor_x + cn.w;
+                let hits = pinned_spans
+                    .iter()
+                    .any(|&(px0, px1)| cursor_x < px1 + TIMING_STATE_H_GAP && cand_end + TIMING_STATE_H_GAP > px0);
+                if !hits {
+                    break;
+                }
+                cursor_x += cn.w + TIMING_STATE_H_GAP;
+            }
+            cn.x = cursor_x;
+            cn.y = track_y + (track_h - cn.h) / 2.0;
+            pinned_spans.push((cn.x, cn.x + cn.w));
+            cursor_x += cn.w + TIMING_STATE_H_GAP;
+            max_right = max_right.max(cn.x + cn.w + 32.0);
+        }
+
+        let track_w = (max_right - track_x).max(TIMING_TRACK_MIN_W);
+        diag.nodes[t_idx].w = track_w;
+        diag.nodes[t_idx].h = (max_bottom - track_y).max(track_h);
+        global_max_track_w = global_max_track_w.max(track_w);
+        cur_y = (track_y + diag.nodes[t_idx].h + TIMING_TRACK_V_GAP).max(cur_y);
+    }
+
+    // 对齐全部时间轨道宽度，使右侧时间轴标尺整齐一致
+    for &t_idx in &track_indices {
+        diag.nodes[t_idx].w = diag.nodes[t_idx].w.max(global_max_track_w);
+    }
+
+    // 放置辅助注释/其它节点到轨道下方，互不重叠
+    if !other_indices.is_empty() {
+        let mut ox = CANVAS_MARGIN_X;
+        let oy = cur_y + 36.0;
+        for idx in other_indices {
+            let n = &mut diag.nodes[idx];
+            if preserve_pinned && n.pinned {
+                continue;
+            }
+            n.x = ox;
+            n.y = oy;
+            ox += n.w + COLLISION_PAD;
+        }
+    }
+
+    route_orthogonal_edges(diag, elements);
+}
+
 /// 分支 2：脑图子树高度加权向右展开树形布局。
 fn layout_mindmap(
     diag: &mut DiagramDocument,
@@ -906,7 +1254,7 @@ fn layout_mindmap(
     }
 
     apply_positions_with_pinned_protection(diag, &target_pos, preserve_pinned);
-    route_orthogonal_edges(diag);
+    route_orthogonal_edges(diag, elements);
 }
 
 fn compute_mindmap_subtree_height(
@@ -967,12 +1315,18 @@ fn layout_sugiyama(
         .map(|(i, n)| (n.id.clone(), i))
         .collect();
 
+    let parent_ids: BTreeSet<String> = diag
+        .nodes
+        .iter()
+        .filter_map(|n| n.parent_node_id.clone())
+        .collect();
+
     let is_container: Vec<bool> = diag
         .nodes
         .iter()
         .map(|n| {
             let el = n.element_id.as_deref().and_then(|id| elements.get(id));
-            is_container_node(el, n)
+            is_container_node(el, n) || parent_ids.contains(&n.id)
         })
         .collect();
 
@@ -1096,11 +1450,11 @@ fn layout_sugiyama(
         apply_positions_with_pinned_protection(diag, &target_pos, preserve_pinned);
     }
 
-    // 7. 若存在容器节点（SystemBoundary/Swimlane），按子节点包围盒自适应计算容器坐标与尺寸
-    update_container_bounds(diag, &is_container, preserve_pinned);
+    // 7. 若存在容器节点（SystemBoundary/Swimlane 或带子节点的部署节点/复合结构类），按子节点包围盒自适应计算容器坐标与尺寸
+    update_container_bounds(diag, elements, &is_container, preserve_pinned);
 
     // 8. 为正交连线生成避让不贴边的折线控制点
-    route_orthogonal_edges(diag);
+    route_orthogonal_edges(diag, elements);
 }
 
 /// 使用 DFS 检测并反转回边，返回保证无环的有向边集合。
@@ -1309,9 +1663,10 @@ fn rects_overlap(a: Rect, b: Rect, pad: f64) -> bool {
         && a.1 + a.3 + pad > b.1
 }
 
-/// 按子节点包围盒重新计算容器（`SystemBoundary`/`Swimlane`）的 `(x, y, w, h)`。
+/// 按子节点包围盒重新计算容器（`SystemBoundary`/`Swimlane` 及带子节点的父容器）的 `(x, y, w, h)`。
 fn update_container_bounds(
     diag: &mut DiagramDocument,
+    elements: &BTreeMap<String, SemanticElement>,
     is_container: &[bool],
     preserve_pinned: bool,
 ) {
@@ -1375,8 +1730,18 @@ fn update_container_bounds(
             .map(|r| r.1 + r.3)
             .fold(f64::NEG_INFINITY, f64::max);
 
+        let c_el = diag.nodes[c_idx]
+            .element_id
+            .as_deref()
+            .and_then(|id| elements.get(id));
+        let pad_top = if is_container_node(c_el, &diag.nodes[c_idx]) {
+            CONTAINER_PAD_TOP
+        } else {
+            54.0
+        };
+
         let target_x = min_x - CONTAINER_PAD_SIDE;
-        let target_y = min_y - CONTAINER_PAD_TOP;
+        let target_y = min_y - pad_top;
         let target_right = max_x + CONTAINER_PAD_SIDE;
         let target_bottom = max_y + CONTAINER_PAD_SIDE;
 
@@ -1397,15 +1762,33 @@ fn update_container_bounds(
 /// - `Orthogonal` 非自环边生成避让不贴边的正交折线；
 /// - `Straight` 多边（同无序节点对 `{min_id, max_id}` 数量 > 1 且尚未指定用户手绘多折点）
 ///   沿中心连线单位法向量偏移生成 2 个微偏控制点，保证多边与标签不重叠。
-fn route_orthogonal_edges(diag: &mut DiagramDocument) {
+fn route_orthogonal_edges(
+    diag: &mut DiagramDocument,
+    elements: &BTreeMap<String, SemanticElement>,
+) {
     let node_rects: BTreeMap<String, Rect> = diag
         .nodes
         .iter()
         .map(|n| (n.id.clone(), (n.x, n.y, n.w, n.h)))
         .collect();
+    let parent_ids: BTreeSet<&str> = diag
+        .nodes
+        .iter()
+        .filter_map(|n| n.parent_node_id.as_deref())
+        .collect();
+    // 容器与时间图生命线轨道不作为折线绕行障碍物，避免跨容器/跨轨道连线绕行整条外框
     let all_rects: Vec<(String, Rect)> = diag
         .nodes
         .iter()
+        .filter(|n| {
+            let el = n.element_id.as_deref().and_then(|id| elements.get(id));
+            let is_timing_track = diag.kind == DiagramKind::Timing
+                && matches!(
+                    resolve_node_kind(el, n),
+                    Some(SemanticKind::Lifeline | SemanticKind::Actor)
+                );
+            !is_container_node(el, n) && !parent_ids.contains(n.id.as_str()) && !is_timing_track
+        })
         .map(|n| (n.id.clone(), (n.x, n.y, n.w, n.h)))
         .collect();
 

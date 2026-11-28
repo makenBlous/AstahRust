@@ -10,6 +10,7 @@
 
 pub mod batch;
 pub mod docx;
+pub mod java_code;
 pub mod rules;
 pub mod scaffold;
 pub mod store;
@@ -22,6 +23,10 @@ pub use batch::{
 pub use docx::{
     annotate_clause_pos, draft_requirements_from_clauses, draft_requirements_preview,
     extract_docx, slice_plain_text_clauses, DocxDocument, DocxSection,
+};
+pub use java_code::{
+    export_java_modules, inspect_java_drift, sync_java_to_model, CodeDriftReport, DriftItem,
+    ExportedJavaFile, JavaCodeOptions, JavaExportReport, JavaSyncResult,
 };
 pub use rules::validate_rules;
 pub use scaffold::{

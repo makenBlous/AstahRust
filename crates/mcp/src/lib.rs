@@ -1,24 +1,27 @@
 //! AstahRust V2 换行分隔 JSON-RPC 2.0 MCP 服务（协议版本 `2024-11-05`）。
 //!
-//! 本 crate 仅暴露 8 个 V2 批量事务与需求追溯 MCP 工具：
+//! 本 crate 仅暴露 10 个 V2 批量事务、需求追溯与纯代码正反向工程 MCP 工具：
 //! `extract_docx`、`create_project`、`query_project`、`apply_batch`、
-//! `auto_layout`、`validate_project`、`rollback_journal`、`export_diagram`。
+//! `auto_layout`、`validate_project`、`rollback_journal`、`export_diagram`、
+//! `export_code`、`sync_code`。
 //!
 //! 通信约束：
 //! - `stdin` 每行读取一条独立 JSON-RPC 2.0 请求，`stdout` 每行输出一条响应；
 //! - 空行自动忽略；无 `id` 的通知（如 `notifications/initialized`）不返回响应。
 
+use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
 use astahrust_diagram::{auto_layout_diagram, export_mermaid, export_svg};
 use astahrust_model::{
     DiagramKind, JournalActor, ProjectDocument, RelationKind, RequirementCategory,
-    RequirementStatus, SemanticKind, ValidationSeverity,
+    RequirementStatus, SemanticKind, ValidationSeverity, Visibility,
 };
 use astahrust_project::{
-    apply_batch, compute_traceability, create_project, extract_docx, load_project,
-    rollback_journal, save_project_atomic, validate_rules, BatchOp, ProjectError,
+    apply_batch, compute_traceability, create_project, export_java_modules, extract_docx,
+    inspect_java_drift, load_project, rollback_journal, save_project_atomic, sync_java_to_model,
+    validate_rules, BatchOp, JavaCodeOptions, ProjectError,
 };
 use serde_json::{json, Value};
 
@@ -110,6 +113,8 @@ pub fn call_tool(name: &str, arguments: &Value) -> Result<Value, String> {
         "validate_project" => handle_validate_project(args),
         "rollback_journal" => handle_rollback_journal(args),
         "export_diagram" => handle_export_diagram(args),
+        "export_code" => handle_export_code(args),
+        "sync_code" => handle_sync_code(args),
         other => Err(format!("未知工具 `{other}`")),
     }
 }
@@ -305,6 +310,7 @@ fn query_project_doc(
             }
             serde_json::to_value(report).map_err(|e| e.to_string())
         }
+        "architecture_overview" => Ok(build_architecture_overview(doc)),
         other => Err(format!("不支持的查询 scope `{other}`")),
     }
 }
@@ -407,6 +413,383 @@ fn handle_export_diagram(args: &Value) -> Result<Value, String> {
     }))
 }
 
+fn handle_export_code(args: &Value) -> Result<Value, String> {
+    let path = path_arg(args)?;
+    let out_dir = required_path_arg(args, "out_dir")?;
+    validate_java_lang(optional_string_arg(args, "lang")?.as_deref())?;
+    let base_package = optional_nonempty_string_arg(args, "base_package")?;
+    let package_ids = optional_string_array_arg(args, "package_ids")?;
+    let include_er_entities = optional_bool_arg(args, "include_er_entities")?.unwrap_or(false);
+
+    let doc = load_project(&path).map_err(project_err)?;
+    let opts = JavaCodeOptions {
+        base_package,
+        package_ids,
+        include_er_entities,
+        target_diagram_id: None,
+    };
+    let report = export_java_modules(&doc, &out_dir, &opts).map_err(project_err)?;
+    serde_json::to_value(report).map_err(|e| e.to_string())
+}
+
+fn handle_sync_code(args: &Value) -> Result<Value, String> {
+    let path = path_arg(args)?;
+    let src_dir = required_path_arg(args, "src_dir")?;
+    let mode = optional_string_arg(args, "mode")?.unwrap_or_else(|| "check".to_string());
+    if mode != "check" && mode != "apply" {
+        return Err(format!(
+            "不支持的同步模式 `{mode}`（仅支持 `check` 或 `apply`）"
+        ));
+    }
+    validate_java_lang(optional_string_arg(args, "lang")?.as_deref())?;
+    let base_package = optional_nonempty_string_arg(args, "base_package")?;
+    let target_diagram_id = optional_nonempty_string_arg(args, "target_diagram_id")?;
+    let include_er_entities = optional_bool_arg(args, "include_er_entities")?.unwrap_or(false);
+    let auto_layout = optional_bool_arg(args, "auto_layout")?.unwrap_or(true);
+
+    let opts = JavaCodeOptions {
+        base_package,
+        package_ids: Vec::new(),
+        include_er_entities,
+        target_diagram_id,
+    };
+
+    if mode == "check" {
+        let doc = load_project(&path).map_err(project_err)?;
+        let report = inspect_java_drift(&doc, &src_dir, &opts).map_err(project_err)?;
+        return serde_json::to_value(report).map_err(|e| e.to_string());
+    }
+
+    let mut doc = load_project(&path).map_err(project_err)?;
+    let result = sync_java_to_model(&mut doc, &src_dir, &opts).map_err(project_err)?;
+    if auto_layout {
+        if let Some(ref diag_id) = result.diagram_id {
+            auto_layout_diagram(&mut doc, diag_id, true)?;
+        }
+    }
+    let sha256 = save_project_atomic(&path, &doc).map_err(project_err)?;
+    let issues = validate_rules(&doc);
+    Ok(json!({
+        "drift": result.drift,
+        "applied_ops_count": result.applied_ops_count,
+        "diagram_id": result.diagram_id,
+        "journal_id": result.journal_id,
+        "issues": issues,
+        "sha256": sha256,
+    }))
+}
+
+/// 构建全局架构概览视图，供开发 Agent 与人类专家审阅多级包结构、核心类型、关系拓扑与状态机规则。
+fn build_architecture_overview(doc: &ProjectDocument) -> Value {
+    let pkg_map: HashMap<&str, (&str, Option<&str>)> = doc
+        .packages
+        .iter()
+        .map(|p| (p.id.as_str(), (p.name.as_str(), p.parent_id.as_deref())))
+        .collect();
+
+    let packages: Vec<Value> = doc
+        .packages
+        .iter()
+        .map(|pkg| {
+            let qualified_path = resolve_pkg_qualified_path(&pkg_map, &pkg.id);
+            json!({
+                "id": pkg.id,
+                "name": pkg.name,
+                "parent_id": pkg.parent_id,
+                "qualified_path": qualified_path,
+            })
+        })
+        .collect();
+
+    let package_tree = build_package_tree(doc);
+
+    let types: Vec<Value> = doc
+        .elements
+        .values()
+        .filter(|el| is_core_architecture_kind(el.kind))
+        .map(|el| {
+            let methods: Vec<String> = el
+                .operations
+                .iter()
+                .map(|op| {
+                    let vis = visibility_symbol(op.visibility);
+                    let params: Vec<String> = op
+                        .params
+                        .iter()
+                        .map(|p| format!("{}: {}", p.name, p.data_type))
+                        .collect();
+                    format!("{vis} {}({}): {}", op.name, params.join(", "), op.return_type)
+                })
+                .collect();
+
+            let mut attributes: Vec<String> = el
+                .attributes
+                .iter()
+                .map(|attr| {
+                    let vis = visibility_symbol(attr.visibility);
+                    format!("{vis} {}: {}", attr.name, attr.data_type)
+                })
+                .collect();
+            if attributes.is_empty() && !el.columns.is_empty() {
+                attributes = el
+                    .columns
+                    .iter()
+                    .map(|col| format!("{} {}", col.name, col.data_type))
+                    .collect();
+            }
+
+            let requirement_codes: Vec<String> = el
+                .requirement_ids
+                .iter()
+                .map(|rid| {
+                    doc.requirements
+                        .get(rid)
+                        .map(|r| r.code.clone())
+                        .unwrap_or_else(|| rid.clone())
+                })
+                .collect();
+
+            json!({
+                "id": el.id,
+                "kind": el.kind,
+                "name": el.name,
+                "logical_name": el.logical_name,
+                "package_id": el.package_id,
+                "stereotypes": el.stereotypes,
+                "agent_added": el.agent_added,
+                "methods": methods,
+                "attributes": attributes,
+                "enum_literals": el.enum_literals,
+                "requirement_codes": requirement_codes,
+                "requirement_ids": el.requirement_ids,
+            })
+        })
+        .collect();
+
+    let relations: Vec<Value> = doc
+        .relations
+        .values()
+        .map(|rel| {
+            let source_name = doc
+                .elements
+                .get(&rel.source_id)
+                .map(|e| e.name.as_str())
+                .unwrap_or("");
+            let target_name = doc
+                .elements
+                .get(&rel.target_id)
+                .map(|e| e.name.as_str())
+                .unwrap_or("");
+            json!({
+                "id": rel.id,
+                "kind": rel.kind,
+                "name": rel.name,
+                "source_id": rel.source_id,
+                "source_name": source_name,
+                "target_id": rel.target_id,
+                "target_name": target_name,
+                "stereotype": rel.stereotype,
+            })
+        })
+        .collect();
+
+    let state_machines: Vec<Value> = doc
+        .diagrams
+        .values()
+        .filter(|diag| diag.kind == DiagramKind::StateMachine)
+        .map(|diag| {
+            let mut node_to_name: HashMap<&str, String> = HashMap::new();
+            let mut states: Vec<Value> = Vec::new();
+            for node in &diag.nodes {
+                let Some(eid) = node.element_id.as_deref() else {
+                    continue;
+                };
+                let Some(el) = doc.elements.get(eid) else {
+                    continue;
+                };
+                node_to_name.insert(node.id.as_str(), el.name.clone());
+                if matches!(
+                    el.kind,
+                    SemanticKind::State
+                        | SemanticKind::InitialState
+                        | SemanticKind::FinalState
+                        | SemanticKind::ChoiceState
+                ) {
+                    states.push(json!({
+                        "element_id": el.id,
+                        "kind": el.kind,
+                        "name": el.name,
+                        "entry": el.state_behaviors.as_ref().and_then(|sb| sb.entry.clone()),
+                        "do_activity": el.state_behaviors.as_ref().and_then(|sb| sb.do_activity.clone()),
+                        "exit": el.state_behaviors.as_ref().and_then(|sb| sb.exit.clone()),
+                    }));
+                }
+            }
+
+            let transitions: Vec<Value> = diag
+                .edges
+                .iter()
+                .map(|edge| {
+                    let rel = edge
+                        .relation_id
+                        .as_deref()
+                        .and_then(|rid| doc.relations.get(rid));
+                    let source = node_to_name
+                        .get(edge.source_node_id.as_str())
+                        .cloned()
+                        .unwrap_or_else(|| edge.source_node_id.clone());
+                    let target = node_to_name
+                        .get(edge.target_node_id.as_str())
+                        .cloned()
+                        .unwrap_or_else(|| edge.target_node_id.clone());
+                    json!({
+                        "relation_id": edge.relation_id,
+                        "source": source,
+                        "target": target,
+                        "label": if !edge.label.is_empty() {
+                            edge.label.clone()
+                        } else {
+                            rel.map(|r| r.name.clone()).unwrap_or_default()
+                        },
+                        "guard": rel.and_then(|r| r.guard.clone()),
+                        "effect": rel.and_then(|r| r.effect.clone()),
+                    })
+                })
+                .collect();
+
+            json!({
+                "diagram_id": diag.id,
+                "name": diag.name,
+                "owner_element_id": diag.owner_element_id,
+                "owner_element_name": diag
+                    .owner_element_id
+                    .as_deref()
+                    .and_then(|eid| doc.elements.get(eid))
+                    .map(|e| e.name.clone()),
+                "states": states,
+                "transitions": transitions,
+            })
+        })
+        .collect();
+
+    let report = compute_traceability(doc);
+    json!({
+        "project": {
+            "id": doc.id,
+            "name": doc.name,
+            "description": doc.description,
+        },
+        "packages": packages,
+        "package_tree": package_tree,
+        "types": types,
+        "relations": relations,
+        "state_machines": state_machines,
+        "metrics": report.metrics,
+    })
+}
+
+fn resolve_pkg_qualified_path(
+    pkg_map: &HashMap<&str, (&str, Option<&str>)>,
+    pkg_id: &str,
+) -> String {
+    let mut parts = Vec::new();
+    let mut visited = HashSet::new();
+    let mut cur = Some(pkg_id);
+    while let Some(id) = cur {
+        if !visited.insert(id) {
+            break;
+        }
+        if let Some(&(name, parent_id)) = pkg_map.get(id) {
+            parts.push(name);
+            cur = parent_id;
+        } else {
+            break;
+        }
+    }
+    parts.reverse();
+    parts.join(".")
+}
+
+fn build_package_tree(doc: &ProjectDocument) -> Vec<Value> {
+    fn render_node(
+        pkg_id: &str,
+        doc: &ProjectDocument,
+        children_map: &HashMap<&str, Vec<&str>>,
+        visited: &mut HashSet<String>,
+    ) -> Option<Value> {
+        if !visited.insert(pkg_id.to_string()) {
+            return None;
+        }
+        let pkg = doc.packages.iter().find(|p| p.id == pkg_id)?;
+        let mut children = Vec::new();
+        if let Some(child_ids) = children_map.get(pkg_id) {
+            for cid in child_ids {
+                if let Some(child_val) = render_node(cid, doc, children_map, visited) {
+                    children.push(child_val);
+                }
+            }
+        }
+        Some(json!({
+            "id": pkg.id,
+            "name": pkg.name,
+            "children": children,
+        }))
+    }
+
+    let id_set: HashSet<&str> = doc.packages.iter().map(|p| p.id.as_str()).collect();
+    let mut children_map: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut roots: Vec<&str> = Vec::new();
+    for pkg in &doc.packages {
+        match pkg.parent_id.as_deref() {
+            Some(pid) if id_set.contains(pid) => {
+                children_map.entry(pid).or_default().push(pkg.id.as_str());
+            }
+            _ => roots.push(pkg.id.as_str()),
+        }
+    }
+    let mut visited = HashSet::new();
+    roots
+        .into_iter()
+        .filter_map(|rid| render_node(rid, doc, &children_map, &mut visited))
+        .collect()
+}
+
+fn is_core_architecture_kind(kind: SemanticKind) -> bool {
+    matches!(
+        kind,
+        SemanticKind::Class
+            | SemanticKind::Interface
+            | SemanticKind::AbstractClass
+            | SemanticKind::Enum
+            | SemanticKind::Service
+            | SemanticKind::ValueObject
+            | SemanticKind::Component
+            | SemanticKind::Node
+            | SemanticKind::Artifact
+            | SemanticKind::Port
+            | SemanticKind::Table
+            | SemanticKind::ErEntity
+    )
+}
+
+fn visibility_symbol(v: Visibility) -> &'static str {
+    match v {
+        Visibility::Public => "+",
+        Visibility::Private => "-",
+        Visibility::Protected => "#",
+        Visibility::Package => "~",
+    }
+}
+
+fn validate_java_lang(lang: Option<&str>) -> Result<(), String> {
+    if let Some(raw) = lang {
+        if !raw.trim().eq_ignore_ascii_case("java") {
+            return Err(format!("不支持的目标语言 `{raw}`（当前仅支持 `java`）"));
+        }
+    }
+    Ok(())
+}
+
 fn project_err(err: ProjectError) -> String {
     err.to_string()
 }
@@ -417,9 +800,13 @@ fn parse_serde_enum<T: serde::de::DeserializeOwned>(raw: &str, field: &str) -> R
 }
 
 fn path_arg(args: &Value) -> Result<PathBuf, String> {
-    let raw = required_string_arg(args, "path")?;
+    required_path_arg(args, "path")
+}
+
+fn required_path_arg(args: &Value, key: &str) -> Result<PathBuf, String> {
+    let raw = required_string_arg(args, key)?;
     if raw.trim().is_empty() {
-        return Err("参数 `path` 不能为空".to_string());
+        return Err(format!("参数 `{key}` 不能为空"));
     }
     Ok(PathBuf::from(raw))
 }
@@ -444,6 +831,37 @@ fn optional_string_arg(args: &Value, key: &str) -> Result<Option<String>, String
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.clone())),
         Some(_) => Err(format!("参数 `{key}` 必须为字符串")),
+    }
+}
+
+fn optional_nonempty_string_arg(args: &Value, key: &str) -> Result<Option<String>, String> {
+    Ok(optional_string_arg(args, key)?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty()))
+}
+
+fn optional_bool_arg(args: &Value, key: &str) -> Result<Option<bool>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(format!("参数 `{key}` 必须为布尔值")),
+    }
+}
+
+fn optional_string_array_arg(args: &Value, key: &str) -> Result<Vec<String>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(s) = item.as_str() else {
+                    return Err(format!("参数 `{key}` 的数组元素必须为字符串"));
+                };
+                out.push(s.to_string());
+            }
+            Ok(out)
+        }
+        Some(_) => Err(format!("参数 `{key}` 必须为字符串数组")),
     }
 }
 
@@ -488,7 +906,7 @@ fn tool_specs() -> Vec<Value> {
         ),
         tool(
             "query_project",
-            "按 scope 只读查询 V2 项目工程信息（summary / packages / elements / relations / diagram / sources / glossary / requirements / traceability）。",
+            "按 scope 只读查询 V2 项目工程信息（summary / packages / elements / relations / diagram / sources / glossary / requirements / traceability / architecture_overview）。",
             json!({
                 "type": "object",
                 "properties": {
@@ -504,7 +922,8 @@ fn tool_specs() -> Vec<Value> {
                             "sources",
                             "glossary",
                             "requirements",
-                            "traceability"
+                            "traceability",
+                            "architecture_overview"
                         ],
                         "description": "查询范围。"
                     },
@@ -622,6 +1041,58 @@ fn tool_specs() -> Vec<Value> {
                     }
                 },
                 "required": ["path", "diagram_id", "format"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "export_code",
+            "从项目模型导出纯净 Java 21 包目录与 .java 源码模块（绝不生成 pom.xml/build.gradle 等构建配置污染）。",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "项目 JSON 文件路径。" },
+                    "out_dir": { "type": "string", "description": "Java 源码导出目标根目录。" },
+                    "lang": {
+                        "type": "string",
+                        "enum": ["java"],
+                        "description": "目标代码语言，缺省为 java。"
+                    },
+                    "base_package": { "type": "string", "description": "可选基础包名前缀（如 com.coldchain.wms）。" },
+                    "package_ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "可选限制导出的模型包 ID 列表。"
+                    },
+                    "include_er_entities": { "type": "boolean", "description": "是否同时导出 ER 表/实体，默认 false。" }
+                },
+                "required": ["path", "out_dir"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "sync_code",
+            "检查 Java 源码与模型结构的双向漂移（mode=check），或将代码新增类型/成员/异常标牌/继承实现关系原子反向同步回模型并投影上类图（mode=apply）。",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "项目 JSON 文件路径。" },
+                    "src_dir": { "type": "string", "description": "待扫描的 Java 源码根目录。" },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["check", "apply"],
+                        "description": "执行模式：check（只读检查漂移，默认）或 apply（原子写回模型并落盘）。"
+                    },
+                    "lang": {
+                        "type": "string",
+                        "enum": ["java"],
+                        "description": "目标代码语言，缺省为 java。"
+                    },
+                    "base_package": { "type": "string", "description": "可选基础包名前缀（如 com.coldchain.wms）。" },
+                    "target_diagram_id": { "type": "string", "description": "可选目标类图 ID，用于投影反向同步的新增节点与关系边。" },
+                    "include_er_entities": { "type": "boolean", "description": "是否将 ER 表/实体纳入结构比对，默认 false。" },
+                    "auto_layout": { "type": "boolean", "description": "mode=apply 且存在 target_diagram_id 时是否自动执行增量布局，默认 true。" }
+                },
+                "required": ["path", "src_dir"],
                 "additionalProperties": false
             }),
         ),

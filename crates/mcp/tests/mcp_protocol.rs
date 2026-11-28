@@ -72,7 +72,7 @@ fn write_minimal_docx(path: &std::path::Path, xml: &[u8]) {
 }
 
 #[test]
-fn tools_list_exposes_exact_eight_v2_tools_without_legacy_tools() {
+fn tools_list_exposes_exact_ten_v2_tools_without_legacy_tools() {
     let init_raw = dispatch_line(
         r#"{"jsonrpc":"2.0","id":"init-1","method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#,
     )
@@ -104,9 +104,23 @@ fn tools_list_exposes_exact_eight_v2_tools_without_legacy_tools() {
             "auto_layout",
             "validate_project",
             "rollback_journal",
-            "export_diagram"
+            "export_diagram",
+            "export_code",
+            "sync_code"
         ]
     );
+
+    let query_tool = tools
+        .iter()
+        .find(|t| t["name"] == "query_project")
+        .unwrap();
+    let scopes: Vec<&str> = query_tool["inputSchema"]["properties"]["scope"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(scopes.contains(&"architecture_overview"));
 
     for legacy in [
         "add_node",
@@ -426,6 +440,33 @@ fn full_v2_workflow_validation_ooad_provision_layout_export_and_rollback() {
 
     let summary = call_tool("query_project", &json!({ "path": p, "scope": "summary" })).unwrap();
     assert_eq!(summary["element_count"], 3);
+
+    // 验证 architecture_overview 全局架构概览返回包树、核心类型、关系与指标
+    let overview = call_tool(
+        "query_project",
+        &json!({ "path": p, "scope": "architecture_overview" }),
+    )
+    .unwrap();
+    assert_eq!(overview["packages"].as_array().unwrap().len(), 1);
+    assert_eq!(overview["packages"][0]["qualified_path"], "core");
+    let types = overview["types"].as_array().unwrap();
+    assert_eq!(types.len(), 2);
+    let user_type = types.iter().find(|t| t["name"] == "User").unwrap();
+    assert_eq!(user_type["kind"], "class");
+    assert_eq!(user_type["agent_added"], false);
+    assert_eq!(user_type["requirement_codes"], json!(["FR-01"]));
+    assert!(user_type["methods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m.as_str().unwrap().contains("disable")));
+    assert!(user_type["attributes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a.as_str().unwrap().contains("id: Long")));
+    assert_eq!(overview["relations"].as_array().unwrap().len(), 1);
+    assert_eq!(overview["metrics"]["confirmed_requirements"], 1);
 
     // 5. 自动布局（preserve_pinned = true 必须严格保留 pinned 节点坐标）
     call_tool(
