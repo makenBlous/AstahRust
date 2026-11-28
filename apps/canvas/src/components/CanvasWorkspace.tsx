@@ -56,7 +56,9 @@ import {
   buildRemoveNodePresentationOp,
   buildToggleRequirementBindingOp,
   buildUpsertElementOp,
+  computeSequenceMessageNumbers,
   getChildDiagramsOfElement,
+  type SequenceNumberingMode,
 } from "../store/workbenchHelpers";
 import type {
   BatchOp,
@@ -475,6 +477,8 @@ function CanvasInner({
 
   const [flowNodes, setFlowNodes] = useState<ModelingFlowNode[]>([]);
   const [flowEdges, setFlowEdges] = useState<ModelingFlowEdge[]>([]);
+  const [seqNumberingMode, setSeqNumberingMode] =
+    useState<SequenceNumberingMode>("hierarchical");
   const [minimapOpen, setMinimapOpen] = useState(false);
   const [briefNotice, setBriefNotice] = useState<string | null>(null);
   const [pendingLinkSourceNodeId, setPendingLinkSourceNodeId] = useState<string | null>(
@@ -608,6 +612,35 @@ function CanvasInner({
   const sequenceLifelineStates = useMemo(
     () => computeSequenceLifelineStates(activeDiagram, project.relations),
     [activeDiagram, project.relations]
+  );
+
+  // 识别被 «create» 消息指向的生命线（仅此类生命线允许停留在消息创建高度）
+  const createdLifelineIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (activeDiagram.kind !== "sequence") return ids;
+    for (const ep of activeDiagram.edges) {
+      if (ep.kind === "note-link") continue;
+      const rel = ep.relation_id ? (project.relations[ep.relation_id] ?? null) : null;
+      const stereo = (rel?.stereotype ?? "").toLowerCase();
+      const labelText = `${ep.label} ${rel?.name ?? ""}`.toLowerCase();
+      if (stereo.includes("create") || labelText.includes("«create»")) {
+        ids.add(ep.target_node_id);
+      }
+    }
+    return ids;
+  }, [activeDiagram.edges, activeDiagram.kind, project.relations]);
+
+  // 自动计算时序图消息序号（层级 1.1 / 顺序 1,2 / 无序号）
+  const seqNumbers = useMemo(
+    () =>
+      activeDiagram.kind === "sequence"
+        ? computeSequenceMessageNumbers(
+            activeDiagram,
+            project.relations,
+            seqNumberingMode
+          )
+        : {},
+    [activeDiagram, project.relations, seqNumberingMode]
   );
 
   const handleDragSequenceMessageY = useCallback(
@@ -772,46 +805,56 @@ function CanvasInner({
       nodeRectById[np.id] = { x: np.x, y: np.y, w: np.w, h: np.h };
     }
 
-    const mappedNodes: ModelingFlowNode[] = activeDiagram.nodes.map((np) => {
-      const element = np.element_id
-        ? (project.elements[np.element_id] ?? null)
-        : null;
-      const childDiagrams = np.element_id
-        ? getChildDiagramsOfElement(project, np.element_id)
-        : [];
-      const isContainer = CONTAINER_NODE_TYPES.has(np.node_type.toLowerCase());
-      const isLifeline = np.node_type.toLowerCase() === "lifeline";
-      return {
-        id: np.id,
-        type: "polymorphic",
-        position: { x: np.x, y: np.y },
-        selected: selectedNodeId === np.id,
-        zIndex: isContainer ? 0 : 5,
-        data: {
-          presentation: np,
-          element,
-          diagramKind: activeDiagram.kind,
-          erDisplayMode: activeDiagram.er_display_mode,
-          childDiagrams,
-          coverageLens,
-          traceRowMap,
-          isLinkSource: pendingLinkSourceNodeId === np.id,
-          activations: isLifeline
-            ? (sequenceLifelineStates.activationsByNodeId[np.id] ?? [])
-            : undefined,
-          destroyedAtOffset: isLifeline
-            ? (sequenceLifelineStates.destroyedAtOffsetByNodeId[np.id] ?? null)
-            : undefined,
-          onDrillDown: handleDrillDown,
-          onDropRequirement: handleDropRequirement,
-          onResizeNode: handleResizeNode,
-          onQuickAddMember: handleQuickAddMember,
-        },
-      };
-    });
+    // 保留已有节点的 measured / width / height 及拖拽中实时位置，防止 React Flow v12 未触发 ResizeObserver 导致整图空白
+    setFlowNodes((prev) => {
+      const prevMap = new Map(prev.map((n) => [n.id, n]));
+      const mappedNodes: ModelingFlowNode[] = activeDiagram.nodes.map((np) => {
+        const prevNode = prevMap.get(np.id);
+        const element = np.element_id
+          ? (project.elements[np.element_id] ?? null)
+          : null;
+        const childDiagrams = np.element_id
+          ? getChildDiagramsOfElement(project, np.element_id)
+          : [];
+        const isContainer = CONTAINER_NODE_TYPES.has(np.node_type.toLowerCase());
+        const isLifeline = np.node_type.toLowerCase() === "lifeline";
+        return {
+          id: np.id,
+          type: "polymorphic",
+          position: prevNode?.dragging ? prevNode.position : { x: np.x, y: np.y },
+          ...(prevNode?.dragging ? { dragging: true } : {}),
+          ...(prevNode?.measured ? { measured: prevNode.measured } : {}),
+          ...(prevNode?.width !== undefined ? { width: prevNode.width } : {}),
+          ...(prevNode?.height !== undefined ? { height: prevNode.height } : {}),
+          selected: selectedNodeId === np.id,
+          zIndex: isContainer ? 0 : 5,
+          data: {
+            presentation: np,
+            element,
+            diagramKind: activeDiagram.kind,
+            erDisplayMode: activeDiagram.er_display_mode,
+            childDiagrams,
+            coverageLens,
+            traceRowMap,
+            isLinkSource: pendingLinkSourceNodeId === np.id,
+            activations: isLifeline
+              ? (sequenceLifelineStates.activationsByNodeId[np.id] ?? [])
+              : undefined,
+            destroyedAtOffset: isLifeline
+              ? (sequenceLifelineStates.destroyedAtOffsetByNodeId[np.id] ?? null)
+              : undefined,
+            onDrillDown: handleDrillDown,
+            onDropRequirement: handleDropRequirement,
+            onResizeNode: handleResizeNode,
+            onQuickAddMember: handleQuickAddMember,
+          },
+        };
+      });
 
-    // 容器型节点排在前面，确保内部业务图元可优先接收指针点击
-    mappedNodes.sort((a, b) => (a.zIndex ?? 5) - (b.zIndex ?? 5));
+      // 容器型节点排在前面，确保内部业务图元可优先接收指针点击
+      mappedNodes.sort((a, b) => (a.zIndex ?? 5) - (b.zIndex ?? 5));
+      return mappedNodes;
+    });
 
     const nodeIds = new Set(activeDiagram.nodes.map((n) => n.id));
     const validEdges = activeDiagram.edges.filter(
@@ -855,6 +898,7 @@ function CanvasInner({
           diagramKind: activeDiagram.kind,
           parallelIndex,
           parallelCount,
+          sequenceNumber: seqNumbers[ep.id],
           sourceNodeRect: nodeRectById[ep.source_node_id],
           targetNodeRect: nodeRectById[ep.target_node_id],
           onDragSequenceMessageY:
@@ -865,7 +909,6 @@ function CanvasInner({
       };
     });
 
-    setFlowNodes(mappedNodes);
     setFlowEdges(mappedEdges);
   }, [
     activeDiagram,
@@ -875,6 +918,7 @@ function CanvasInner({
     traceRowMap,
     pendingLinkSourceNodeId,
     sequenceLifelineStates,
+    seqNumbers,
     handleDrillDown,
     handleDropRequirement,
     handleResizeNode,
@@ -891,20 +935,33 @@ function CanvasInner({
     closeAllFloatingMenus();
 
     const saved = viewportByDiagramRef.current[activeDiagram.id];
-    if (saved) {
-      void setViewport(saved, { duration: 0 });
-      onZoomChange(Math.round(saved.zoom * 100));
+    if (
+      saved &&
+      Number.isFinite(saved.x) &&
+      Number.isFinite(saved.y) &&
+      Number.isFinite(saved.zoom)
+    ) {
+      const safeSaved: Viewport = {
+        x: saved.x,
+        y: saved.y,
+        zoom: Math.max(0.1, saved.zoom),
+      };
+      void setViewport(safeSaved, { duration: 0 });
+      onZoomChange(Math.round(safeSaved.zoom * 100));
       return;
     }
 
     if (
+      Number.isFinite(activeDiagram.pan_x) &&
+      Number.isFinite(activeDiagram.pan_y) &&
+      Number.isFinite(activeDiagram.zoom) &&
       activeDiagram.zoom > 0 &&
       (activeDiagram.pan_x !== 0 || activeDiagram.pan_y !== 0)
     ) {
       const persisted: Viewport = {
         x: activeDiagram.pan_x,
         y: activeDiagram.pan_y,
-        zoom: activeDiagram.zoom,
+        zoom: Math.max(0.1, activeDiagram.zoom),
       };
       viewportByDiagramRef.current[activeDiagram.id] = persisted;
       void setViewport(persisted, { duration: 0 });
@@ -918,7 +975,10 @@ function CanvasInner({
       } else {
         void setViewport({ x: 0, y: 0, zoom: 1 }, { duration: 0 });
       }
-      onZoomChange(Math.round(getZoom() * 100));
+      const curZoom = getZoom();
+      onZoomChange(
+        Math.round((Number.isFinite(curZoom) ? Math.max(0.1, curZoom) : 1) * 100)
+      );
     }, 40);
     return () => clearTimeout(timer);
   }, [activeDiagram.id]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -930,10 +990,20 @@ function CanvasInner({
     const target = activeDiagram.nodes.find(
       (n) => n.id === focusNodeRequest.nodeId
     );
-    if (target) {
+    if (
+      target &&
+      Number.isFinite(target.x) &&
+      Number.isFinite(target.y) &&
+      Number.isFinite(target.w) &&
+      Number.isFinite(target.h)
+    ) {
       handledFocusNonceRef.current = focusNodeRequest.nonce;
+      const curZoom = getZoom();
+      const safeZoom = Number.isFinite(curZoom)
+        ? Math.max(0.1, Math.max(curZoom, 0.9))
+        : 0.9;
       void setCenter(target.x + target.w / 2, target.y + target.h / 2, {
-        zoom: Math.max(getZoom(), 0.9),
+        zoom: safeZoom,
         duration: 240,
       });
     }
@@ -946,9 +1016,38 @@ function CanvasInner({
     }
   }, [activeTool]);
 
-  const onNodesChange = useCallback((changes: NodeChange<ModelingFlowNode>[]) => {
-    setFlowNodes((prev) => applyNodeChanges(changes, prev));
-  }, []);
+  const onNodesChange = useCallback(
+    (changes: NodeChange<ModelingFlowNode>[]) => {
+      setFlowNodes((prev) => {
+        if (activeDiagram.kind !== "sequence") {
+          return applyNodeChanges(changes, prev);
+        }
+        const origById = new Map(activeDiagram.nodes.map((n) => [n.id, n]));
+        // 时序图普通生命线仅允许水平移动，垂直坐标 Y 锁死在原始高度
+        const lockedChanges = changes.map((change) => {
+          if (change.type === "position" && change.position) {
+            const orig = origById.get(change.id);
+            if (
+              orig &&
+              orig.node_type.toLowerCase() === "lifeline" &&
+              !createdLifelineIds.has(orig.id)
+            ) {
+              return {
+                ...change,
+                position: {
+                  ...change.position,
+                  y: orig.y,
+                },
+              };
+            }
+          }
+          return change;
+        });
+        return applyNodeChanges(lockedChanges, prev);
+      });
+    },
+    [activeDiagram.kind, activeDiagram.nodes, createdLifelineIds]
+  );
 
   const handleNodeDragStop: OnNodeDrag<ModelingFlowNode> = useCallback(
     (_ev, node, draggedNodes) => {
@@ -958,8 +1057,12 @@ function CanvasInner({
       for (const item of targets) {
         const orig = activeDiagram.nodes.find((n) => n.id === item.id);
         if (!orig) continue;
+        const isLockedLifeline =
+          activeDiagram.kind === "sequence" &&
+          orig.node_type.toLowerCase() === "lifeline" &&
+          !createdLifelineIds.has(orig.id);
         const nx = Math.round(item.position.x);
-        const ny = Math.round(item.position.y);
+        const ny = isLockedLifeline ? orig.y : Math.round(item.position.y);
         if (Math.abs(nx - orig.x) < 1 && Math.abs(ny - orig.y) < 1) {
           continue;
         }
@@ -969,7 +1072,13 @@ function CanvasInner({
         void onMoveNodes(activeDiagram.id, updates);
       }
     },
-    [activeDiagram.id, activeDiagram.nodes, onMoveNodes]
+    [
+      activeDiagram.id,
+      activeDiagram.kind,
+      activeDiagram.nodes,
+      createdLifelineIds,
+      onMoveNodes,
+    ]
   );
 
   const createEdgeBetweenNodes = useCallback(
@@ -1821,12 +1930,12 @@ function CanvasInner({
             viewBox="0 0 12 12"
             refX="10"
             refY="6"
-            markerWidth="8"
-            markerHeight="8"
+            markerWidth="8.5"
+            markerHeight="8.5"
             orient="auto-start-reverse"
           >
             <path
-              d="M 2 2 L 10 6 L 2 10"
+              d="M 2 2.2 L 10 6 L 2 9.8"
               fill="none"
               stroke="context-stroke"
               strokeWidth="1.5"
@@ -1853,7 +1962,7 @@ function CanvasInner({
           <marker
             id="mk-gen"
             viewBox="0 0 14 14"
-            refX="12"
+            refX="11.2"
             refY="7"
             markerWidth="10"
             markerHeight="10"
@@ -1870,14 +1979,14 @@ function CanvasInner({
           <marker
             id="mk-comp"
             viewBox="0 0 16 12"
-            refX="2"
+            refX="1.8"
             refY="6"
             markerWidth="11"
             markerHeight="8"
             orient="auto"
           >
             <path
-              d="M 2 6 L 8 2 L 14 6 L 8 10 z"
+              d="M 1.5 6 L 7.5 2 L 14 6 L 7.5 10 z"
               fill="context-stroke"
               stroke="context-stroke"
               strokeWidth="1"
@@ -1886,14 +1995,14 @@ function CanvasInner({
           <marker
             id="mk-agg"
             viewBox="0 0 16 12"
-            refX="2"
+            refX="1.8"
             refY="6"
             markerWidth="11"
             markerHeight="8"
             orient="auto"
           >
             <path
-              d="M 2 6 L 8 2 L 14 6 L 8 10 z"
+              d="M 1.5 6 L 7.5 2 L 14 6 L 7.5 10 z"
               fill="var(--bg-canvas)"
               stroke="context-stroke"
               strokeWidth="1.4"
@@ -2081,6 +2190,30 @@ function CanvasInner({
         </div>
       )}
 
+      {/* 顶部时序图消息序号模式切换胶囊 */}
+      {activeDiagram.kind === "sequence" && (
+        <div className="er-mode-capsule" title="切换时序图消息序号格式">
+          {(
+            [
+              ["hierarchical", "层级序号 (1.1)"],
+              ["flat", "顺序号 (1,2)"],
+              ["none", "无序号"],
+            ] as Array<[SequenceNumberingMode, string]>
+          ).map(([mode, label]) => (
+            <button
+              key={mode}
+              type="button"
+              className={`er-mode-btn${
+                seqNumberingMode === mode ? " active" : ""
+              }`}
+              onClick={() => setSeqNumberingMode(mode)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      )}
+
       {/* 顶部轻量操作拦截提示栏 */}
       {briefNotice && (
         <div className="place-banner brief-notice">
@@ -2128,8 +2261,20 @@ function CanvasInner({
         onDragOver={handleDragOver}
         onDrop={handleDrop}
         onMoveEnd={(_ev, viewport) => {
-          viewportByDiagramRef.current[activeDiagram.id] = viewport;
-          onZoomChange(Math.round(viewport.zoom * 100));
+          if (
+            !Number.isFinite(viewport.x) ||
+            !Number.isFinite(viewport.y) ||
+            !Number.isFinite(viewport.zoom)
+          ) {
+            return;
+          }
+          const safeViewport: Viewport = {
+            x: viewport.x,
+            y: viewport.y,
+            zoom: Math.max(0.1, viewport.zoom),
+          };
+          viewportByDiagramRef.current[activeDiagram.id] = safeViewport;
+          onZoomChange(Math.round(safeViewport.zoom * 100));
         }}
         deleteKeyCode={null}
         minZoom={0.25}

@@ -4,7 +4,7 @@
  *   置顶 `00_需求工程` 6 项专业分层树、多级 `PackageNode`（含包直属图表、跨图投影计数 `×N`、
  *   下挂子图角标 `⊞M`、元素拖拽入画布）、完整 Astah 风格右键上下文菜单与轻量内联命名弹层；
  * - 下区（可折叠 2 列图元工具栏）：
- *   在需求视图自动收敛提示，在画布视图按 `DiagramKind` 动态渲染常用（展开）/高级（折叠）工具按钮。
+ *   在需求视图自动收敛提示，在画布视图按 `DiagramKind` 将工具合并平铺为「图元元素」与「关系与连线」两个默认展开区域。
  */
 
 import {
@@ -223,8 +223,8 @@ export function LeftSidebar({
   const [navTab, setNavTab] = useState<NavTabKey>("tree");
   const [navCollapsed, setNavCollapsed] = useState(false);
   const [toolboxCollapsed, setToolboxCollapsed] = useState(false);
-  const [advancedExpanded, setAdvancedExpanded] = useState(false);
-  const [commonExpanded, setCommonExpanded] = useState(true);
+  const [nodesExpanded, setNodesExpanded] = useState(true);
+  const [edgesExpanded, setEdgesExpanded] = useState(true);
   const [collapsedPkgs, setCollapsedPkgs] = useState<Record<string, boolean>>({
     __pkg_req_fr__: true,
     __pkg_req_br__: true,
@@ -1348,6 +1348,35 @@ export function LeftSidebar({
     ? getToolboxGroups(activeDiagram.kind)
     : null;
 
+  const { nodeTools, edgeTools } = useMemo(() => {
+    if (!toolboxGroups) {
+      return { nodeTools: [] as ToolboxItem[], edgeTools: [] as ToolboxItem[] };
+    }
+    const merged: ToolboxItem[] = [];
+    const seen = new Set<string>();
+    for (const item of [...toolboxGroups.common, ...toolboxGroups.advanced]) {
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+      merged.push(item);
+    }
+    return {
+      nodeTools: merged.filter((item) => item.action === "place"),
+      edgeTools: merged.filter((item) => item.action === "edge"),
+    };
+  }, [toolboxGroups]);
+
+  const renderToolButton = (item: ToolboxItem) => (
+    <button
+      key={item.id}
+      className={`tool-item${activeTool?.id === item.id ? " active" : ""}`}
+      onClick={() => onSelectTool(activeTool?.id === item.id ? null : item)}
+      title={item.label}
+    >
+      <Icon name={item.icon} size={13} />
+      <span>{item.short}</span>
+    </button>
+  );
+
   return (
     <aside className={`left-sidebar${hidden ? " hidden" : ""}`}>
       {/* 上区：模型导航器 */}
@@ -1892,64 +1921,44 @@ export function LeftSidebar({
             </div>
           ) : (
             <div className="toolbox-scroll">
-              <button
-                className="tool-group-header"
-                onClick={() => setCommonExpanded((v) => !v)}
-              >
-                <span>常用</span>
-                <Icon
-                  name={commonExpanded ? "chevronDown" : "chevronRight"}
-                  size={12}
-                />
-              </button>
-              {commonExpanded && (
-                <div className="tool-group-items">
-                  {toolboxGroups.common.map((item) => (
-                    <button
-                      key={item.id}
-                      className={`tool-item${activeTool?.id === item.id ? " active" : ""}`}
-                      onClick={() =>
-                        onSelectTool(
-                          activeTool?.id === item.id ? null : item
-                        )
-                      }
-                      title={item.label}
-                    >
-                      <Icon name={item.icon} size={13} />
-                      <span>{item.short}</span>
-                    </button>
-                  ))}
-                </div>
+              {nodeTools.length > 0 && (
+                <>
+                  <button
+                    className="tool-group-header"
+                    onClick={() => setNodesExpanded((v) => !v)}
+                  >
+                    <span>图元元素</span>
+                    <Icon
+                      name={nodesExpanded ? "chevronDown" : "chevronRight"}
+                      size={12}
+                    />
+                  </button>
+                  {nodesExpanded && (
+                    <div className="tool-group-items">
+                      {nodeTools.map(renderToolButton)}
+                    </div>
+                  )}
+                </>
               )}
 
-              <button
-                className="tool-group-header"
-                onClick={() => setAdvancedExpanded((v) => !v)}
-              >
-                <span>高级</span>
-                <Icon
-                  name={advancedExpanded ? "chevronDown" : "chevronRight"}
-                  size={12}
-                />
-              </button>
-              {advancedExpanded && (
-                <div className="tool-group-items">
-                  {toolboxGroups.advanced.map((item) => (
-                    <button
-                      key={item.id}
-                      className={`tool-item${activeTool?.id === item.id ? " active" : ""}`}
-                      onClick={() =>
-                        onSelectTool(
-                          activeTool?.id === item.id ? null : item
-                        )
-                      }
-                      title={item.label}
-                    >
-                      <Icon name={item.icon} size={13} />
-                      <span>{item.short}</span>
-                    </button>
-                  ))}
-                </div>
+              {edgeTools.length > 0 && (
+                <>
+                  <button
+                    className="tool-group-header"
+                    onClick={() => setEdgesExpanded((v) => !v)}
+                  >
+                    <span>关系与连线</span>
+                    <Icon
+                      name={edgesExpanded ? "chevronDown" : "chevronRight"}
+                      size={12}
+                    />
+                  </button>
+                  {edgesExpanded && (
+                    <div className="tool-group-items">
+                      {edgeTools.map(renderToolButton)}
+                    </div>
+                  )}
+                </>
               )}
             </div>
           )}

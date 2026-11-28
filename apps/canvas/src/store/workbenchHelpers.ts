@@ -15,8 +15,10 @@ import type {
   NodeViewOptions,
   ParsedMember,
   ProjectDocument,
+  RelationKind,
   RequirementSpec,
   SemanticElement,
+  SemanticRelation,
   SessionSnapshot,
   WorkbenchSelection,
   OoadMemberKind,
@@ -643,4 +645,226 @@ export function buildProjectExistingElementToDiagramOps(params: {
       },
     },
   ];
+}
+
+/** 时序图消息编号模式：层级嵌套（1 -> 1.1 -> 1.2 -> 2）、扁平递增（1 -> 2 -> 3）或关闭 */
+export type SequenceNumberingMode = "hierarchical" | "flat" | "none";
+
+/**
+ * 依据 Astah `SequenceDiagramHelper` / `k.java` 算法为时序图消息计算调用序号。
+ *
+ * 规则摘要：
+ * - 仅在 `diagram.kind === "sequence"` 且 `mode !== "none"` 时计算，否则返回 `{}`；
+ * - 自动过滤 `note-link` 及两端包含 `note`/`text` 的注释连线；
+ * - 提取每条消息有效纵坐标 `ep.y_offset ?? (src.y + 64 + idx * 42)` 并按 `y` 升序排列（同 Y 保持原边顺序）；
+ * - `return-message` 不参与编号与计数，仅作为同步调用帧的退出边界；
+ * - 层级模式下结合 LIFO 返回消息配对与未显式返回调用的包络 `endY`，维护调用帧栈动态生成 `1 / 1.1 / 1.2 / 2` 序号。
+ */
+export function computeSequenceMessageNumbers(
+  diagram: DiagramDocument,
+  relations: Record<string, SemanticRelation>,
+  mode: SequenceNumberingMode = "hierarchical"
+): Record<string, string> {
+  if (diagram.kind !== "sequence" || mode === "none") {
+    return {};
+  }
+
+  const nodeById = new Map(diagram.nodes.map((n) => [n.id, n]));
+
+  interface SeqMsgItem {
+    edgeId: string;
+    order: number;
+    kind: RelationKind;
+    srcId: string;
+    tgtId: string;
+    y: number;
+    isSelf: boolean;
+    isDestroy: boolean;
+    matchedReturnY?: number;
+  }
+
+  const msgs: SeqMsgItem[] = diagram.edges
+    .map((ep, idx): SeqMsgItem | null => {
+      if (ep.kind === "note-link") return null;
+      const srcNode = nodeById.get(ep.source_node_id);
+      const tgtNode = nodeById.get(ep.target_node_id);
+      if (!srcNode || !tgtNode) return null;
+
+      const srcType = srcNode.node_type.toLowerCase();
+      const tgtType = tgtNode.node_type.toLowerCase();
+      if (
+        srcType === "note" ||
+        srcType === "text" ||
+        tgtType === "note" ||
+        tgtType === "text"
+      ) {
+        return null;
+      }
+
+      const rel = ep.relation_id ? (relations[ep.relation_id] ?? null) : null;
+      const stereo = (rel?.stereotype ?? "").toLowerCase();
+      const labelText = `${ep.label} ${rel?.name ?? ""}`.toLowerCase();
+      const isDestroy =
+        stereo === "destroy" ||
+        stereo === "«destroy»" ||
+        labelText.includes("«destroy»");
+
+      const y = ep.y_offset ?? srcNode.y + 64 + idx * 42;
+      return {
+        edgeId: ep.id,
+        order: idx,
+        kind: ep.kind,
+        srcId: ep.source_node_id,
+        tgtId: ep.target_node_id,
+        y,
+        isSelf: ep.source_node_id === ep.target_node_id,
+        isDestroy,
+      };
+    })
+    .filter((item): item is SeqMsgItem => item !== null)
+    .sort((a, b) => a.y - b.y || a.order - b.order);
+
+  const result: Record<string, string> = {};
+
+  if (mode === "flat") {
+    let flatSeq = 0;
+    for (const msg of msgs) {
+      if (msg.kind === "return-message") continue;
+      flatSeq += 1;
+      result[msg.edgeId] = String(flatSeq);
+    }
+    return result;
+  }
+
+  // 1. LIFO 配对同步调用与显式返回消息（open.srcId === ret.tgtId && open.tgtId === ret.srcId）
+  const openSyncStack: number[] = [];
+  for (let i = 0; i < msgs.length; i += 1) {
+    const cur = msgs[i];
+    if (cur.kind === "sync-message") {
+      openSyncStack.push(i);
+      continue;
+    }
+    if (cur.kind === "return-message") {
+      for (let s = openSyncStack.length - 1; s >= 0; s -= 1) {
+        const openMsg = msgs[openSyncStack[s]];
+        if (openMsg.srcId === cur.tgtId && openMsg.tgtId === cur.srcId) {
+          openMsg.matchedReturnY = cur.y;
+          openSyncStack.length = s;
+          break;
+        }
+      }
+    }
+  }
+
+  // 2. 自底向上推导每条调用的预期退出边界 endY（显式返回优先，否则由子调用包络或发起方后续新调用截断）
+  const endYList = new Array<number>(msgs.length).fill(0);
+  for (let i = msgs.length - 1; i >= 0; i -= 1) {
+    const cur = msgs[i];
+    if (cur.kind === "return-message") {
+      endYList[i] = cur.y;
+      continue;
+    }
+    if (cur.kind === "async-message" || cur.isDestroy) {
+      endYList[i] = cur.y;
+      continue;
+    }
+    if (cur.matchedReturnY != null) {
+      endYList[i] = cur.matchedReturnY;
+      continue;
+    }
+
+    let maxChildEnd = cur.y;
+    for (let j = i + 1; j < msgs.length; j += 1) {
+      const next = msgs[j];
+      if (next.kind === "return-message") {
+        // 若当前调用的被调用方已向下层更外层返回，或发起方自身返回，停止向后扩展
+        if (next.srcId === cur.srcId) {
+          break;
+        }
+        continue;
+      }
+      // 若原发起方（非自调用）发出了新的后续调用，说明当前子调用包络在此前已结束
+      if (!cur.isSelf && next.srcId === cur.srcId) {
+        break;
+      }
+      if (next.srcId === cur.tgtId) {
+        maxChildEnd = Math.max(maxChildEnd, endYList[j]);
+      }
+    }
+    endYList[i] = maxChildEnd;
+  }
+
+  // 3. 顺序遍历消息并维护调用帧栈分配层级序号
+  const frames: Array<{
+    callerId: string;
+    calleeId: string;
+    prefix: string;
+    childCount: number;
+    endY: number;
+  }> = [];
+  let rootCounter = 0;
+
+  for (let i = 0; i < msgs.length; i += 1) {
+    const msg = msgs[i];
+    const endY = endYList[i];
+
+    // 返回消息不参与编号与计数，仅触发匹配的调用帧（及其未闭合内层子帧）退出
+    if (msg.kind === "return-message") {
+      for (let s = frames.length - 1; s >= 0; s -= 1) {
+        if (frames[s].callerId === msg.tgtId && frames[s].calleeId === msg.srcId) {
+          frames.length = s;
+          break;
+        }
+      }
+      continue;
+    }
+
+    // 弹出已超过预期退出边界的过期帧
+    while (frames.length > 0 && msg.y > frames[frames.length - 1].endY) {
+      frames.pop();
+    }
+
+    // 从栈顶向下定位当前正在执行子调用的激活父帧（calleeId === msg.srcId），
+    // 若外层调用者已绕过浅层未显式返回的子帧直接发起新调用，则将浅层过期帧一并弹出。
+    let parentIdx = -1;
+    let bypassedCallerIdx = -1;
+    for (let s = frames.length - 1; s >= 0; s -= 1) {
+      if (frames[s].calleeId === msg.srcId) {
+        parentIdx = s;
+        break;
+      }
+      if (frames[s].callerId === msg.srcId && bypassedCallerIdx < 0) {
+        bypassedCallerIdx = s;
+      }
+    }
+
+    let num: string;
+    if (parentIdx >= 0) {
+      frames.length = parentIdx + 1;
+      const parentFrame = frames[parentIdx];
+      parentFrame.childCount += 1;
+      num = `${parentFrame.prefix}.${parentFrame.childCount}`;
+    } else {
+      if (bypassedCallerIdx >= 0) {
+        frames.length = bypassedCallerIdx;
+      }
+      rootCounter += 1;
+      num = String(rootCounter);
+    }
+
+    result[msg.edgeId] = num;
+
+    // 非异步/非销毁的同步调用（含 «create»）压入调用帧栈以承接后续嵌套子调用
+    if (msg.kind === "sync-message" && !msg.isDestroy) {
+      frames.push({
+        callerId: msg.srcId,
+        calleeId: msg.tgtId,
+        prefix: num,
+        childCount: 0,
+        endY,
+      });
+    }
+  }
+
+  return result;
 }

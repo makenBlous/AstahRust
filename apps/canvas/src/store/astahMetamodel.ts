@@ -350,8 +350,8 @@ function edgeTool(
 const TOOLBOX_BY_DIAGRAM: Record<DiagramKind, ToolboxGroups> = {
   "use-case": {
     common: [
-      nodeTool("actor", "参与者 (Actor)", "参与者", "actor", "actor", "actor", "业务参与者", 88, 100, "«actor»"),
-      nodeTool("uc", "用例 (Use Case)", "用例", "usecase", "use-case", "use_case", "新业务用例", 170, 72, "«usecase»"),
+      nodeTool("actor", "参与者 (Actor)", "参与者", "actor", "actor", "actor", "业务参与者", 76, 96, "«actor»"),
+      nodeTool("uc", "用例 (Use Case)", "用例", "usecase", "use-case", "use_case", "新业务用例", 156, 52, "«usecase»"),
       nodeTool("boundary", "系统边界", "系统边界", "boundary", "system-boundary", "system_boundary", "子系统边界", 360, 240),
       edgeTool("uc_assoc", "普通关联（无箭头）", "普通关联", "edge", "association", { navigableTarget: false }),
       edgeTool("uc_nav_assoc", "单向关联（带箭头）", "单向关联", "navEdge", "association", { navigableTarget: true }),
@@ -380,20 +380,20 @@ const TOOLBOX_BY_DIAGRAM: Record<DiagramKind, ToolboxGroups> = {
     common: [
       nodeTool("cls", "类 (Class)", "类 Class", "class", "class", "class", "DomainEntity", 210, 130, "«entity»"),
       nodeTool("iface", "接口 (Interface)", "接口", "interface", "interface", "interface", "IDomainPort", 210, 112, "«interface»"),
-      edgeTool("cls_assoc", "普通关联（无箭头）", "普通关联", "edge", "association", { navigableTarget: false }),
-      edgeTool("cls_nav_assoc", "单向关联（带箭头）", "单向关联", "navEdge", "association", { navigableTarget: true }),
-      edgeTool("gen", "泛化 / 继承", "继承/泛化", "genEdge", "generalization"),
-      edgeTool("real", "接口实现", "接口实现", "dashedEdge", "realization", { defaultEdgeLabel: "实现" }),
-      edgeTool("comp", "组合 (Composition)", "组合", "compEdge", "composition", { defaultEdgeLabel: "contains" }),
-      edgeTool("dep", "依赖 (Dependency)", "依赖", "dashedEdge", "dependency", { defaultEdgeLabel: "«use»" }),
-    ],
-    advanced: [
       nodeTool("abs_cls", "抽象类 (Abstract)", "抽象类", "class", "abstract-class", "abstract_class", "AbstractBase", 210, 124, "«abstract»"),
       nodeTool("enum", "枚举 (Enum)", "枚举", "enum", "enum", "enum", "DomainStatus", 180, 110, "«enumeration»"),
       nodeTool("svc", "领域服务 (Service)", "领域服务", "service", "service", "service", "DomainService", 216, 116, "«service»"),
+      edgeTool("cls_assoc", "普通关联（无箭头）", "普通关联", "edge", "association", { navigableTarget: false }),
+      edgeTool("cls_nav_assoc", "单向关联（带箭头）", "单向关联", "navEdge", "association", { navigableTarget: true }),
+      edgeTool("agg", "聚合 (Aggregation ◇)", "聚合", "aggEdge", "aggregation"),
+      edgeTool("comp", "组合 (Composition ◆)", "组合", "compEdge", "composition", { defaultEdgeLabel: "contains" }),
+      edgeTool("gen", "泛化 / 继承", "继承/泛化", "genEdge", "generalization"),
+      edgeTool("real", "接口实现", "接口实现", "dashedEdge", "realization", { defaultEdgeLabel: "实现" }),
+      edgeTool("dep", "依赖 (Dependency)", "依赖", "dashedEdge", "dependency", { defaultEdgeLabel: "«use»" }),
+    ],
+    advanced: [
       nodeTool("vo", "值对象 (ValueObject)", "值对象", "class", "value-object", "value_object", "MoneyValue", 196, 110, "«valueObject»"),
       packageTool("cls_pkg", "命名空间包", "包"),
-      edgeTool("agg", "聚合 (Aggregation)", "聚合", "compEdge", "aggregation"),
       edgeTool("cls_trace", "追溯 (Trace)", "追溯", "dashedEdge", "trace", { defaultEdgeLabel: "«trace»" }),
       edgeTool("cls_note_link", "注释连接", "注释线", "dashedEdge", "note-link"),
       noteTool("note", "注释框 (Note)", "注释框", "设计说明"),
@@ -403,7 +403,7 @@ const TOOLBOX_BY_DIAGRAM: Record<DiagramKind, ToolboxGroups> = {
 
   component: {
     common: [
-      nodeTool("cmp_comp", "组件 (Component)", "组件", "component", "component", "component", "OrderComponent", 200, 120, "«component»"),
+      nodeTool("cmp_comp", "组件 (Component)", "组件", "component", "component", "component", "OrderComponent", 200, 116, "«component»"),
       nodeTool("cmp_iface", "接口 (Interface)", "接口", "interface", "interface", "interface", "IOrderApi", 190, 100, "«interface»"),
       nodeTool("cmp_port", "端口 (Port)", "端口", "port", "port", "port", "apiPort", 96, 56),
       edgeTool("cmp_real", "接口实现", "接口实现", "dashedEdge", "realization", { defaultEdgeLabel: "提供" }),
@@ -424,7 +424,7 @@ const TOOLBOX_BY_DIAGRAM: Record<DiagramKind, ToolboxGroups> = {
   deployment: {
     common: [
       nodeTool("dep_node", "部署节点 (Node)", "部署节点", "node", "node", "node", "AppServerNode", 260, 180, "«device»"),
-      nodeTool("dep_comp", "组件 (Component)", "组件", "component", "component", "component", "BackendService", 190, 110, "«component»"),
+      nodeTool("dep_comp", "组件 (Component)", "组件", "component", "component", "component", "BackendService", 200, 116, "«component»"),
       nodeTool("dep_art", "制品 (Artifact)", "制品", "artifact", "artifact", "artifact", "app-bundle.tar.gz", 180, 86, "«artifact»"),
       edgeTool("dep_comm", "通信关联", "通信关联", "edge", "association", { navigableTarget: false }),
       edgeTool("dep_nav", "单向连接", "单向连接", "navEdge", "association", { navigableTarget: true }),
@@ -468,7 +468,7 @@ const TOOLBOX_BY_DIAGRAM: Record<DiagramKind, ToolboxGroups> = {
 
   activity: {
     common: [
-      nodeTool("act_init", "初始节点 (●)", "初始", "init", "initial-node", "initial_node", "开始", 28, 28),
+      nodeTool("act_init", "初始节点 (●)", "初始", "init", "initial-node", "initial_node", "开始", 24, 24),
       nodeTool("act_action", "动作 (Action)", "动作", "process", "action", "action", "执行业务动作", 172, 72),
       nodeTool("act_dec", "判断 / 合并", "判断", "decision", "decision", "decision", "条件判断", 110, 64),
       nodeTool("act_fork", "分叉 / 汇合", "分叉/汇合", "fork", "fork-join", "fork_join", "并发控制", 140, 22),
@@ -478,7 +478,8 @@ const TOOLBOX_BY_DIAGRAM: Record<DiagramKind, ToolboxGroups> = {
     advanced: [
       nodeTool("act_obj", "对象节点", "对象节点", "entity", "object-node", "object_node", "订单对象", 146, 62),
       nodeTool("act_lane", "泳道 (Swimlane)", "泳道", "swimlane", "swimlane", "swimlane", "职责泳道", 280, 420),
-      nodeTool("act_final", "活动终点 (◉)", "终点", "final", "final-node", "final_node", "结束", 30, 30),
+      nodeTool("act_final", "活动终点 (◉)", "终点", "final", "final-node", "final_node", "结束", 24, 24),
+      nodeTool("act_flow_final", "流终止节点 (⊗)", "流终止", "flowFinal", "final-node", "final_node", "流结束", 24, 24, "flow_final"),
       edgeTool("act_dep", "依赖", "依赖", "dashedEdge", "dependency"),
       edgeTool("act_note_link", "注释连接", "注释线", "dashedEdge", "note-link"),
       noteTool("act_note", "流程说明", "注释框", "分支规则说明"),
@@ -488,13 +489,14 @@ const TOOLBOX_BY_DIAGRAM: Record<DiagramKind, ToolboxGroups> = {
 
   "state-machine": {
     common: [
-      nodeTool("st_init", "初始伪状态 (●)", "初始 (●)", "init", "initial-state", "initial_state", "初始", 26, 26),
+      nodeTool("st_init", "初始伪状态 (●)", "初始 (●)", "init", "initial-state", "initial_state", "初始", 24, 24),
       nodeTool("st_state", "状态 (State)", "状态", "state", "state", "state", "NewState", 186, 94, "«state»"),
       nodeTool("st_choice", "选择伪状态 (◇)", "选择 (◇)", "decision", "choice-state", "choice_state", "条件分支", 110, 60),
-      nodeTool("st_final", "终止状态 (◉)", "终止 (◉)", "final", "final-state", "final_state", "终态", 30, 30),
+      nodeTool("st_final", "终止状态 (◉)", "终止 (◉)", "final", "final-state", "final_state", "终态", 24, 24),
       edgeTool("st_trans", "状态转换", "状态转换", "edge", "transition", { defaultEdgeLabel: "event()" }),
     ],
     advanced: [
+      nodeTool("st_flow_final", "流终止伪状态 (⊗)", "流终止", "flowFinal", "final-node", "final_node", "流结束", 24, 24, "flow_final"),
       nodeTool("st_fork", "分叉 / 汇合", "分叉/汇合", "fork", "fork-join", "fork_join", "并发区域", 140, 22),
       edgeTool("st_dep", "依赖", "依赖", "dashedEdge", "dependency"),
       edgeTool("st_note_link", "注释连接", "注释线", "dashedEdge", "note-link"),
@@ -506,7 +508,7 @@ const TOOLBOX_BY_DIAGRAM: Record<DiagramKind, ToolboxGroups> = {
   sequence: {
     common: [
       nodeTool("lifeline", "生命线 (Lifeline)", "生命线", "lifeline", "lifeline", "lifeline", "Participant", 146, 360),
-      nodeTool("seq_actor", "参与者 (Actor)", "参与者", "actor", "actor", "actor", "发起者", 88, 100, "«actor»"),
+      nodeTool("seq_actor", "参与者 (Actor)", "参与者", "actor", "actor", "actor", "发起者", 76, 96, "«actor»"),
       edgeTool("sync", "同步消息", "同步消息", "edge", "sync-message", { defaultEdgeLabel: "call()" }),
       edgeTool("async", "异步消息", "异步消息", "navEdge", "async-message", { defaultEdgeLabel: "emitEvent()" }),
       edgeTool("ret", "返回消息", "返回消息", "dashedEdge", "return-message", { defaultEdgeLabel: "result" }),
@@ -526,7 +528,7 @@ const TOOLBOX_BY_DIAGRAM: Record<DiagramKind, ToolboxGroups> = {
   communication: {
     common: [
       nodeTool("comm_life", "生命线对象", "对象", "lifeline", "lifeline", "lifeline", "Controller", 150, 76),
-      nodeTool("comm_actor", "参与者 (Actor)", "参与者", "actor", "actor", "actor", "操作员", 88, 100, "«actor»"),
+      nodeTool("comm_actor", "参与者 (Actor)", "参与者", "actor", "actor", "actor", "操作员", 76, 96, "«actor»"),
       edgeTool("comm_link", "通信链路", "通信链路", "edge", "association", { navigableTarget: false }),
       edgeTool("comm_sync", "同步消息", "同步消息", "navEdge", "sync-message", { defaultEdgeLabel: "1: handle()" }),
     ],
@@ -588,7 +590,7 @@ const TOOLBOX_BY_DIAGRAM: Record<DiagramKind, ToolboxGroups> = {
     common: [
       nodeTool("dfd_ent", "外部实体", "外部实体", "entity", "external-entity", "external_entity", "外部系统", 136, 60),
       nodeTool("dfd_proc", "处理过程 (Process)", "加工 (P)", "process", "process", "process", "新加工处理", 168, 82),
-      nodeTool("dfd_store", "数据存储 (Store)", "数据存储", "store", "data-store", "data_store", "数据存储", 176, 52),
+      nodeTool("dfd_store", "数据存储 (Store)", "数据存储", "store", "data-store", "data_store", "数据存储", 172, 56),
       nodeTool("dfd_anchor", "跨图锚点 (dfd_anchor)", "跨图锚点", "dfdAnchor", "dfd-anchor", "dfd_anchor", "跨图锚点", 42, 42),
       edgeTool("dfd_flow", "单向数据流 (Data Flow)", "单向流", "navEdge", "data-flow", { defaultEdgeLabel: "数据流", navigableTarget: true }),
       edgeTool("dfd_bidir_flow", "双向数据流", "双向流", "edge", "data-flow", { defaultEdgeLabel: "双向数据流", navigableTarget: false, stereotype: "bidirectional" }),
@@ -605,16 +607,17 @@ const TOOLBOX_BY_DIAGRAM: Record<DiagramKind, ToolboxGroups> = {
 
   flowchart: {
     common: [
-      nodeTool("fc_init", "初始开始 (●)", "开始", "init", "initial-node", "initial_node", "开始", 28, 28),
+      nodeTool("fc_init", "初始开始 (●)", "开始", "init", "initial-node", "initial_node", "开始", 24, 24),
       nodeTool("fc_action", "处理动作 (Process)", "处理动作", "process", "action", "action", "业务处理步骤", 172, 68),
       nodeTool("fc_dec", "判断条件 (◇)", "判断", "decision", "decision", "decision", "条件判断?", 120, 68),
       nodeTool("fc_io", "数据 I/O (平行四边形)", "数据 I/O", "entity", "object-node", "object_node", "输入/输出数据", 156, 62, "io"),
-      nodeTool("fc_final", "终止 (◉)", "终止", "final", "final-node", "final_node", "结束", 30, 30),
+      nodeTool("fc_final", "终止 (◉)", "终止", "final", "final-node", "final_node", "结束", 24, 24),
       edgeTool("fc_flow", "实线流向 (Control Flow)", "实线流向", "edge", "control-flow"),
     ],
     advanced: [
+      nodeTool("fc_flow_final", "流终止节点 (⊗)", "流终止", "flowFinal", "final-node", "final_node", "流结束", 24, 24, "flow_final"),
       nodeTool("fc_doc", "文档 (Document)", "文档", "artifact", "artifact", "artifact", "业务文档", 152, 76, "document"),
-      nodeTool("fc_db", "数据库 (Database)", "数据库", "store", "data-store", "data_store", "业务数据库", 164, 62),
+      nodeTool("fc_db", "数据库 (Database)", "数据库", "store", "data-store", "data_store", "业务数据库", 172, 56),
       nodeTool("fc_lane", "泳道 (Swimlane)", "泳道", "swimlane", "swimlane", "swimlane", "部门泳道", 280, 420),
       nodeTool("fc_fork", "同步条 (Fork/Join)", "同步条", "fork", "fork-join", "fork_join", "并发同步", 140, 22),
       edgeTool("fc_data_flow", "虚线流向 (Data Flow)", "虚线流向", "dashedEdge", "data-flow", { defaultEdgeLabel: "数据流" }),
@@ -647,8 +650,8 @@ const TOOLBOX_BY_DIAGRAM: Record<DiagramKind, ToolboxGroups> = {
     ],
     advanced: [
       nodeTool("req_cls", "承载类 (Class)", "承载类", "class", "class", "class", "DesignClass", 200, 120),
-      nodeTool("req_uc", "用例 (Use Case)", "用例", "usecase", "use-case", "use_case", "关联用例", 170, 72),
-      nodeTool("req_cmp", "组件 (Component)", "组件", "component", "component", "component", "实现组件", 190, 110),
+      nodeTool("req_uc", "用例 (Use Case)", "用例", "usecase", "use-case", "use_case", "关联用例", 156, 52),
+      nodeTool("req_cmp", "组件 (Component)", "组件", "component", "component", "component", "实现组件", 200, 116),
       packageTool("req_pkg", "需求规格包", "包"),
       edgeTool("req_comp", "包含组合", "包含组合", "compEdge", "composition"),
       edgeTool("req_dep", "依赖", "依赖", "dashedEdge", "dependency"),
@@ -1140,7 +1143,7 @@ export function getValidRelationsForConnection(params: {
           makeRelationOption("self-assoc-plain", "自关联（无箭头）", "association", "edge", {
             navigableTarget: false,
           }),
-          makeRelationOption("aggregation", "自聚合", "aggregation", "compEdge"),
+          makeRelationOption("aggregation", "自聚合", "aggregation", "aggEdge"),
           makeRelationOption("composition", "自组合", "composition", "compEdge"),
           makeRelationOption("dependency", "依赖", "dependency", "dashedEdge"),
         ]);
@@ -1223,6 +1226,10 @@ export function getValidRelationsForConnection(params: {
             defaultLabel: "实现",
             recommended: true,
           }),
+          makeRelationOption("aggregation", "聚合 (Aggregation ◇── 起点为整体)", "aggregation", "aggEdge"),
+          makeRelationOption("composition", "组合 (Composition ◆── 起点为整体)", "composition", "compEdge", {
+            defaultLabel: "contains",
+          }),
           makeRelationOption("dependency", "依赖 «use»", "dependency", "dashedEdge", {
             defaultLabel: "«use»",
           }),
@@ -1241,10 +1248,10 @@ export function getValidRelationsForConnection(params: {
           navigableTarget: true,
           recommended: true,
         }),
-        makeRelationOption("composition", "组合 (Composition)", "composition", "compEdge", {
+        makeRelationOption("aggregation", "聚合 (Aggregation ◇── 起点为整体)", "aggregation", "aggEdge"),
+        makeRelationOption("composition", "组合 (Composition ◆── 起点为整体)", "composition", "compEdge", {
           defaultLabel: "contains",
         }),
-        makeRelationOption("aggregation", "聚合 (Aggregation)", "aggregation", "compEdge"),
         makeRelationOption("generalization", "泛化 / 继承", "generalization", "genEdge"),
         makeRelationOption("realization", "接口实现", "realization", "dashedEdge"),
         makeRelationOption("dependency", "依赖 (Dependency)", "dependency", "dashedEdge", {
@@ -1530,12 +1537,12 @@ const DEFAULT_SIZE_BY_SEMANTIC_KIND: Record<SemanticKind, NodePresentationDefaul
   enum: { nodeType: "enum", w: 180, h: 110 },
   service: { nodeType: "service", w: 216, h: 116 },
   value_object: { nodeType: "value-object", w: 196, h: 110 },
-  component: { nodeType: "component", w: 200, h: 120 },
+  component: { nodeType: "component", w: 200, h: 116 },
   node: { nodeType: "node", w: 260, h: 180 },
   artifact: { nodeType: "artifact", w: 180, h: 86 },
   port: { nodeType: "port", w: 96, h: 56 },
-  actor: { nodeType: "actor", w: 88, h: 100 },
-  use_case: { nodeType: "use-case", w: 170, h: 72 },
+  actor: { nodeType: "actor", w: 76, h: 96 },
+  use_case: { nodeType: "use-case", w: 156, h: 52 },
   system_boundary: { nodeType: "system-boundary", w: 360, h: 240 },
   lifeline: { nodeType: "lifeline", w: 146, h: 360 },
   combined_fragment: { nodeType: "combined-fragment", w: 420, h: 160 },
@@ -1543,16 +1550,16 @@ const DEFAULT_SIZE_BY_SEMANTIC_KIND: Record<SemanticKind, NodePresentationDefaul
   decision: { nodeType: "decision", w: 110, h: 64 },
   fork_join: { nodeType: "fork-join", w: 140, h: 22 },
   swimlane: { nodeType: "swimlane", w: 280, h: 420 },
-  initial_node: { nodeType: "initial-node", w: 28, h: 28 },
-  final_node: { nodeType: "final-node", w: 30, h: 30 },
+  initial_node: { nodeType: "initial-node", w: 24, h: 24 },
+  final_node: { nodeType: "final-node", w: 24, h: 24 },
   object_node: { nodeType: "object-node", w: 146, h: 62 },
   state: { nodeType: "state", w: 186, h: 94 },
-  initial_state: { nodeType: "initial-state", w: 26, h: 26 },
-  final_state: { nodeType: "final-state", w: 30, h: 30 },
+  initial_state: { nodeType: "initial-state", w: 24, h: 24 },
+  final_state: { nodeType: "final-state", w: 24, h: 24 },
   choice_state: { nodeType: "choice-state", w: 110, h: 60 },
   process: { nodeType: "process", w: 168, h: 82 },
   external_entity: { nodeType: "external-entity", w: 136, h: 60 },
-  data_store: { nodeType: "data-store", w: 176, h: 52 },
+  data_store: { nodeType: "data-store", w: 172, h: 56 },
   dfd_anchor: { nodeType: "dfd-anchor", w: 42, h: 42 },
   er_entity: { nodeType: "er-entity", w: 132, h: 52 },
   er_attribute: { nodeType: "er-attribute", w: 112, h: 46 },

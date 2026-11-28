@@ -411,6 +411,62 @@ button, input, select, textarea {
   color: var(--accent-text);
   font-weight: 500;
 }
+/* 平铺工具箱双分组紧凑网格 */
+.toolbox-section-title {
+  padding: 6px 10px 4px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  user-select: none;
+}
+.toolbox-grid {
+  padding: 2px 8px 8px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+}
+.toolbox-grid .tool-item,
+.toolbox-grid-btn {
+  height: 27px;
+  padding: 0 7px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-panel-alt);
+  border-radius: 4px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  min-width: 0;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.toolbox-grid .tool-item span,
+.toolbox-grid-btn span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.toolbox-grid .tool-item:hover,
+.toolbox-grid-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-default);
+  color: var(--text-primary);
+}
+.toolbox-grid .tool-item.active,
+.toolbox-grid-btn.active {
+  background: var(--accent-soft);
+  border-color: rgba(37, 99, 235, 0.35);
+  color: var(--accent-text);
+  font-weight: 500;
+}
 .toolbox-empty-hint {
   padding: 18px 14px;
   text-align: center;
@@ -501,24 +557,31 @@ button, input, select, textarea {
   background: var(--bg-panel) !important;
   border: 1.5px solid var(--accent) !important;
   border-radius: 50% !important;
-  transition: opacity 0.12s ease, transform 0.12s ease;
+  transition: opacity 0.12s ease, background-color 0.12s ease, box-shadow 0.12s ease;
 }
-/* 仅在正在连线拖放时移入目标节点，或显式选择了工具栏连线工具移入节点时，才显现可落点圆点 */
-.react-flow.connecting .react-flow__node:hover .react-flow__handle:not(.lifeline-stem-handle):not(.suggest-connect-handle),
-.canvas-viewport.mode-edge .react-flow__node:hover .react-flow__handle:not(.lifeline-stem-handle):not(.suggest-connect-handle) {
-  opacity: 0.92 !important;
+.react-flow__handle.compat-hidden-handle {
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+/* 鼠标移入图元边框自动显现可连接点；连线拖拽过程与连线工具模式下亦然 */
+.react-flow__node:hover .react-flow__handle:not(.lifeline-stem-handle):not(.compat-hidden-handle),
+.react-flow.connecting .react-flow__handle:not(.lifeline-stem-handle):not(.compat-hidden-handle),
+.canvas-viewport.mode-edge .react-flow__node:hover .react-flow__handle:not(.lifeline-stem-handle):not(.compat-hidden-handle) {
+  opacity: 1 !important;
   pointer-events: all !important;
+  cursor: crosshair !important;
 }
-.react-flow__handle:not(.lifeline-stem-handle):not(.suggest-connect-handle):hover,
-.react-flow__handle:not(.lifeline-stem-handle):not(.suggest-connect-handle).connectingto,
-.react-flow__handle:not(.lifeline-stem-handle):not(.suggest-connect-handle).valid {
+.react-flow__handle:not(.lifeline-stem-handle):not(.compat-hidden-handle):hover,
+.react-flow__handle:not(.lifeline-stem-handle):not(.compat-hidden-handle).connectingto,
+.react-flow__handle:not(.lifeline-stem-handle):not(.compat-hidden-handle).valid {
   opacity: 1 !important;
   pointer-events: all !important;
   background: var(--accent) !important;
   border-color: var(--bg-panel) !important;
   box-shadow: 0 0 0 3px var(--accent-soft);
+  cursor: crosshair !important;
 }
-/* 透明时序生命线交互带 */
+/* 透明时序生命线交互带，悬停生命线时在干线中心显现蓝色激活提示虚线 */
 .react-flow__handle.lifeline-stem-handle {
   opacity: 0 !important;
   pointer-events: all !important;
@@ -534,85 +597,21 @@ button, input, select, textarea {
   box-shadow: none !important;
   cursor: crosshair !important;
 }
-/* Astah Suggest 悬浮条（右侧外缘 + 8px 左向透明防抖桥接热区） */
-.node-suggest-bar {
-  position: absolute;
-  top: 4px;
-  left: calc(100% + 6px);
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  padding: 3px;
-  border-radius: 6px;
-  background: var(--popover-bg);
-  border: 1px solid var(--border-default);
-  box-shadow: var(--popover-shadow);
-  z-index: 25;
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 0.14s ease, transform 0.14s ease;
+.node-lifeline:hover .lifeline-stem,
+.react-flow.connecting .node-lifeline .lifeline-stem {
+  border-left-color: var(--accent);
 }
-.node-suggest-bar::before {
+.node-lifeline:hover .lifeline-stem::after,
+.react-flow.connecting .node-lifeline .lifeline-stem::after {
   content: "";
   position: absolute;
-  top: -4px;
-  bottom: -4px;
-  left: -8px;
-  width: 8px;
-  background: transparent;
-}
-.diagram-node:hover > .node-suggest-bar,
-.node-suggest-bar:hover {
-  opacity: 1;
-  pointer-events: all;
-}
-.react-flow.connecting .node-suggest-bar {
-  opacity: 0 !important;
-  pointer-events: none !important;
-}
-.node-suggest-btn,
-.suggest-connect-btn,
-.suggest-action-btn {
-  position: relative;
-  min-width: 22px;
-  height: 22px;
-  padding: 0 4px;
-  border-radius: 4px;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: 10px;
-  font-weight: 600;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  white-space: nowrap;
-}
-.node-suggest-btn:hover,
-.suggest-connect-btn:hover,
-.suggest-action-btn:hover {
-  background: var(--bg-active);
-  border-color: var(--accent-soft);
-  color: var(--accent-text);
-}
-.react-flow__handle.suggest-connect-handle {
-  position: absolute !important;
-  inset: 0 !important;
-  top: 0 !important;
-  left: 0 !important;
-  right: 0 !important;
-  bottom: 0 !important;
-  width: 100% !important;
-  height: 100% !important;
-  transform: none !important;
-  border-radius: 4px !important;
-  border: none !important;
-  background: transparent !important;
-  box-shadow: none !important;
-  opacity: 0 !important;
-  pointer-events: all !important;
-  cursor: crosshair !important;
+  top: 0;
+  bottom: 0;
+  left: -1.5px;
+  width: 0;
+  border-left: 1.5px dashed var(--accent);
+  pointer-events: none;
+  opacity: 0.9;
 }
 .react-flow__resize-control.line {
   border-color: var(--accent) !important;
@@ -805,6 +804,12 @@ button, input, select, textarea {
   color: var(--text-secondary);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
+.uml-member.static,
+.uml-member.is-static,
+.uml-member[data-static="true"] {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
 .uml-member-empty { font-size: 10px; color: var(--text-muted); font-style: italic; }
 
 /* ER 表 */
@@ -849,8 +854,21 @@ button, input, select, textarea {
   border-top: 1.8px solid var(--node-border);
   border-bottom: 1.8px solid var(--node-border);
   border-left: 1.8px solid var(--node-border);
-  border-right: none;
-  box-shadow: none; display: flex; align-items: stretch;
+  border-right: none !important;
+  box-shadow: none !important;
+  display: flex; align-items: stretch;
+}
+.node-dfd-store .diagram-node-surface {
+  flex-direction: row;
+  align-items: stretch;
+  border-radius: 0;
+}
+.node-dfd-store.selected {
+  border-top-color: var(--accent);
+  border-bottom-color: var(--accent);
+  border-left-color: var(--accent);
+  border-right: none !important;
+  box-shadow: none !important;
 }
 .dfd-store-id {
   width: 34px; border-right: 1.5px solid var(--node-border);
@@ -871,9 +889,10 @@ button, input, select, textarea {
 }
 .state-header {
   padding: 6px 10px; text-align: center; font-size: 12px; font-weight: 600;
-  background: rgba(128, 128, 128, 0.04); border-bottom: 1px solid var(--border-subtle);
+  background: rgba(128, 128, 128, 0.04);
 }
 .state-behaviors {
+  border-top: 1px solid var(--border-subtle);
   padding: 5px 9px; font-family: var(--font-mono); font-size: 10.5px;
   color: var(--text-secondary); display: flex; flex-direction: column; gap: 2px;
 }
@@ -964,11 +983,12 @@ button, input, select, textarea {
   z-index: 6;
 }
 .node-fragment {
-  background: var(--fragment-bg) !important;
+  background: transparent !important;
   border: 1px solid var(--border-strong); border-radius: 2px; box-shadow: none;
 }
 .node-fragment .diagram-node-surface {
   width: 100%; height: 100%; overflow: hidden; border-radius: inherit;
+  background: transparent !important;
   display: flex; flex-direction: column; position: relative;
 }
 .fragment-pentagon {
@@ -1955,6 +1975,16 @@ html[data-theme="dark"] .pos-mark.pos-con { background: rgba(6, 182, 212, 0.18);
   justify-content: center;
   padding: 8px 12px;
 }
+.node-component .diagram-node-surface {
+  padding-right: 12px;
+}
+.node-component .uml-stereotype,
+.node-component .uml-name {
+  padding-right: 20px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .component-plug {
   position: absolute;
   left: -7px;
@@ -1970,13 +2000,22 @@ html[data-theme="dark"] .pos-mark.pos-con { background: rgba(6, 182, 212, 0.18);
 }
 
 .node-deployment {
-  border-radius: 2px;
-  border: 1.4px solid var(--node-border);
-  background: var(--node-bg);
-  box-shadow: 5px -5px 0 -1px var(--node-header), 5px -5px 0 0 var(--node-border), var(--node-shadow);
-  padding: 8px 12px;
+  border-radius: 0;
+  border: none !important;
+  background: transparent !important;
+  box-shadow: none !important;
   display: flex;
   flex-direction: column;
+}
+.node-deployment .diagram-node-surface {
+  overflow: visible !important;
+}
+.node-deployment svg {
+  overflow: visible;
+  pointer-events: none;
+}
+.node-deployment.selected {
+  filter: drop-shadow(0 2px 6px rgba(37, 99, 235, 0.18));
 }
 
 .node-artifact {

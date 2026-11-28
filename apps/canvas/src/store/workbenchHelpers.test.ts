@@ -13,6 +13,7 @@ import {
   buildRemoveNodePresentationOp,
   buildDeleteElementOp,
   buildToggleRequirementBindingOp,
+  computeSequenceMessageNumbers,
   getDiagramKindMeta,
   getToolboxGroups,
   getValidRelationsForConnection,
@@ -24,6 +25,7 @@ import type {
   DiagramDocument,
   NodePresentation,
   SemanticElement,
+  SemanticRelation,
   SessionSnapshot,
 } from "../types/model.ts";
 
@@ -125,7 +127,8 @@ describe("workbenchHelpers", () => {
   it("getToolboxGroups 按图种返回常用与高级分组工具", () => {
     const clsTools = getToolboxGroups("class");
     assert.ok(clsTools.common.some((t) => t.id === "cls"));
-    assert.ok(clsTools.advanced.some((t) => t.id === "enum"));
+    assert.ok(clsTools.common.some((t) => t.id === "enum"));
+    assert.ok(clsTools.advanced.some((t) => t.id === "vo"));
 
     const erTools = getToolboxGroups("entity-relationship");
     assert.ok(erTools.common.some((t) => t.nodeType === "er-entity"));
@@ -729,6 +732,327 @@ describe("workbenchHelpers", () => {
         targetElement: decNode,
       }),
       []
+    );
+  });
+
+  it("类图核心工具箱暴露聚合(aggEdge)/组合(compEdge)/抽象类/枚举/服务及连接矩阵前排校验，对齐黄金比例尺寸与流终止节点", () => {
+    const clsTools = getToolboxGroups("class");
+    const requiredCommonIds = [
+      "cls",
+      "iface",
+      "abs_cls",
+      "enum",
+      "svc",
+      "cls_assoc",
+      "cls_nav_assoc",
+      "agg",
+      "comp",
+      "gen",
+      "real",
+      "dep",
+    ];
+    for (const id of requiredCommonIds) {
+      assert.ok(
+        clsTools.common.some((t) => t.id === id),
+        `类图 common 工具箱缺少一等工具: ${id}`
+      );
+    }
+    const aggTool = clsTools.common.find((t) => t.id === "agg");
+    const compTool = clsTools.common.find((t) => t.id === "comp");
+    assert.equal(aggTool?.edgeKind, "aggregation");
+    assert.equal(aggTool?.icon, "aggEdge");
+    assert.equal(compTool?.edgeKind, "composition");
+    assert.equal(compTool?.icon, "compEdge");
+
+    for (const advId of ["vo", "cls_pkg", "cls_trace", "cls_note_link", "note", "cls_text"]) {
+      assert.ok(
+        clsTools.advanced.some((t) => t.id === advId),
+        `类图 advanced 工具箱缺少工具: ${advId}`
+      );
+    }
+
+    const base = makeOrderElement();
+    const clsA: SemanticElement = { ...base, id: "c1", kind: "class", name: "Order" };
+    const clsB: SemanticElement = { ...base, id: "c2", kind: "class", name: "OrderItem" };
+    const clsRels = getValidRelationsForConnection({
+      diagramKind: "class",
+      sourceElement: clsA,
+      targetElement: clsB,
+    });
+    const aggOptIdx = clsRels.findIndex((r) => r.kind === "aggregation");
+    const compOptIdx = clsRels.findIndex((r) => r.kind === "composition");
+    assert.ok(aggOptIdx >= 0 && aggOptIdx <= 3, "聚合应在类图核心关系前排");
+    assert.ok(compOptIdx >= 0 && compOptIdx <= 3, "组合应在类图核心关系前排");
+    assert.equal(clsRels[aggOptIdx].icon, "aggEdge");
+    assert.equal(clsRels[compOptIdx].icon, "compEdge");
+    assert.ok(clsRels[aggOptIdx].label.includes("起点为整体"));
+    assert.ok(clsRels[compOptIdx].label.includes("起点为整体"));
+
+    // 对齐 Astah 原厂黄金比例尺寸与 flowFinal 工具项
+    const ucTools = getToolboxGroups("use-case");
+    const ucItem = ucTools.common.find((t) => t.id === "uc");
+    const actorItem = ucTools.common.find((t) => t.id === "actor");
+    assert.equal(ucItem?.defaultW, 156);
+    assert.equal(ucItem?.defaultH, 52);
+    assert.equal(actorItem?.defaultW, 76);
+    assert.equal(actorItem?.defaultH, 96);
+
+    const cmpItem = getToolboxGroups("component").common.find((t) => t.id === "cmp_comp");
+    assert.equal(cmpItem?.defaultW, 200);
+    assert.equal(cmpItem?.defaultH, 116);
+
+    const storeItem = getToolboxGroups("data-flow").common.find((t) => t.id === "dfd_store");
+    assert.equal(storeItem?.defaultW, 172);
+    assert.equal(storeItem?.defaultH, 56);
+
+    const actTools = getToolboxGroups("activity");
+    const stTools = getToolboxGroups("state-machine");
+    const fcTools = getToolboxGroups("flowchart");
+    assert.equal(actTools.common.find((t) => t.id === "act_init")?.defaultW, 24);
+    assert.equal(actTools.common.find((t) => t.id === "act_init")?.defaultH, 24);
+    assert.equal(stTools.common.find((t) => t.id === "st_final")?.defaultW, 24);
+    assert.equal(stTools.common.find((t) => t.id === "st_final")?.defaultH, 24);
+
+    for (const tools of [actTools, stTools, fcTools]) {
+      const flowFinal = [...tools.common, ...tools.advanced].find(
+        (t) => t.icon === "flowFinal"
+      );
+      assert.ok(flowFinal, "缺少 flowFinal 工具项");
+      assert.equal(flowFinal?.semanticKind, "final_node");
+      assert.equal(flowFinal?.stereotype, "flow_final");
+      assert.equal(flowFinal?.defaultW, 24);
+      assert.equal(flowFinal?.defaultH, 24);
+    }
+  });
+
+  it("computeSequenceMessageNumbers 严格验证 hierarchical / flat / none 模式与 return-message 退栈逻辑", () => {
+    const seqDiag = makeDiagram("diag-seq-num", "sequence", "下单时序", "L2");
+    const makeLifeline = (id: string, x: number): NodePresentation => ({
+      id,
+      element_id: `el-${id}`,
+      node_type: "lifeline",
+      x,
+      y: 40,
+      w: 146,
+      h: 380,
+      pinned: false,
+      view: {
+        show_attributes: true,
+        show_operations: true,
+        hide_private: false,
+        color_token: "",
+        edge_style: "orthogonal",
+        collapsed: false,
+      },
+    });
+    const noteNode: NodePresentation = {
+      ...makeLifeline("nd-note", 700),
+      node_type: "note",
+      w: 180,
+      h: 90,
+    };
+
+    seqDiag.nodes = [
+      makeLifeline("gw", 40),
+      makeLifeline("os", 220),
+      makeLifeline("inv", 400),
+      makeLifeline("ord", 580),
+      makeLifeline("pay", 760),
+      noteNode,
+    ];
+
+    const relations: Record<string, SemanticRelation> = {
+      "rel-create": {
+        id: "rel-create",
+        kind: "sync-message",
+        name: "create",
+        source_id: "el-os",
+        target_id: "el-ord",
+        stereotype: "create",
+        source_end: {},
+        target_end: {},
+      },
+    };
+
+    seqDiag.edges = [
+      {
+        id: "e1",
+        relation_id: null,
+        kind: "sync-message",
+        source_node_id: "gw",
+        target_node_id: "os",
+        label: "placeOrder",
+        style: "straight",
+        waypoints: [],
+        y_offset: 100,
+      },
+      {
+        id: "e2",
+        relation_id: null,
+        kind: "sync-message",
+        source_node_id: "os",
+        target_node_id: "inv",
+        label: "reserveStock",
+        style: "straight",
+        waypoints: [],
+        y_offset: 140,
+      },
+      {
+        id: "e3",
+        relation_id: "rel-create",
+        kind: "sync-message",
+        source_node_id: "os",
+        target_node_id: "ord",
+        label: "create",
+        style: "straight",
+        waypoints: [],
+        y_offset: 180,
+      },
+      {
+        id: "e-ret",
+        relation_id: null,
+        kind: "return-message",
+        source_node_id: "os",
+        target_node_id: "gw",
+        label: "orderNo",
+        style: "straight",
+        waypoints: [],
+        y_offset: 220,
+      },
+      {
+        id: "e-note",
+        relation_id: null,
+        kind: "note-link",
+        source_node_id: "os",
+        target_node_id: "nd-note",
+        label: "",
+        style: "straight",
+        waypoints: [],
+        y_offset: 150,
+      },
+      {
+        id: "e-note-assoc",
+        relation_id: null,
+        kind: "association",
+        source_node_id: "gw",
+        target_node_id: "nd-note",
+        label: "说明",
+        style: "straight",
+        waypoints: [],
+        y_offset: 160,
+      },
+      {
+        id: "e4",
+        relation_id: null,
+        kind: "sync-message",
+        source_node_id: "gw",
+        target_node_id: "pay",
+        label: "pay",
+        style: "straight",
+        waypoints: [],
+        y_offset: 260,
+      },
+    ];
+
+    const hier = computeSequenceMessageNumbers(seqDiag, relations, "hierarchical");
+    assert.deepEqual(hier, {
+      e1: "1",
+      e2: "1.1",
+      e3: "1.2",
+      e4: "2",
+    });
+    assert.equal(hier["e-ret"], undefined);
+    assert.equal(hier["e-note"], undefined);
+    assert.equal(hier["e-note-assoc"], undefined);
+
+    const flat = computeSequenceMessageNumbers(seqDiag, relations, "flat");
+    assert.deepEqual(flat, {
+      e1: "1",
+      e2: "2",
+      e3: "3",
+      e4: "4",
+    });
+
+    assert.deepEqual(computeSequenceMessageNumbers(seqDiag, relations, "none"), {});
+    assert.deepEqual(
+      computeSequenceMessageNumbers(makeDiagram("d-cls", "class", "类图", "L1"), relations, "hierarchical"),
+      {}
+    );
+
+    // 无显式返回消息 + 深层嵌套 + 异步消息不压栈 + 相同 Y 保持原边顺序
+    const implicitDiag = makeDiagram("diag-seq-implicit", "sequence", "无显式返回与异步", "L2");
+    implicitDiag.nodes = [
+      makeLifeline("a", 40),
+      makeLifeline("b", 200),
+      makeLifeline("c", 360),
+      makeLifeline("d", 520),
+    ];
+    implicitDiag.edges = [
+      {
+        id: "m1",
+        relation_id: null,
+        kind: "sync-message",
+        source_node_id: "a",
+        target_node_id: "b",
+        label: "step1()",
+        style: "straight",
+        waypoints: [],
+        y_offset: 100,
+      },
+      {
+        id: "m2",
+        relation_id: null,
+        kind: "async-message",
+        source_node_id: "b",
+        target_node_id: "c",
+        label: "emit()",
+        style: "straight",
+        waypoints: [],
+        y_offset: 140,
+      },
+      {
+        id: "m3",
+        relation_id: null,
+        kind: "sync-message",
+        source_node_id: "b",
+        target_node_id: "c",
+        label: "subCall()",
+        style: "straight",
+        waypoints: [],
+        y_offset: 140,
+      },
+      {
+        id: "m4",
+        relation_id: null,
+        kind: "sync-message",
+        source_node_id: "c",
+        target_node_id: "d",
+        label: "leafCall()",
+        style: "straight",
+        waypoints: [],
+        y_offset: 180,
+      },
+      {
+        id: "m5",
+        relation_id: null,
+        kind: "sync-message",
+        source_node_id: "a",
+        target_node_id: "d",
+        label: "nextRoot()",
+        style: "straight",
+        waypoints: [],
+        y_offset: 220,
+      },
+    ];
+    assert.deepEqual(
+      computeSequenceMessageNumbers(implicitDiag, {}, "hierarchical"),
+      {
+        m1: "1",
+        m2: "1.1",
+        m3: "1.2",
+        m4: "1.2.1",
+        m5: "2",
+      }
     );
   });
 });

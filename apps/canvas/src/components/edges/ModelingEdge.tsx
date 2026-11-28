@@ -13,6 +13,7 @@ import {
   Position,
   getSmoothStepPath,
   getStraightPath,
+  useInternalNode,
   useReactFlow,
   type Edge,
   type EdgeProps,
@@ -24,6 +25,7 @@ import type {
   RelationKind,
   SemanticRelation,
 } from "../../types/model";
+import type { ModelingFlowNode } from "../nodes/PolymorphicNode";
 
 export interface ModelingEdgeData extends Record<string, unknown> {
   presentation: EdgePresentation;
@@ -31,12 +33,147 @@ export interface ModelingEdgeData extends Record<string, unknown> {
   diagramKind?: DiagramKind;
   parallelIndex?: number;
   parallelCount?: number;
+  sequenceNumber?: string;
   sourceNodeRect?: { x: number; y: number; w: number; h: number };
   targetNodeRect?: { x: number; y: number; w: number; h: number };
   onDragSequenceMessageY?: (edgeId: string, newYOffset: number) => void;
 }
 
 export type ModelingFlowEdge = Edge<ModelingEdgeData, "modeling">;
+
+interface NodeRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+const EXPLICIT_HANDLE_RE = /^(top|right|bottom|left)-[123]$/;
+
+function clampNum(v: number, min: number, max: number): number {
+  return min > max ? (min + max) / 2 : Math.max(min, Math.min(max, v));
+}
+
+function getNodeShapeKind(
+  nodeType?: string | null
+): "ellipse" | "diamond" | "rect" {
+  const nt = (nodeType ?? "").toLowerCase();
+  if (
+    nt === "use-case" ||
+    nt === "use_case" ||
+    nt === "usecase" ||
+    nt === "er-attribute" ||
+    nt === "er_attribute" ||
+    nt === "mind-topic" ||
+    nt === "mind_topic" ||
+    nt === "topic"
+  ) {
+    return "ellipse";
+  }
+  if (
+    nt === "decision" ||
+    nt === "choice" ||
+    nt === "choice-state" ||
+    nt === "choice_state" ||
+    nt === "er-relationship" ||
+    nt === "er_relationship"
+  ) {
+    return "diamond";
+  }
+  return "rect";
+}
+
+function getShapeSemiAxes(
+  rect: NodeRect,
+  nodeType?: string | null
+): { rx: number; ry: number } {
+  const nt = (nodeType ?? "").toLowerCase();
+  if (nt === "er-attribute" || nt === "er_attribute" || nt === "er-relationship" || nt === "er_relationship") {
+    return {
+      rx: Math.max(8, rect.w / 2 - 2),
+      ry: Math.max(6, rect.h / 2 - 2),
+    };
+  }
+  if (nt === "decision" || nt === "choice" || nt === "choice-state" || nt === "choice_state") {
+    return {
+      rx: Math.max(6, rect.w * 0.45),
+      ry: Math.max(6, rect.h * 0.45),
+    };
+  }
+  return {
+    rx: Math.max(8, rect.w / 2),
+    ry: Math.max(6, rect.h / 2),
+  };
+}
+
+/**
+ * 将靠近椭圆或菱形图元的直线端点精准裁剪到其解析轮廓边界上，防止斜线或平行通道在矩形角部悬空。
+ */
+function clipPointToNonRectShape(
+  otherX: number,
+  otherY: number,
+  curX: number,
+  curY: number,
+  rect: NodeRect,
+  shape: "ellipse" | "diamond",
+  nodeType?: string | null
+): { x: number; y: number } {
+  const cx = rect.x + rect.w / 2;
+  const cy = rect.y + rect.h / 2;
+  const { rx, ry } = getShapeSemiAxes(rect, nodeType);
+
+  // 若线段为纯垂直线且落在横向有效半轴内，直接解出对应轮廓 Y，保持 100% 垂直不偏斜
+  if (Math.abs(otherX - curX) < 0.75 && Math.abs(curX - cx) < rx - 0.5) {
+    const dxNorm = (curX - cx) / rx;
+    const ySpan =
+      shape === "ellipse"
+        ? ry * Math.sqrt(Math.max(0, 1 - dxNorm * dxNorm))
+        : ry * Math.max(0, 1 - Math.abs(dxNorm));
+    const signY = otherY >= cy ? 1 : -1;
+    return { x: curX, y: cy + signY * ySpan };
+  }
+
+  // 若线段为纯水平线且落在纵向有效半轴内，直接解出对应轮廓 X，保持 100% 水平不偏斜
+  if (Math.abs(otherY - curY) < 0.75 && Math.abs(curY - cy) < ry - 0.5) {
+    const dyNorm = (curY - cy) / ry;
+    const xSpan =
+      shape === "ellipse"
+        ? rx * Math.sqrt(Math.max(0, 1 - dyNorm * dyNorm))
+        : rx * Math.max(0, 1 - Math.abs(dyNorm));
+    const signX = otherX >= cx ? 1 : -1;
+    return { x: cx + signX * xSpan, y: curY };
+  }
+
+  // 斜向连线：从另一端点向节点中心发射射线，求与椭圆或菱形四边的精确交点
+  const dx = otherX - cx;
+  const dy = otherY - cy;
+  if (Math.hypot(dx, dy) < 1e-3) {
+    return { x: curX, y: curY };
+  }
+  const t =
+    shape === "ellipse"
+      ? 1 / Math.sqrt((dx * dx) / (rx * rx) + (dy * dy) / (ry * ry))
+      : 1 / (Math.abs(dx) / rx + Math.abs(dy) / ry);
+
+  if (!Number.isFinite(t) || t >= 1) {
+    return { x: otherX, y: otherY };
+  }
+  return { x: cx + t * dx, y: cy + t * dy };
+}
+
+function positionToOutwardVector(pos: Position): { x: number; y: number } {
+  switch (pos) {
+    case Position.Right:
+      return { x: 1, y: 0 };
+    case Position.Left:
+      return { x: -1, y: 0 };
+    case Position.Bottom:
+      return { x: 0, y: 1 };
+    case Position.Top:
+    default:
+      return { x: 0, y: -1 };
+  }
+}
 
 function isDashedRelation(kind: RelationKind): boolean {
   return (
@@ -106,6 +243,7 @@ function resolveMarkers(
     case "return-message":
     case "async-message":
     case "control-flow":
+    case "data-flow":
     case "derive":
     case "satisfy":
     case "verify":
@@ -113,7 +251,6 @@ function resolveMarkers(
       return { markerEnd: "url(#mk-arrow)" };
     case "sync-message":
     case "transition":
-    case "data-flow":
       return { markerEnd: "url(#mk-filled-arrow)" };
     case "note-link":
     case "er-link":
@@ -309,11 +446,17 @@ export function ModelingEdge({
   targetY,
   sourcePosition,
   targetPosition,
+  sourceHandleId,
+  targetHandleId,
   data,
   selected,
 }: EdgeProps<ModelingFlowEdge>) {
   const { getZoom } = useReactFlow();
   const [dragPreviewY, setDragPreviewY] = useState<number | null>(null);
+
+  // 实时订阅源/目标内部节点坐标与实测尺寸，确保拖拽节点时线条与裁剪 0 误差跟随
+  const internalSource = useInternalNode<ModelingFlowNode>(source);
+  const internalTarget = useInternalNode<ModelingFlowNode>(target);
 
   const presentation = data?.presentation;
   const relation = data?.relation ?? null;
@@ -322,8 +465,32 @@ export function ModelingEdge({
   const isStraight = presentation?.style === "straight";
   const isSelfLoop = source === target;
 
-  const sourceNodeRect = data?.sourceNodeRect;
-  const targetNodeRect = data?.targetNodeRect;
+  const resolveLiveRect = (
+    internalNode: typeof internalSource,
+    fallback?: NodeRect
+  ): NodeRect | undefined => {
+    if (!internalNode) return fallback;
+    const absPos = internalNode.internals.positionAbsolute;
+    const x = Number.isFinite(absPos.x) ? absPos.x : (fallback?.x ?? 0);
+    const y = Number.isFinite(absPos.y) ? absPos.y : (fallback?.y ?? 0);
+    const w =
+      internalNode.measured?.width ??
+      internalNode.width ??
+      fallback?.w ??
+      140;
+    const h =
+      internalNode.measured?.height ??
+      internalNode.height ??
+      fallback?.h ??
+      60;
+    return { x, y, w, h };
+  };
+
+  const sourceNodeRect = resolveLiveRect(internalSource, data?.sourceNodeRect);
+  const targetNodeRect = resolveLiveRect(internalTarget, data?.targetNodeRect);
+  const sourceNodeType = internalSource?.data?.presentation?.node_type ?? null;
+  const targetNodeType = internalTarget?.data?.presentation?.node_type ?? null;
+
   const isSequenceHorizontal =
     diagramKind === "sequence" &&
     Boolean(sourceNodeRect) &&
@@ -336,6 +503,8 @@ export function ModelingEdge({
   let srcTagY: number;
   let tgtTagX: number;
   let tgtTagY: number;
+  let srcTangent = { x: 1, y: 0 };
+  let tgtTangent = { x: -1, y: 0 };
   let seqMinY = 46;
   let seqEffectiveY = sourceY;
   let seqPreviewBounds: { minX: number; maxX: number } | null = null;
@@ -365,6 +534,8 @@ export function ModelingEdge({
       srcTagY = msgY - 10;
       tgtTagX = srcCenterX + 28;
       tgtTagY = msgY + 38;
+      srcTangent = { x: 1, y: 0 };
+      tgtTangent = { x: -1, y: 0 };
       seqPreviewBounds = { minX: srcCenterX - 8, maxX: srcCenterX + 72 };
     } else if (isCreateMsg) {
       const goingRight = tgtCenterX >= srcCenterX;
@@ -381,6 +552,8 @@ export function ModelingEdge({
       srcTagY = createY - 10;
       tgtTagX = tgtXEdge - (tgtXEdge - startX) * 0.14;
       tgtTagY = createY - 10;
+      srcTangent = { x: goingRight ? 1 : -1, y: 0 };
+      tgtTangent = { x: goingRight ? 1 : -1, y: 0 };
       seqPreviewBounds = {
         minX: Math.min(startX, tgtXEdge) - 12,
         maxX: Math.max(startX, tgtXEdge) + 12,
@@ -396,6 +569,8 @@ export function ModelingEdge({
       srcTagY = msgY - 10;
       tgtTagX = endX - (endX - startX) * 0.14;
       tgtTagY = msgY - 10;
+      srcTangent = { x: goingRight ? 1 : -1, y: 0 };
+      tgtTangent = { x: goingRight ? 1 : -1, y: 0 };
       seqPreviewBounds = {
         minX: Math.min(startX, endX) - 12,
         maxX: Math.max(startX, endX) + 12,
@@ -417,30 +592,256 @@ export function ModelingEdge({
     srcTagY = loop.srcTagY;
     tgtTagX = loop.tgtTagX;
     tgtTagY = loop.tgtTagY;
+    srcTangent = positionToOutwardVector(sourcePosition);
+    const tgtOut = positionToOutwardVector(targetPosition);
+    tgtTangent = { x: -tgtOut.x, y: -tgtOut.y };
   } else {
-    // 非时序图平行多边自动法向避让，避免往返双线及标签相互重叠
+    const srcHandleStr = (sourceHandleId ?? presentation?.source_handle ?? "").trim();
+    const tgtHandleStr = (targetHandleId ?? presentation?.target_handle ?? "").trim();
+    const hasExplicitSource = EXPLICIT_HANDLE_RE.test(srcHandleStr);
+    const hasExplicitTarget = EXPLICIT_HANDLE_RE.test(tgtHandleStr);
+    const parallelCount = data?.parallelCount ?? 1;
+    const parallelIndex = data?.parallelIndex ?? 0;
+
     let effSourceX = sourceX;
     let effSourceY = sourceY;
     let effTargetX = targetX;
     let effTargetY = targetY;
+    let effSourcePos = sourcePosition;
+    let effTargetPos = targetPosition;
+    let routeAsStraight = isStraight;
 
-    const parallelCount = data?.parallelCount ?? 1;
-    if (diagramKind !== "sequence" && parallelCount > 1) {
-      const canonicalFlip = source <= target ? 1 : -1;
-      const dx = (targetX - sourceX) * canonicalFlip;
-      const dy = (targetY - sourceY) * canonicalFlip;
-      const len = Math.hypot(dx, dy) || 1;
-      const nx = -dy / len;
-      const ny = dx / len;
-      const offset =
-        ((data?.parallelIndex ?? 0) - (parallelCount - 1) / 2) * 26;
-      effSourceX += nx * offset;
-      effSourceY += ny * offset;
-      effTargetX += nx * offset;
-      effTargetY += ny * offset;
+    if (
+      diagramKind !== "sequence" &&
+      parallelCount > 1 &&
+      !hasExplicitSource &&
+      !hasExplicitTarget &&
+      sourceNodeRect &&
+      targetNodeRect
+    ) {
+      // A. 平行多边且无明确槽位 Handle：分配安全重叠通道，绝不把端点推到图元外框之外
+      const src = sourceNodeRect;
+      const tgt = targetNodeRect;
+      const scx = src.x + src.w / 2;
+      const scy = src.y + src.h / 2;
+      const tcx = tgt.x + tgt.w / 2;
+      const tcy = tgt.y + tgt.h / 2;
+      const idxOffset = parallelIndex - (parallelCount - 1) / 2;
+
+      if (Math.abs(tcy - scy) >= Math.abs(tcx - scx)) {
+        const srcAbove = scy <= tcy;
+        effSourceY = srcAbove ? src.y + src.h : src.y;
+        effTargetY = srcAbove ? tgt.y : tgt.y + tgt.h;
+        effSourcePos = srcAbove ? Position.Bottom : Position.Top;
+        effTargetPos = srcAbove ? Position.Top : Position.Bottom;
+
+        const overlapL = Math.max(src.x + 16, tgt.x + 16);
+        const overlapR = Math.min(src.x + src.w - 16, tgt.x + tgt.w - 16);
+        if (overlapR - overlapL >= 20) {
+          const midX = (overlapL + overlapR) / 2;
+          const step = Math.min(26, (overlapR - overlapL) / parallelCount);
+          const laneX = clampNum(midX + idxOffset * step, overlapL, overlapR);
+          effSourceX = laneX;
+          effTargetX = laneX;
+          routeAsStraight = true;
+        } else {
+          const srcMin = Math.min(src.x + 14, scx);
+          const srcMax = Math.max(src.x + src.w - 14, scx);
+          const srcStep = Math.min(22, Math.max(0, srcMax - srcMin) / parallelCount);
+          effSourceX = clampNum(scx + idxOffset * srcStep, srcMin, srcMax);
+
+          const tgtMin = Math.min(tgt.x + 14, tcx);
+          const tgtMax = Math.max(tgt.x + tgt.w - 14, tcx);
+          const tgtStep = Math.min(22, Math.max(0, tgtMax - tgtMin) / parallelCount);
+          effTargetX = clampNum(tcx + idxOffset * tgtStep, tgtMin, tgtMax);
+          routeAsStraight = false;
+        }
+      } else {
+        const srcLeft = scx <= tcx;
+        effSourceX = srcLeft ? src.x + src.w : src.x;
+        effTargetX = srcLeft ? tgt.x : tgt.x + tgt.w;
+        effSourcePos = srcLeft ? Position.Right : Position.Left;
+        effTargetPos = srcLeft ? Position.Left : Position.Right;
+
+        const overlapT = Math.max(src.y + 12, tgt.y + 12);
+        const overlapB = Math.min(src.y + src.h - 12, tgt.y + tgt.h - 12);
+        if (overlapB - overlapT >= 20) {
+          const midY = (overlapT + overlapB) / 2;
+          const step = Math.min(26, (overlapB - overlapT) / parallelCount);
+          const laneY = clampNum(midY + idxOffset * step, overlapT, overlapB);
+          effSourceY = laneY;
+          effTargetY = laneY;
+          routeAsStraight = true;
+        } else {
+          const srcMin = Math.min(src.y + 12, scy);
+          const srcMax = Math.max(src.y + src.h - 12, scy);
+          const srcStep = Math.min(22, Math.max(0, srcMax - srcMin) / parallelCount);
+          effSourceY = clampNum(scy + idxOffset * srcStep, srcMin, srcMax);
+
+          const tgtMin = Math.min(tgt.y + 12, tcy);
+          const tgtMax = Math.max(tgt.y + tgt.h - 12, tcy);
+          const tgtStep = Math.min(22, Math.max(0, tgtMax - tgtMin) / parallelCount);
+          effTargetY = clampNum(tcy + idxOffset * tgtStep, tgtMin, tgtMax);
+          routeAsStraight = false;
+        }
+      }
+    } else if (sourceNodeRect && targetNodeRect) {
+      // B. 单边或已明确指定 Handle：绝不偏移明确 Handle；仅对未具体绑定端择优朝向与自动拉直微差
+      const src = sourceNodeRect;
+      const tgt = targetNodeRect;
+      const scx = src.x + src.w / 2;
+      const scy = src.y + src.h / 2;
+      const tcx = tgt.x + tgt.w / 2;
+      const tcy = tgt.y + tgt.h / 2;
+
+      if (!hasExplicitSource && !hasExplicitTarget) {
+        if (Math.abs(tcy - scy) >= Math.abs(tcx - scx)) {
+          const srcAbove = scy <= tcy;
+          effSourceX = scx;
+          effSourceY = srcAbove ? src.y + src.h : src.y;
+          effSourcePos = srcAbove ? Position.Bottom : Position.Top;
+          effTargetX = tcx;
+          effTargetY = srcAbove ? tgt.y : tgt.y + tgt.h;
+          effTargetPos = srcAbove ? Position.Top : Position.Bottom;
+        } else {
+          const srcLeft = scx <= tcx;
+          effSourceX = srcLeft ? src.x + src.w : src.x;
+          effSourceY = scy;
+          effSourcePos = srcLeft ? Position.Right : Position.Left;
+          effTargetX = srcLeft ? tgt.x : tgt.x + tgt.w;
+          effTargetY = tcy;
+          effTargetPos = srcLeft ? Position.Left : Position.Right;
+        }
+      } else if (!hasExplicitSource && hasExplicitTarget) {
+        const dx = effTargetX - scx;
+        const dy = effTargetY - scy;
+        if (Math.abs(dy) >= Math.abs(dx)) {
+          effSourceX = scx;
+          effSourceY = dy >= 0 ? src.y + src.h : src.y;
+          effSourcePos = dy >= 0 ? Position.Bottom : Position.Top;
+        } else {
+          effSourceX = dx >= 0 ? src.x + src.w : src.x;
+          effSourceY = scy;
+          effSourcePos = dx >= 0 ? Position.Right : Position.Left;
+        }
+      } else if (hasExplicitSource && !hasExplicitTarget) {
+        const dx = tcx - effSourceX;
+        const dy = tcy - effSourceY;
+        if (Math.abs(dy) >= Math.abs(dx)) {
+          effTargetX = tcx;
+          effTargetY = dy >= 0 ? tgt.y : tgt.y + tgt.h;
+          effTargetPos = dy >= 0 ? Position.Top : Position.Bottom;
+        } else {
+          effTargetX = dx >= 0 ? tgt.x : tgt.x + tgt.w;
+          effTargetY = tcy;
+          effTargetPos = dx >= 0 ? Position.Left : Position.Right;
+        }
+      }
+
+      // 直线微差自动拉直对齐（明确指定的 Handle 保持原地不动）
+      if (routeAsStraight) {
+        if (
+          Math.abs(effSourceX - effTargetX) <= 26 &&
+          Math.abs(tcy - scy) >= Math.abs(tcx - scx) * 0.5
+        ) {
+          if (!hasExplicitSource && !hasExplicitTarget) {
+            const midX = (effSourceX + effTargetX) / 2;
+            if (
+              midX >= src.x + 8 &&
+              midX <= src.x + src.w - 8 &&
+              midX >= tgt.x + 8 &&
+              midX <= tgt.x + tgt.w - 8
+            ) {
+              effSourceX = midX;
+              effTargetX = midX;
+            }
+          } else if (
+            hasExplicitSource &&
+            !hasExplicitTarget &&
+            effSourceX >= tgt.x + 8 &&
+            effSourceX <= tgt.x + tgt.w - 8
+          ) {
+            effTargetX = effSourceX;
+          } else if (
+            !hasExplicitSource &&
+            hasExplicitTarget &&
+            effTargetX >= src.x + 8 &&
+            effTargetX <= src.x + src.w - 8
+          ) {
+            effSourceX = effTargetX;
+          }
+        } else if (
+          Math.abs(effSourceY - effTargetY) <= 20 &&
+          Math.abs(tcx - scx) >= Math.abs(tcy - scy) * 0.5
+        ) {
+          if (!hasExplicitSource && !hasExplicitTarget) {
+            const midY = (effSourceY + effTargetY) / 2;
+            if (
+              midY >= src.y + 6 &&
+              midY <= src.y + src.h - 6 &&
+              midY >= tgt.y + 6 &&
+              midY <= tgt.y + tgt.h - 6
+            ) {
+              effSourceY = midY;
+              effTargetY = midY;
+            }
+          } else if (
+            hasExplicitSource &&
+            !hasExplicitTarget &&
+            effSourceY >= tgt.y + 6 &&
+            effSourceY <= tgt.y + tgt.h - 6
+          ) {
+            effTargetY = effSourceY;
+          } else if (
+            !hasExplicitSource &&
+            hasExplicitTarget &&
+            effTargetY >= src.y + 6 &&
+            effTargetY <= src.y + src.h - 6
+          ) {
+            effSourceY = effTargetY;
+          }
+        }
+      }
     }
 
-    const [path, lx, ly] = isStraight
+    // C. 直线路由下对椭圆（use-case / er-attribute / mind-topic）与菱形（decision / choice_state / er-relationship）做轮廓解析裁剪
+    if (routeAsStraight && sourceNodeRect && targetNodeRect) {
+      const srcShape = getNodeShapeKind(sourceNodeType);
+      const tgtShape = getNodeShapeKind(targetNodeType);
+      const prevSrcX = effSourceX;
+      const prevSrcY = effSourceY;
+      const prevTgtX = effTargetX;
+      const prevTgtY = effTargetY;
+
+      if (srcShape !== "rect" && !hasExplicitSource) {
+        const clippedSrc = clipPointToNonRectShape(
+          prevTgtX,
+          prevTgtY,
+          prevSrcX,
+          prevSrcY,
+          sourceNodeRect,
+          srcShape,
+          sourceNodeType
+        );
+        effSourceX = clippedSrc.x;
+        effSourceY = clippedSrc.y;
+      }
+      if (tgtShape !== "rect" && !hasExplicitTarget) {
+        const clippedTgt = clipPointToNonRectShape(
+          effSourceX,
+          effSourceY,
+          prevTgtX,
+          prevTgtY,
+          targetNodeRect,
+          tgtShape,
+          targetNodeType
+        );
+        effTargetX = clippedTgt.x;
+        effTargetY = clippedTgt.y;
+      }
+    }
+
+    const [path, lx, ly] = routeAsStraight
       ? getStraightPath({
           sourceX: effSourceX,
           sourceY: effSourceY,
@@ -450,19 +851,37 @@ export function ModelingEdge({
       : getSmoothStepPath({
           sourceX: effSourceX,
           sourceY: effSourceY,
-          sourcePosition,
+          sourcePosition: effSourcePos,
           targetX: effTargetX,
           targetY: effTargetY,
-          targetPosition,
+          targetPosition: effTargetPos,
           borderRadius: 6,
         });
     edgePath = path;
     labelX = lx;
     labelY = ly;
-    srcTagX = effSourceX + (effTargetX - effSourceX) * 0.14;
-    srcTagY = effSourceY + (effTargetY - effSourceY) * 0.14;
-    tgtTagX = effTargetX - (effTargetX - effSourceX) * 0.14;
-    tgtTagY = effTargetY - (effTargetY - effSourceY) * 0.14;
+
+    const segDx = effTargetX - effSourceX;
+    const segDy = effTargetY - effSourceY;
+    const segLen = Math.hypot(segDx, segDy) || 1;
+    if (routeAsStraight) {
+      srcTangent = { x: segDx / segLen, y: segDy / segLen };
+      tgtTangent = { x: segDx / segLen, y: segDy / segLen };
+      const tagDist = Math.min(28, Math.max(16, segLen * 0.16));
+      srcTagX = effSourceX + srcTangent.x * tagDist;
+      srcTagY = effSourceY + srcTangent.y * tagDist;
+      tgtTagX = effTargetX - tgtTangent.x * tagDist;
+      tgtTagY = effTargetY - tgtTangent.y * tagDist;
+    } else {
+      srcTangent = positionToOutwardVector(effSourcePos);
+      const tgtOut = positionToOutwardVector(effTargetPos);
+      tgtTangent = { x: -tgtOut.x, y: -tgtOut.y };
+      const tagDist = Math.min(26, Math.max(16, segLen * 0.14));
+      srcTagX = effSourceX + srcTangent.x * tagDist;
+      srcTagY = effSourceY + srcTangent.y * tagDist;
+      tgtTagX = effTargetX - tgtTangent.x * tagDist;
+      tgtTagY = effTargetY - tgtTangent.y * tagDist;
+    }
   }
 
   const handleSeqDragMouseDown = (ev: ReactMouseEvent<SVGPathElement>) => {
@@ -498,7 +917,7 @@ export function ModelingEdge({
     kind === "er-link" &&
     (relation?.stereotype ?? "").toLowerCase().includes("total");
 
-  const mainLabel = [
+  const rawMainLabel = [
     relation?.stereotype ?? "",
     presentation?.label || relation?.name || "",
     relation?.guard ? `[${relation.guard}]` : "",
@@ -506,16 +925,32 @@ export function ModelingEdge({
     .filter(Boolean)
     .join(" ");
 
-  const srcTag =
-    presentation?.source_label ||
-    [relation?.source_end.role ?? "", relation?.source_end.multiplicity ?? ""]
-      .filter(Boolean)
-      .join(" ");
-  const tgtTag =
-    presentation?.target_label ||
-    [relation?.target_end.role ?? "", relation?.target_end.multiplicity ?? ""]
-      .filter(Boolean)
-      .join(" ");
+  const seqNumber = data?.sequenceNumber?.trim();
+  const mainLabel =
+    diagramKind === "sequence" && seqNumber
+      ? rawMainLabel
+        ? rawMainLabel.startsWith(`${seqNumber}:`)
+          ? rawMainLabel
+          : `${seqNumber}: ${rawMainLabel}`
+        : `${seqNumber}:`
+      : rawMainLabel;
+
+  const srcOverride = presentation?.source_label?.trim() ?? "";
+  const srcRole = relation?.source_end.role?.trim() ?? "";
+  const srcMult = relation?.source_end.multiplicity?.trim() ?? "";
+  const srcSplitBoth = !srcOverride && Boolean(srcRole) && Boolean(srcMult);
+  const srcSingleTag = srcOverride || [srcRole, srcMult].filter(Boolean).join(" ");
+
+  const tgtOverride = presentation?.target_label?.trim() ?? "";
+  const tgtRole = relation?.target_end.role?.trim() ?? "";
+  const tgtMult = relation?.target_end.multiplicity?.trim() ?? "";
+  const tgtSplitBoth = !tgtOverride && Boolean(tgtRole) && Boolean(tgtMult);
+  const tgtSingleTag = tgtOverride || [tgtRole, tgtMult].filter(Boolean).join(" ");
+
+  // 端线段单位法向量（垂直于切向量），用于在同时存在 role 与 multiplicity 时分侧排布避免挤压
+  const srcNormal = { x: -srcTangent.y, y: srcTangent.x };
+  const tgtNormal = { x: -tgtTangent.y, y: tgtTangent.x };
+  const sideOffset = 13;
 
   return (
     <>
@@ -591,27 +1026,73 @@ export function ModelingEdge({
             {mainLabel}
           </div>
         )}
-        {srcTag && (
-          <div
-            className="edge-end-tag nodrag nopan"
-            style={{
-              position: "absolute",
-              transform: `translate(-50%, -50%) translate(${srcTagX}px,${srcTagY}px)`,
-            }}
-          >
-            {srcTag}
-          </div>
+        {srcSplitBoth ? (
+          <>
+            <div
+              className="edge-end-tag nodrag nopan"
+              style={{
+                position: "absolute",
+                transform: `translate(-50%, -50%) translate(${srcTagX + srcNormal.x * sideOffset}px,${srcTagY + srcNormal.y * sideOffset}px)`,
+              }}
+            >
+              {srcRole}
+            </div>
+            <div
+              className="edge-end-tag nodrag nopan"
+              style={{
+                position: "absolute",
+                transform: `translate(-50%, -50%) translate(${srcTagX - srcNormal.x * sideOffset}px,${srcTagY - srcNormal.y * sideOffset}px)`,
+              }}
+            >
+              {srcMult}
+            </div>
+          </>
+        ) : (
+          srcSingleTag && (
+            <div
+              className="edge-end-tag nodrag nopan"
+              style={{
+                position: "absolute",
+                transform: `translate(-50%, -50%) translate(${srcTagX}px,${srcTagY}px)`,
+              }}
+            >
+              {srcSingleTag}
+            </div>
+          )
         )}
-        {tgtTag && (
-          <div
-            className="edge-end-tag nodrag nopan"
-            style={{
-              position: "absolute",
-              transform: `translate(-50%, -50%) translate(${tgtTagX}px,${tgtTagY}px)`,
-            }}
-          >
-            {tgtTag}
-          </div>
+        {tgtSplitBoth ? (
+          <>
+            <div
+              className="edge-end-tag nodrag nopan"
+              style={{
+                position: "absolute",
+                transform: `translate(-50%, -50%) translate(${tgtTagX + tgtNormal.x * sideOffset}px,${tgtTagY + tgtNormal.y * sideOffset}px)`,
+              }}
+            >
+              {tgtRole}
+            </div>
+            <div
+              className="edge-end-tag nodrag nopan"
+              style={{
+                position: "absolute",
+                transform: `translate(-50%, -50%) translate(${tgtTagX - tgtNormal.x * sideOffset}px,${tgtTagY - tgtNormal.y * sideOffset}px)`,
+              }}
+            >
+              {tgtMult}
+            </div>
+          </>
+        ) : (
+          tgtSingleTag && (
+            <div
+              className="edge-end-tag nodrag nopan"
+              style={{
+                position: "absolute",
+                transform: `translate(-50%, -50%) translate(${tgtTagX}px,${tgtTagY}px)`,
+              }}
+            >
+              {tgtSingleTag}
+            </div>
+          )
         )}
       </EdgeLabelRenderer>
     </>

@@ -42,6 +42,9 @@ export type IconName =
   | "dashedEdge"
   | "genEdge"
   | "compEdge"
+  | "aggEdge"
+  | "nestEdge"
+  | "flowFinal"
   | "note"
   | "trash"
   | "package"
@@ -128,6 +131,12 @@ const ICON_PATHS: Record<IconName, string> = {
   genEdge: '<path d="M4 19L15 8"></path><path d="M12 5l7 0 0 7z"></path>',
   compEdge:
     '<path d="M4 12h16M15 8l5 4-5 4"></path><path d="M4 12l3-2.5 3 2.5-3 2.5z" fill="currentColor"></path>',
+  aggEdge:
+    '<polygon points="3,12 7,9 11,12 7,15" fill="none"></polygon><path d="M11 12h10"></path>',
+  nestEdge:
+    '<circle cx="7" cy="12" r="4"></circle><path d="M7 9v6M4 12h6M11 12h10"></path>',
+  flowFinal:
+    '<circle cx="12" cy="12" r="7"></circle><path d="M8.5 8.5l7 7M15.5 8.5l-7 7"></path>',
   note: '<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"></path><path d="M14 3v6h6"></path>',
   trash:
     '<path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14"></path>',

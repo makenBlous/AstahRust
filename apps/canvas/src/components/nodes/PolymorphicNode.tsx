@@ -3,15 +3,14 @@
  *
  * 特性：
  * - 纯净外框壳（`overflow: visible`）+ 内部 `.diagram-node-surface` 圆角裁剪容器，
- *   确保 `<NodeResizer>`、隐身/高亮锚点、`subdiag-badge` 与 `.node-suggest-bar` 绝不被切边；
- * - Astah 无常驻连接点设计：平时仅保留 4 个透明居中边锚点 + 4 个零尺寸兼容锚点，
- *   并在节点右侧悬浮 `.node-suggest-bar` 提供按住拖拽连线手柄与成员快捷 `+属`/`+方`/`+PK`；
- * - 容器节点（`combined-fragment` / `swimlane` / `system-boundary` / `text`）不渲染任何 `<Handle>`；
+ *   确保 `<NodeResizer>`、边框连接锚点与 `subdiag-badge` 绝不被切边；
+ * - Astah 原厂级边框悬停连接点：常规矩形节点渲染四边各 3 个（25%/50%/75%）精确骑线锚点，
+ *   椭圆/菱形/小圆点图元渲染四向主切点（`top-2`/`right-2`/`bottom-2`/`left-2`），
+ *   零尺寸隐身兼容锚点统一挂载 `.compat-hidden-handle`，容器图元不渲染任何 `<Handle>`；
  * - 时序图 `lifeline`：固定头框 + 中心虚线干线 + `destroyedAtOffset` 销毁符 `×` +
- *   `activations` 嵌套执行激活条 + 干线整条透明交互带 `#lifeline-stem`；
- * - ER 概念模型与逻辑/物理双体系：`er-entity`（含弱实体双边框）、`er-table-entity`/`table`
- *   （PK/非键上下双隔间）、`er-attribute`（主键下划线/多值双椭圆/派生虚线）、`er-relationship`（菱形/标识双菱形）；
- * - 完整覆盖 UML、SysML 需求、活动图/状态机、DFD（含 `dfd-anchor`）、I/O 平行四边形、波浪底文档与思维导图。
+ *   精确对齐消息线的 `activations` 嵌套执行激活条 + 干线整条透明交互带 `#lifeline-stem`；
+ * - ER 概念模型与逻辑/物理双体系、Astah Pro 原厂几何（UML 2.x 组件小图标、45° 立体部署节点、
+ *   Gane-Sarson 开口数据存储、状态行为分割线、黄金比例参与者、全透明组合片段与斜体/下划线修饰符）。
  */
 
 import { useState, type CSSProperties, type DragEvent } from "react";
@@ -222,12 +221,19 @@ const NON_CONNECTABLE_CONTAINER_KINDS = new Set([
   "text",
 ]);
 
-const CLASSIFIER_MEMBER_KINDS = new Set([
-  "class",
-  "interface",
-  "abstract-class",
-  "service",
+const FOUR_HANDLE_SHAPE_KINDS = new Set([
+  "use-case",
+  "er-attribute",
+  "mind-topic",
+  "decision",
+  "er-relationship",
+  "initial-state",
+  "final-state",
+  "dfd-anchor",
+  "port",
 ]);
+
+const BORDER_HANDLE_PERCENTS = [25, 50, 75] as const;
 
 const INVISIBLE_COMPAT_STYLE: CSSProperties = {
   opacity: 0,
@@ -237,6 +243,31 @@ const INVISIBLE_COMPAT_STYLE: CSSProperties = {
   border: "none",
   background: "transparent",
 };
+
+/** 解析成员名称开头的 `static ` / `abstract ` 修饰符并剥离前缀 */
+function parseMemberModifiers(rawName: string): {
+  displayName: string;
+  isStatic: boolean;
+  isAbstract: boolean;
+} {
+  let name = rawName.trimStart();
+  let isStatic = false;
+  let isAbstract = false;
+  let matched = true;
+  while (matched) {
+    matched = false;
+    if (/^static\s+/i.test(name)) {
+      isStatic = true;
+      name = name.replace(/^static\s+/i, "");
+      matched = true;
+    } else if (/^abstract\s+/i.test(name)) {
+      isAbstract = true;
+      name = name.replace(/^abstract\s+/i, "");
+      matched = true;
+    }
+  }
+  return { displayName: name || rawName, isStatic, isAbstract };
+}
 
 export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>) {
   const {
@@ -252,7 +283,6 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
     onDrillDown,
     onDropRequirement,
     onResizeNode,
-    onQuickAddMember,
   } = data;
 
   const erDisplayMode: ErDisplayMode = rawErDisplayMode ?? "both";
@@ -457,7 +487,16 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
       case "data-store":
         return {
           display: "flex",
+          flexDirection: "row",
           alignItems: "stretch",
+        };
+      case "combined-fragment":
+        return {
+          display: "flex",
+          flexDirection: "column",
+          position: "relative",
+          background: "transparent",
+          pointerEvents: "none",
         };
       case "final-state":
         return {
@@ -470,7 +509,7 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
     }
   })();
 
-  // 最外层壳保持 overflow: visible，防止外部把手/锚点/Suggest/角标被切边
+  // 最外层壳保持 overflow: visible，确保连接锚点、Resize 手柄与角标不被切边
   const outerBoxStyle: CSSProperties = {
     width: nodeW,
     ...(isAutoHeight ? { minHeight: nodeH } : { height: nodeH }),
@@ -484,6 +523,24 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
             kind === "text" && selected ? "var(--accent)" : "transparent",
           borderStyle: kind === "text" && selected ? "dashed" : "solid",
           boxShadow: "none",
+        }
+      : {}),
+    ...(kind === "data-store"
+      ? {
+          ...(tint === "default" ? { background: "var(--node-bg)" } : {}),
+          borderTop: `1.8px solid ${selected ? "var(--accent)" : "var(--node-border)"}`,
+          borderBottom: `1.8px solid ${selected ? "var(--accent)" : "var(--node-border)"}`,
+          borderLeft: `1.8px solid ${selected ? "var(--accent)" : "var(--node-border)"}`,
+          borderRight: "none",
+          boxShadow: "none",
+        }
+      : {}),
+    ...(kind === "combined-fragment"
+      ? {
+          background: "transparent",
+          borderColor: selected ? "var(--accent)" : "var(--border-strong)",
+          boxShadow: "none",
+          pointerEvents: "none",
         }
       : {}),
     ...(kind === "swimlane"
@@ -518,7 +575,7 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
     ...surfaceLayoutStyle,
   };
 
-  /** 渲染连接锚点：容器禁用；生命线仅保留头框居中锚点 + 整条透明干线交互带；常规节点保留 4 居中隐身锚点 + 4 兼容锚点 */
+  /** 渲染标准化边框连接点：容器禁用；生命线头框+干线；椭圆菱形4切点；常规矩形四边12锚点 */
   const renderHandles = () => {
     if (isNonConnectableContainer) {
       return null;
@@ -530,24 +587,28 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
           type="target"
           position={Position.Top}
           id="t-top"
+          className="compat-hidden-handle"
           style={INVISIBLE_COMPAT_STYLE}
         />
         <Handle
           type="target"
           position={Position.Left}
           id="t-left"
+          className="compat-hidden-handle"
           style={INVISIBLE_COMPAT_STYLE}
         />
         <Handle
           type="source"
           position={Position.Bottom}
           id="s-bottom"
+          className="compat-hidden-handle"
           style={INVISIBLE_COMPAT_STYLE}
         />
         <Handle
           type="source"
           position={Position.Right}
           id="s-right"
+          className="compat-hidden-handle"
           style={INVISIBLE_COMPAT_STYLE}
         />
       </>
@@ -585,8 +646,6 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
               width: 16,
               height: "calc(100% - 38px)",
               transform: "translateX(-50%)",
-              opacity: 0,
-              background: "transparent",
               border: "none",
               borderRadius: 0,
               cursor: "crosshair",
@@ -596,131 +655,45 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
       );
     }
 
-    // 普通可连接节点（含紧凑伪状态）：4 个轻量居中边锚点 + 4 个隐身兼容 Handle
+    if (FOUR_HANDLE_SHAPE_KINDS.has(kind)) {
+      return (
+        <>
+          {compatHandles}
+          <Handle type="source" position={Position.Top} id="top-2" />
+          <Handle type="source" position={Position.Right} id="right-2" />
+          <Handle type="source" position={Position.Bottom} id="bottom-2" />
+          <Handle type="source" position={Position.Left} id="left-2" />
+        </>
+      );
+    }
+
+    // 常规矩形图元：四边各 3 个精确骑在边框线上的可连接点 (25% / 50% / 75%)
+    const edgeSides: Array<{
+      prefix: string;
+      position: Position;
+      axis: "left" | "top";
+    }> = [
+      { prefix: "top", position: Position.Top, axis: "left" },
+      { prefix: "right", position: Position.Right, axis: "top" },
+      { prefix: "bottom", position: Position.Bottom, axis: "left" },
+      { prefix: "left", position: Position.Left, axis: "top" },
+    ];
+
     return (
       <>
         {compatHandles}
-        <Handle type="source" position={Position.Top} id="top-2" />
-        <Handle type="source" position={Position.Right} id="right-2" />
-        <Handle type="source" position={Position.Bottom} id="bottom-2" />
-        <Handle type="source" position={Position.Left} id="left-2" />
-      </>
-    );
-  };
-
-  /** 渲染节点右侧 Astah Suggest 悬浮快捷栏 */
-  const renderSuggestBar = () => {
-    if (isNonConnectableContainer || kind === "lifeline") {
-      return null;
-    }
-
-    const showClassifierQuickAdd =
-      Boolean(element) &&
-      (CLASSIFIER_MEMBER_KINDS.has(kind) ||
-        element?.kind === "class" ||
-        element?.kind === "interface" ||
-        element?.kind === "abstract_class" ||
-        element?.kind === "service");
-
-    const showErColumnQuickAdd =
-      Boolean(element) && isErCompartmentEntity;
-
-    return (
-      <div className="node-suggest-bar nodrag nopan">
-        <div
-          className="suggest-connect-btn nodrag nopan"
-          title="按住向外拖拽连线"
-          style={{ position: "relative" }}
-        >
-          <svg
-            width="13"
-            height="13"
-            viewBox="0 0 16 16"
-            fill="none"
-            style={{ pointerEvents: "none", display: "block" }}
-          >
-            <path
-              d="M3 13L13 3M7 3h6v6"
-              stroke="currentColor"
-              strokeWidth="1.7"
-              strokeLinecap="round"
-              strokeLinejoin="round"
+        {edgeSides.flatMap((side) =>
+          BORDER_HANDLE_PERCENTS.map((pct, idx) => (
+            <Handle
+              key={`${side.prefix}-${idx + 1}`}
+              type="source"
+              position={side.position}
+              id={`${side.prefix}-${idx + 1}`}
+              style={{ [side.axis]: `${pct}%` }}
             />
-          </svg>
-          <Handle
-            type="source"
-            position={Position.Right}
-            id="suggest-right"
-            className="suggest-connect-handle nodrag"
-            style={{
-              position: "absolute",
-              inset: 0,
-              width: "100%",
-              height: "100%",
-              transform: "none",
-              borderRadius: "inherit",
-              opacity: 0,
-              border: "none",
-              background: "transparent",
-              cursor: "crosshair",
-            }}
-          />
-        </div>
-
-        {showClassifierQuickAdd && element && (
-          <>
-            <button
-              type="button"
-              className="suggest-action-btn nodrag nopan"
-              title="快速新增属性"
-              onClick={(ev) => {
-                ev.stopPropagation();
-                onQuickAddMember?.(element.id, "attribute");
-              }}
-            >
-              +属
-            </button>
-            <button
-              type="button"
-              className="suggest-action-btn nodrag nopan"
-              title="快速新增方法"
-              onClick={(ev) => {
-                ev.stopPropagation();
-                onQuickAddMember?.(element.id, "operation");
-              }}
-            >
-              +方
-            </button>
-          </>
+          ))
         )}
-
-        {showErColumnQuickAdd && element && (
-          <>
-            <button
-              type="button"
-              className="suggest-action-btn nodrag nopan"
-              title="快速新增主键列 (PK)"
-              onClick={(ev) => {
-                ev.stopPropagation();
-                onQuickAddMember?.(element.id, "pk_column");
-              }}
-            >
-              +PK
-            </button>
-            <button
-              type="button"
-              className="suggest-action-btn nodrag nopan"
-              title="快速新增普通属性列"
-              onClick={(ev) => {
-                ev.stopPropagation();
-                onQuickAddMember?.(element.id, "column");
-              }}
-            >
-              +属
-            </button>
-          </>
-        )}
-      </div>
+      </>
     );
   };
 
@@ -815,7 +788,17 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
       return null;
     }
     if (kind === "final-state") {
-      return <div className="state-final-inner" />;
+      return (
+        <div
+          className="state-final-inner"
+          style={{
+            width: "66%",
+            height: "66%",
+            borderRadius: "50%",
+            background: selected ? "var(--accent)" : "var(--text-primary)",
+          }}
+        />
+      );
     }
     if (kind === "port") {
       const portLabel = element?.name ?? presentation.custom_title ?? "";
@@ -862,7 +845,7 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
             preserveAspectRatio="none"
           >
             <polygon
-              points="20,2 38,20 20,38 2,20"
+              points="20,1 39,20 20,39 1,20"
               fill="var(--node-bg)"
               stroke={selected ? "var(--accent)" : "var(--node-border)"}
               strokeWidth="1.8"
@@ -959,8 +942,8 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
       const h = Math.max(24, nodeH);
       const cx = w / 2;
       const cy = h / 2;
-      const rx = Math.max(8, w / 2 - 2);
-      const ry = Math.max(6, h / 2 - 2);
+      const rx = Math.max(8, w / 2 - 1);
+      const ry = Math.max(6, h / 2 - 1);
       const strokeColor = selected ? "var(--accent)" : "var(--node-border)";
 
       return (
@@ -1064,7 +1047,7 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
             }}
           >
             <polygon
-              points={`${cx},2 ${w - 2},${cy} ${cx},${h - 2} 2,${cy}`}
+              points={`${cx},1 ${w - 1},${cy} ${cx},${h - 1} 1,${cy}`}
               fill="var(--node-bg)"
               stroke={strokeColor}
               strokeWidth="1.5"
@@ -1256,15 +1239,15 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
             position: "relative",
           }}
         >
-          {/* 右上角经典 UML 双突矩形组件图标 */}
+          {/* UML 2.x 标准右上角 16×16 小组件图标（左侧两耳块填充底色遮断主体左竖线） */}
           <svg
-            width="18"
+            width="16"
             height="16"
-            viewBox="0 0 18 16"
+            viewBox="0 0 16 16"
             style={{
               position: "absolute",
               top: 6,
-              right: 7,
+              right: 6,
               color: "var(--text-secondary)",
               pointerEvents: "none",
             }}
@@ -1272,27 +1255,26 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
             <rect
               x="4"
               y="1"
-              width="13"
+              width="11"
               height="14"
-              rx="1"
               fill="var(--node-bg)"
               stroke="currentColor"
               strokeWidth="1.2"
             />
             <rect
               x="1"
-              y="3.5"
+              y="4"
               width="6"
-              height="3.2"
+              height="3"
               fill="var(--node-bg)"
               stroke="currentColor"
               strokeWidth="1.2"
             />
             <rect
               x="1"
-              y="9.3"
+              y="9"
               width="6"
-              height="3.2"
+              height="3"
               fill="var(--node-bg)"
               stroke="currentColor"
               strokeWidth="1.2"
@@ -1305,7 +1287,7 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
               flexDirection: "column",
               alignItems: "center",
               justifyContent: "center",
-              padding: "10px 26px 10px 14px",
+              padding: "10px 26px 10px 12px",
               textAlign: "center",
             }}
           >
@@ -1318,48 +1300,71 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
     if (kind === "node") {
       const title = element?.name ?? presentation.custom_title ?? "Node";
       const stereo = element?.stereotypes[0] || "«device»";
+      const w = Math.max(80, nodeW);
+      const h = Math.max(44, nodeH);
+      const d = 5;
+      const strokeColor = selected ? "var(--accent)" : "var(--node-border)";
       return (
         <div
           style={{
             width: "100%",
             height: "100%",
             position: "relative",
-            display: "flex",
-            flexDirection: "column",
-            alignItems: "center",
-            justifyContent: "center",
-            padding: "12px 14px 8px 10px",
-            textAlign: "center",
-            background: "var(--node-bg)",
-            border: `1px solid ${selected ? "var(--accent)" : "var(--node-border)"}`,
           }}
         >
-          {/* 3D 立方体顶部与右侧斜棱边框 */}
+          {/* 右上 45° 斜二测 3D 立方体立体外框（5px 顶面 + 5px 侧面） */}
           <svg
+            viewBox={`0 0 ${w} ${h}`}
             style={{
               position: "absolute",
               inset: 0,
               width: "100%",
               height: "100%",
-              overflow: "visible",
               pointerEvents: "none",
             }}
           >
             <polygon
-              points={`0,0 8,-8 ${nodeW + 8},-8 ${nodeW},0`}
+              points={`0.8,${d + 0.5} ${d + 0.8},0.8 ${w - 0.8},0.8 ${w - d - 0.8},${d + 0.5}`}
               fill="var(--node-header)"
-              stroke={selected ? "var(--accent)" : "var(--node-border)"}
-              strokeWidth="1.1"
+              stroke={strokeColor}
+              strokeWidth="1.2"
+              strokeLinejoin="round"
             />
             <polygon
-              points={`${nodeW},0 ${nodeW + 8},-8 ${nodeW + 8},${nodeH - 8} ${nodeW},${nodeH}`}
+              points={`${w - d - 0.8},${d + 0.5} ${w - 0.8},0.8 ${w - 0.8},${h - d - 0.8} ${w - d - 0.8},${h - 0.8}`}
               fill="var(--bg-panel-alt)"
-              stroke={selected ? "var(--accent)" : "var(--node-border)"}
-              strokeWidth="1.1"
+              stroke={strokeColor}
+              strokeWidth="1.2"
+              strokeLinejoin="round"
+            />
+            <rect
+              x={0.8}
+              y={d + 0.5}
+              width={w - d - 1.6}
+              height={h - d - 1.3}
+              fill="var(--node-bg)"
+              stroke={strokeColor}
+              strokeWidth="1.2"
             />
           </svg>
-          <div className="uml-stereotype">{stereo}</div>
-          <div className="uml-name">{title}</div>
+          <div
+            style={{
+              position: "absolute",
+              top: d,
+              left: 0,
+              right: d,
+              bottom: 0,
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              justifyContent: "center",
+              padding: "6px 10px",
+              textAlign: "center",
+            }}
+          >
+            <div className="uml-stereotype">{stereo}</div>
+            <div className="uml-name">{title}</div>
+          </div>
         </div>
       );
     }
@@ -1678,11 +1683,28 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
       if (sb?.entry) lines.push(`entry / ${sb.entry}`);
       if (sb?.do_activity) lines.push(`do / ${sb.do_activity}`);
       if (sb?.exit) lines.push(`exit / ${sb.exit}`);
+      const showBehaviors =
+        presentation.view.show_attributes !== false && lines.length > 0;
       return (
         <>
-          <div className="state-header">{title}</div>
-          {presentation.view.show_attributes && lines.length > 0 && (
-            <div className="state-behaviors">
+          <div
+            className="state-header"
+            style={
+              showBehaviors
+                ? { borderBottom: "1px solid var(--node-border)" }
+                : {
+                    borderBottom: "none",
+                    flex: 1,
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }
+            }
+          >
+            {title}
+          </div>
+          {showBehaviors && (
+            <div className="state-behaviors" style={{ textAlign: "left" }}>
               {lines.map((line, i) => (
                 <div key={i}>{line}</div>
               ))}
@@ -1694,9 +1716,14 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
     if (kind === "process") {
       return (
         <>
-          <div className="dfd-proc-id">
-            <span>{element?.code || "P?"}</span>
-            <span>DFD</span>
+          <div
+            className="dfd-proc-id"
+            style={{
+              justifyContent: "center",
+              borderBottom: "1px solid var(--node-border)",
+            }}
+          >
+            <span>{element?.code || "P0"}</span>
           </div>
           <div className="dfd-proc-body">
             {element?.name ?? presentation.custom_title ?? "加工"}
@@ -1719,7 +1746,15 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
     if (kind === "data-store") {
       return (
         <>
-          <div className="dfd-store-id">{element?.code || "D?"}</div>
+          <div
+            className="dfd-store-id"
+            style={{
+              borderRight: `1.5px solid ${selected ? "var(--accent)" : "var(--node-border)"}`,
+              flexShrink: 0,
+            }}
+          >
+            {element?.code || "D?"}
+          </div>
           <div className="dfd-store-name">
             {element?.name ?? presentation.custom_title ?? "数据存储"}
           </div>
@@ -1742,15 +1777,41 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
     if (kind === "actor") {
       return (
         <>
+          {/* Astah 黄金比例小人：头直径 1/3 高度，双臂位于 45% 高度、展宽 2/3，双腿从 2/3 高度分叉 */}
           <svg
             className="svg-icon"
-            style={{ width: 38, height: 48, color: "var(--text-primary)" }}
-            viewBox="0 0 40 50"
+            style={{
+              width: 36,
+              height: 48,
+              color: "var(--text-primary)",
+              flexShrink: 0,
+            }}
+            viewBox="0 0 36 48"
           >
-            <circle cx="20" cy="10" r="6" />
-            <path d="M20 16v15M8 22h24M20 31l-9 14M20 31l9 14" />
+            <circle
+              cx="18"
+              cy="9"
+              r="7.5"
+              fill="var(--node-bg)"
+              stroke="currentColor"
+              strokeWidth="1.6"
+            />
+            <path
+              d="M18 16.5V31.5M3 21.75H33M18 31.5L6 46.5M18 31.5L30 46.5"
+              stroke="currentColor"
+              strokeWidth="1.6"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
           </svg>
-          <div style={{ fontSize: 11.5, fontWeight: 500 }}>
+          <div
+            style={{
+              fontSize: 11.5,
+              fontWeight: 500,
+              textAlign: "center",
+              color: "var(--text-primary)",
+            }}
+          >
             {element?.name ?? presentation.custom_title ?? "参与者"}
           </div>
         </>
@@ -1847,6 +1908,7 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
                 top: slice.topOffset,
                 width: 10,
                 height: slice.height,
+                transform: "none",
                 background: "var(--node-bg)",
                 border: "1.3px solid var(--node-border)",
                 borderRadius: 1,
@@ -1891,7 +1953,7 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
     if (kind === "combined-fragment") {
       return (
         <>
-          <div>
+          <div style={{ pointerEvents: "auto", alignSelf: "flex-start" }}>
             <span className="fragment-pentagon">
               {presentation.custom_title ?? element?.name ?? "alt"}
             </span>
@@ -1900,7 +1962,9 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
             </span>
           </div>
           {presentation.custom_else && (
-            <div className="fragment-divider">{presentation.custom_else}</div>
+            <div className="fragment-divider" style={{ pointerEvents: "none" }}>
+              {presentation.custom_else}
+            </div>
           )}
         </>
       );
@@ -1908,6 +1972,13 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
 
     // 默认 UML Class / Interface / AbstractClass / Service / ValueObject / Enum / ER Domain
     const title = element?.name ?? presentation.custom_title ?? "Class";
+    const isAbstract =
+      kind === "abstract-class" ||
+      element?.kind === "abstract_class" ||
+      (element?.stereotypes.some(
+        (s) => s.toLowerCase().replace(/[«»\s]/g, "") === "abstract"
+      ) ??
+        false);
     const stereo =
       element?.stereotypes[0] ??
       (element?.kind === "interface"
@@ -1916,14 +1987,13 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
           ? "«service»"
           : element?.kind === "enum"
             ? "«enumeration»"
-            : element?.kind === "abstract_class"
+            : isAbstract
               ? "«abstract»"
               : element?.kind === "value_object"
                 ? "«valueObject»"
                 : element?.kind === "er_domain"
                   ? "«domain»"
                   : "");
-    const isAbstract = element?.kind === "abstract_class";
     const hidePrivate = presentation.view.hide_private;
     const attrs = element?.attributes ?? [];
     const ops = element?.operations ?? [];
@@ -1940,7 +2010,10 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
       <>
         <div className="uml-box-header">
           {stereo && <div className="uml-stereotype">{stereo}</div>}
-          <div className={`uml-name${isAbstract ? " abstract" : ""}`}>
+          <div
+            className={`uml-name${isAbstract ? " abstract" : ""}`}
+            style={isAbstract ? { fontStyle: "italic" } : undefined}
+          >
             {title}
           </div>
         </div>
@@ -1968,13 +2041,23 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
                       : "(无属性)"}
                   </div>
                 ) : (
-                  visibleAttrs.map((a, idx) => (
-                    <div key={`${a.name}-${idx}`} className="uml-member">
-                      {visibilitySymbol(a.visibility)} {a.name}: {a.data_type}
-                      {a.multiplicity ? `[${a.multiplicity}]` : ""}
-                      {a.default_value ? ` = ${a.default_value}` : ""}
-                    </div>
-                  ))
+                  visibleAttrs.map((a, idx) => {
+                    const mod = parseMemberModifiers(a.name);
+                    return (
+                      <div
+                        key={`${a.name}-${idx}`}
+                        className="uml-member"
+                        style={{
+                          textDecoration: mod.isStatic ? "underline" : undefined,
+                          fontStyle: mod.isAbstract ? "italic" : undefined,
+                        }}
+                      >
+                        {visibilitySymbol(a.visibility)} {mod.displayName}: {a.data_type}
+                        {a.multiplicity ? `[${a.multiplicity}]` : ""}
+                        {a.default_value ? ` = ${a.default_value}` : ""}
+                      </div>
+                    );
+                  })
                 )}
               </div>
             )}
@@ -1988,12 +2071,20 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
                   </div>
                 ) : (
                   visibleOps.map((op, idx) => {
+                    const mod = parseMemberModifiers(op.name);
                     const paramsStr = op.params
                       .map((p) => `${p.name}: ${p.data_type}`)
                       .join(", ");
                     return (
-                      <div key={`${op.name}-${idx}`} className="uml-member">
-                        {visibilitySymbol(op.visibility)} {op.name}({paramsStr}
+                      <div
+                        key={`${op.name}-${idx}`}
+                        className="uml-member"
+                        style={{
+                          textDecoration: mod.isStatic ? "underline" : undefined,
+                          fontStyle: mod.isAbstract ? "italic" : undefined,
+                        }}
+                      >
+                        {visibilitySymbol(op.visibility)} {mod.displayName}({paramsStr}
                         ): {op.return_type}
                       </div>
                     );
@@ -2041,13 +2132,11 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
         }}
       />
 
-      {renderHandles()}
-
       <div className="diagram-node-surface" style={surfaceStyle}>
         {renderBody()}
       </div>
 
-      {renderSuggestBar()}
+      {renderHandles()}
       {renderCoverageBadge()}
 
       {childDiagrams.length > 0 && (
