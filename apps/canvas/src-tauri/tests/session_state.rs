@@ -441,3 +441,24 @@ fn anban_real_project_opens_exports_all_22_diagrams_and_checks_java_sync() {
         drift.signature_mismatches
     );
 }
+
+#[test]
+fn with_demos_and_examples_auto_mounts_anban_first() {
+    let state = AppState::with_demos_and_examples();
+    let wb = state.bootstrap_workbench().expect("bootstrap 失败");
+    assert!(
+        wb.sessions.len() >= 4,
+        "应至少包含 1 个实战测试项目 + 3 套内置演示项目，实际: {}",
+        wb.sessions.len()
+    );
+    let first = &wb.sessions[0];
+    assert!(!first.is_demo, "首项应为磁盘实战测试项目");
+    assert_eq!(first.diagram_count, 22, "安伴实战测试项目应包含 22 张图");
+    assert_eq!(wb.active_session_id, first.session_id, "默认应优先激活首项实战测试项目");
+    assert_eq!(wb.active.project.requirements.len(), 145);
+
+    // 切换回内置演示项目依然正常隔离
+    let wb_demo = state.switch_session("order-center").expect("切换至内置演示失败");
+    assert_eq!(wb_demo.active_session_id, "order-center");
+    assert!(wb_demo.active.is_demo);
+}

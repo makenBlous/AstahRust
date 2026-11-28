@@ -160,6 +160,102 @@ impl AppState {
         }
     }
 
+    /// 初始化工作台：自动挂载工作区 `examples/` 下的真实磁盘测试项目，并附加 3 套内置演示项目。
+    ///
+    /// 若成功挂载了至少 1 个实战测试项目，默认优先激活第一个实战项目（如《安伴》），
+    /// 让用户打开软件即可在顶栏下拉框首项直接查看与切换；否则回退至 `order-center`。
+    pub fn with_demos_and_examples() -> Self {
+        let mut state_inner = AppStateInner {
+            sessions: BTreeMap::new(),
+            active_session_id: String::new(),
+            next_session_seq: 1,
+            next_order: 1,
+        };
+
+        let mut first_example_sid: Option<String> = None;
+        for path in discover_example_project_paths() {
+            let Ok(doc) = load_project(&path) else {
+                continue;
+            };
+            let norm_path = normalize_path(&path);
+            if find_session_by_path(&state_inner, &norm_path).is_some() {
+                continue;
+            }
+            let sha256 = fs::read(&norm_path)
+                .map(|bytes| compute_sha256_hex(&bytes))
+                .unwrap_or_else(|_| compute_doc_sha256(&doc));
+            let watched_meta = read_watched_meta(&norm_path, &sha256);
+
+            let base_sid = if doc.id.trim().is_empty() {
+                allocate_unique_session_id(&mut state_inner)
+            } else {
+                let candidate = format!("example-{}", doc.id.trim());
+                if state_inner.sessions.contains_key(&candidate) {
+                    allocate_unique_session_id(&mut state_inner)
+                } else {
+                    candidate
+                }
+            };
+
+            let order = state_inner.next_order;
+            state_inner.next_order += 1;
+            if first_example_sid.is_none() {
+                first_example_sid = Some(base_sid.clone());
+            }
+            state_inner.sessions.insert(
+                base_sid.clone(),
+                ProjectSession {
+                    session_id: base_sid,
+                    file_path: Some(norm_path),
+                    is_demo: false,
+                    dirty: false,
+                    project: doc,
+                    last_written_sha256: sha256,
+                    watched_meta,
+                    order,
+                },
+            );
+        }
+
+        for doc in build_demo_projects() {
+            let sid = if state_inner.sessions.contains_key(&doc.id) {
+                allocate_unique_session_id(&mut state_inner)
+            } else {
+                doc.id.clone()
+            };
+            let sha256 = compute_doc_sha256(&doc);
+            let order = state_inner.next_order;
+            state_inner.next_order += 1;
+            state_inner.sessions.insert(
+                sid.clone(),
+                ProjectSession {
+                    session_id: sid,
+                    file_path: None,
+                    is_demo: true,
+                    dirty: false,
+                    project: doc,
+                    last_written_sha256: sha256,
+                    watched_meta: None,
+                    order,
+                },
+            );
+        }
+
+        state_inner.active_session_id = first_example_sid
+            .or_else(|| {
+                if state_inner.sessions.contains_key("order-center") {
+                    Some("order-center".to_string())
+                } else {
+                    state_inner.sessions.keys().next().cloned()
+                }
+            })
+            .unwrap_or_default();
+
+        Self {
+            inner: Mutex::new(state_inner),
+        }
+    }
+
     /// 获取工作台初始化聚合快照（包含全部会话摘要与当前激活项目全量数据）。
     pub fn bootstrap_workbench(&self) -> Result<WorkbenchSnapshot, String> {
         let inner = self.lock_inner()?;
@@ -1059,6 +1155,87 @@ fn normalize_path(path: &Path) -> PathBuf {
 fn display_path(path: &Path) -> String {
     let text = path.to_string_lossy().to_string();
     text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
+}
+
+/// 探测工作区 `examples/` 目录并返回其中所有顶层或一级子目录下的实战工程 `.json` 路径（按路径有序去重）。
+fn discover_example_project_paths() -> Vec<PathBuf> {
+    let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+    candidate_dirs.push(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../..")
+            .join("examples"),
+    );
+
+    if let Ok(cwd) = std::env::current_dir() {
+        let mut cursor = Some(cwd.as_path());
+        for _ in 0..5 {
+            if let Some(dir) = cursor {
+                candidate_dirs.push(dir.join("examples"));
+                cursor = dir.parent();
+            }
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cursor = exe.parent();
+        for _ in 0..6 {
+            if let Some(dir) = cursor {
+                candidate_dirs.push(dir.join("examples"));
+                cursor = dir.parent();
+            }
+        }
+    }
+
+    let mut seen_dirs = BTreeSet::new();
+    let mut seen_files = BTreeSet::new();
+    let mut out = Vec::new();
+
+    for raw_dir in candidate_dirs {
+        if !raw_dir.is_dir() {
+            continue;
+        }
+        let norm_dir = normalize_path(&raw_dir);
+        if !seen_dirs.insert(path_compare_key(&norm_dir)) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&norm_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+            {
+                let norm_file = normalize_path(&path);
+                if seen_files.insert(path_compare_key(&norm_file)) {
+                    out.push(norm_file);
+                }
+            } else if path.is_dir() {
+                if let Ok(sub_entries) = fs::read_dir(&path) {
+                    for sub in sub_entries.flatten() {
+                        let sub_path = sub.path();
+                        if sub_path.is_file()
+                            && sub_path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+                        {
+                            let norm_file = normalize_path(&sub_path);
+                            if seen_files.insert(path_compare_key(&norm_file)) {
+                                out.push(norm_file);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    out.sort_by_key(|p| path_compare_key(p));
+    out
 }
 
 fn read_watched_meta(path: &Path, sha256: &str) -> Option<WatchedFileMeta> {

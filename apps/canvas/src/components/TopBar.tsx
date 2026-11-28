@@ -96,15 +96,21 @@ export function TopBar({
           ref={capsuleRef}
           className={`project-capsule${wsOpen ? " active" : ""}`}
           onClick={() => setWsOpen((v) => !v)}
-          title="切换或管理独立项目文件"
+          title="点击下拉切换实战测试工程 / 内置演示项目，或打开/新建本地 .json 项目"
         >
           <span className={`project-dot${activeDirty ? " dirty" : ""}`} />
+          <span style={{ fontSize: 10.5, color: "var(--text-muted)", fontWeight: 500 }}>
+            项目:
+          </span>
           <span>{activeSession ? activeSession.title : "未命名项目"}</span>
           {activeDirty && (
             <span style={{ color: "var(--status-warn)", fontSize: 10 }}>*</span>
           )}
-          <span style={{ fontSize: 10, color: "var(--text-muted)" }}>▾</span>
-          <span className="ws-mini-tag">项目 · {sessions.length}</span>
+          {activeSession && !activeSession.is_demo && (
+            <span className="ws-mini-tag real">实战</span>
+          )}
+          <span style={{ fontSize: 11, color: "var(--text-secondary)" }}>▾</span>
+          <span className="ws-mini-tag">切换 ({sessions.length})</span>
         </button>
 
         {activeSession?.file_path && (
@@ -199,81 +205,104 @@ export function TopBar({
           }}
         >
           <div className="ws-pop-title">
-            独立项目会话切换（每个项目独立磁盘文件与事务日志）
+            项目切换下拉菜单（实战测试工程 & 内置演示）
           </div>
-          <div style={{ maxHeight: 260, overflowY: "auto" }}>
-            {sessions.map((s) => {
-              const isCur = s.session_id === activeSessionId;
-              return (
-                <div
-                  key={s.session_id}
-                  className={`ws-proj-card${isCur ? " active" : ""}`}
-                  onClick={() => {
-                    onSwitchSession(s.session_id);
-                    setWsOpen(false);
-                  }}
-                >
-                  <div style={{ minWidth: 0, flex: 1 }}>
-                    <div
-                      style={{
-                        fontWeight: 600,
-                        display: "flex",
-                        alignItems: "center",
-                        gap: 5,
-                      }}
-                    >
-                      <span className={`project-dot${s.dirty ? " dirty" : ""}`} />
-                      <span
-                        style={{
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
+          <div style={{ maxHeight: 320, overflowY: "auto" }}>
+            {[
+              {
+                groupTitle: "实战测试工程（本地磁盘 .json）",
+                items: sessions.filter((s) => !s.is_demo),
+              },
+              {
+                groupTitle: "内置演示项目（内存示例）",
+                items: sessions.filter((s) => s.is_demo),
+              },
+            ]
+              .filter((g) => g.items.length > 0)
+              .map((group) => (
+                <div key={group.groupTitle} style={{ marginBottom: 6 }}>
+                  <div className="ws-group-label">{group.groupTitle}</div>
+                  {group.items.map((s) => {
+                    const isCur = s.session_id === activeSessionId;
+                    return (
+                      <div
+                        key={s.session_id}
+                        className={`ws-proj-card${isCur ? " active" : ""}`}
+                        onClick={() => {
+                          onSwitchSession(s.session_id);
+                          setWsOpen(false);
                         }}
                       >
-                        {s.title}
-                      </span>
-                      {s.is_demo && <span className="ws-mini-tag">演示</span>}
-                      {isCur && <span className="ref-badge sub">当前</span>}
-                    </div>
-                    <div
-                      style={{
-                        fontSize: 10.5,
-                        color: "var(--text-secondary)",
-                        marginTop: 2,
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                      }}
-                    >
-                      {s.file_path ?? "内存会话（另存为后开启 MCP 外部文件同步）"}
-                    </div>
-                  </div>
-                  <div
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 4,
-                    }}
-                  >
-                    <span className="ref-badge">
-                      {s.diagram_count} 图 / {s.element_count} 元
-                    </span>
-                    {sessions.length > 1 && (
-                      <button
-                        className="tab-close"
-                        title="关闭此会话"
-                        onClick={(ev) => {
-                          ev.stopPropagation();
-                          onCloseSession(s.session_id);
-                        }}
-                      >
-                        <Icon name="close" size={11} />
-                      </button>
-                    )}
-                  </div>
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div
+                            style={{
+                              fontWeight: 600,
+                              display: "flex",
+                              alignItems: "center",
+                              gap: 5,
+                            }}
+                          >
+                            <span
+                              className={`project-dot${s.dirty ? " dirty" : ""}`}
+                            />
+                            <span
+                              style={{
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              {s.title}
+                            </span>
+                            <span
+                              className={`ws-mini-tag${s.is_demo ? "" : " real"}`}
+                            >
+                              {s.is_demo ? "演示" : "实战"}
+                            </span>
+                            {isCur && <span className="ref-badge sub">当前</span>}
+                          </div>
+                          <div
+                            style={{
+                              fontSize: 10.5,
+                              color: "var(--text-secondary)",
+                              marginTop: 2,
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {s.file_path ??
+                              "内存会话（另存为后开启 MCP 外部文件同步）"}
+                          </div>
+                        </div>
+                        <div
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 4,
+                          }}
+                        >
+                          <span className="ref-badge">
+                            {s.diagram_count} 图 / {s.element_count} 元
+                          </span>
+                          {sessions.length > 1 && (
+                            <button
+                              className="tab-close"
+                              title="关闭此会话"
+                              onClick={(ev) => {
+                                ev.stopPropagation();
+                                onCloseSession(s.session_id);
+                              }}
+                            >
+                              <Icon name="close" size={11} />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
-              );
-            })}
+              ))}
           </div>
           <div className="menu-sep" />
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 6 }}>

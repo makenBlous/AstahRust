@@ -250,7 +250,7 @@ fn sync_session_code_to_model(
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .manage(AppState::with_demos())
+        .manage(AppState::with_demos_and_examples())
         .setup(|app| {
             let menu = menu::build_app_menu(app.handle())?;
             app.set_menu(menu)?;

@@ -75,6 +75,29 @@ import type {
   WorkbenchSnapshot,
 } from "./types/model";
 
+function pickFeaturedDiagramIds(snapshot: SessionSnapshot): string[] {
+  const priorityKinds: DiagramKind[] = [
+    "use-case",
+    "activity",
+    "class",
+    "entity-relationship",
+    "sequence",
+    "component",
+  ];
+  const all = Object.values(snapshot.project.diagrams);
+  const picked: string[] = [];
+  for (const kind of priorityKinds) {
+    const match = all.find((d) => d.kind === kind && !picked.includes(d.id));
+    if (match) picked.push(match.id);
+    if (picked.length >= 4) break;
+  }
+  for (const d of all) {
+    if (picked.length >= 4) break;
+    if (!picked.includes(d.id)) picked.push(d.id);
+  }
+  return picked;
+}
+
 function deriveOpenTabs(
   snapshot: SessionSnapshot,
   prevTabs?: string[]
@@ -86,7 +109,13 @@ function deriveOpenTabs(
   if (!base.includes(BUILTIN_REQ_VIEW_ID)) {
     base.unshift(BUILTIN_REQ_VIEW_ID);
   }
-  for (const did of snapshot.project.open_diagram_ids) {
+  const initialSeeds =
+    snapshot.project.open_diagram_ids.length > 0
+      ? snapshot.project.open_diagram_ids
+      : !prevTabs
+        ? pickFeaturedDiagramIds(snapshot)
+        : [];
+  for (const did of initialSeeds) {
     if (validIds.has(did) && !base.includes(did)) {
       base.push(did);
     }
@@ -980,8 +1009,13 @@ export function App() {
         detail: "恢复最近一条 JournalEntry 执行前快照",
         shortcut: "Ctrl+Z",
       },
+      ...sessions.map((s) => ({
+        id: `switch_session:${s.session_id}`,
+        label: `切换项目：${s.title}`,
+        detail: `${s.is_demo ? "演示" : "实战"} · ${s.diagram_count} 图 / ${s.element_count} 元${s.file_path ? ` · ${s.file_path}` : ""}`,
+      })),
     ],
-    []
+    [sessions]
   );
 
   const handlePaletteSelect = (item: PaletteItem) => {
@@ -1028,6 +1062,12 @@ export function App() {
           break;
         case "rollback":
           void handleRollback();
+          break;
+        default:
+          if (item.targetId?.startsWith("switch_session:")) {
+            const sid = item.targetId.slice("switch_session:".length);
+            if (sid) void handleSwitchSession(sid);
+          }
           break;
       }
       return;

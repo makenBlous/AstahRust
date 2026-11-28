@@ -22,8 +22,12 @@ import type {
   ProjectDocument,
   ScaffoldPreview,
   ScaffoldSelection,
+  SemanticElement,
   SessionSnapshot,
   SessionSummary,
+  TraceabilityReport,
+  TraceabilityRow,
+  TraceElementRef,
   ValidationIssue,
   WorkbenchSnapshot,
 } from "../types/model";
@@ -53,14 +57,165 @@ export function formatRpcError(error: unknown): string {
   return String(error);
 }
 
+/** 浏览器预览模式下依据项目 JSON 计算基础四级追溯视图，确保只读预览可完整查看需求与覆盖矩阵 */
+function buildPreviewTraceability(doc: ProjectDocument): TraceabilityReport {
+  const activeClauseIds = new Set<string>();
+  let totalClauses = 0;
+  for (const src of Object.values(doc.source_documents ?? {})) {
+    for (const c of src.clauses ?? []) {
+      totalClauses += 1;
+      if (!c.ignored) activeClauseIds.add(c.id);
+    }
+  }
+
+  // 构建 element -> diagram_ids 反查表以及 requirement_id -> elements 索引
+  const diagramsByElement = new Map<string, string[]>();
+  for (const diag of Object.values(doc.diagrams ?? {})) {
+    for (const n of diag.nodes ?? []) {
+      if (!n.element_id) continue;
+      const list = diagramsByElement.get(n.element_id) ?? [];
+      if (!list.includes(diag.id)) list.push(diag.id);
+      diagramsByElement.set(n.element_id, list);
+    }
+  }
+  const elementsByReq = new Map<string, SemanticElement[]>();
+  for (const el of Object.values(doc.elements ?? {})) {
+    for (const rid of el.requirement_ids ?? []) {
+      const list = elementsByReq.get(rid) ?? [];
+      list.push(el);
+      elementsByReq.set(rid, list);
+    }
+  }
+
+  const FLOW_KINDS = new Set([
+    "use_case",
+    "action",
+    "decision",
+    "process",
+    "state",
+    "lifeline",
+    "object_node",
+  ]);
+  const MODEL_DB_KINDS = new Set([
+    "class",
+    "interface",
+    "abstract_class",
+    "service",
+    "value_object",
+    "enum",
+    "table",
+    "er_entity",
+    "component",
+    "node",
+  ]);
+
+  const mappedClauses = new Set<string>();
+  const rows: TraceabilityRow[] = [];
+  let confirmed = 0;
+  let assumption = 0;
+  let question = 0;
+  let fullLoop = 0;
+  let shallow = 0;
+  let uncovered = 0;
+  let totalAc = 0;
+  let verifiedAc = 0;
+
+  for (const req of Object.values(doc.requirements ?? {})) {
+    for (const cid of req.source_clause_ids ?? []) {
+      if (activeClauseIds.has(cid)) mappedClauses.add(cid);
+    }
+    if (req.status === "confirmed") confirmed += 1;
+    else if (req.status === "assumption") assumption += 1;
+    else question += 1;
+
+    const acs = req.acceptance_criteria ?? [];
+    totalAc += acs.length;
+    let rowAcVerified = 0;
+    for (const ac of acs) {
+      if (
+        (ac.verified_by_element_ids?.length ?? 0) > 0 ||
+        (ac.verified_by_relation_ids?.length ?? 0) > 0
+      ) {
+        verifiedAc += 1;
+        rowAcVerified += 1;
+      }
+    }
+
+    const tracedEls = elementsByReq.get(req.id) ?? [];
+    const toRef = (el: SemanticElement): TraceElementRef => ({
+      element_id: el.id,
+      name: el.name,
+      kind: el.kind,
+      diagram_ids: diagramsByElement.get(el.id) ?? [],
+    });
+    const flowRefs = tracedEls
+      .filter((el) => FLOW_KINDS.has(el.kind))
+      .map(toRef);
+    const modelDbRefs = tracedEls
+      .filter((el) => MODEL_DB_KINDS.has(el.kind))
+      .map(toRef);
+    const anyCovered = tracedEls.length > 0;
+    const isFull =
+      req.category === "functional"
+        ? flowRefs.length > 0 && modelDbRefs.length > 0
+        : anyCovered;
+    if (isFull) fullLoop += 1;
+    else if (anyCovered) shallow += 1;
+    else uncovered += 1;
+
+    rows.push({
+      requirement_id: req.id,
+      code: req.code,
+      category: req.category,
+      priority: req.priority,
+      status: req.status,
+      title: req.title,
+      flow_elements: flowRefs,
+      model_db_elements: modelDbRefs,
+      missing_ooad_members: [],
+      ac_total: acs.length,
+      ac_verified: rowAcVerified,
+      conclusion: isFull ? "full_loop" : anyCovered ? "shallow" : "uncovered",
+    });
+  }
+
+  const totalReqs = rows.length;
+  const activeCount = activeClauseIds.size;
+  return {
+    metrics: {
+      total_clauses: totalClauses,
+      active_clauses: activeCount,
+      mapped_clauses: mappedClauses.size,
+      clause_decomposition_rate: activeCount > 0 ? mappedClauses.size / activeCount : 1,
+      total_requirements: totalReqs,
+      confirmed_requirements: confirmed,
+      assumption_requirements: assumption,
+      question_requirements: question,
+      requirement_confirmation_rate: totalReqs > 0 ? confirmed / totalReqs : 1,
+      full_loop_requirements: fullLoop,
+      shallow_requirements: shallow,
+      uncovered_requirements: uncovered,
+      deep_coverage_rate: totalReqs > 0 ? fullLoop / totalReqs : 1,
+      total_acceptance_criteria: totalAc,
+      verified_acceptance_criteria: verifiedAc,
+      ac_verification_rate: totalAc > 0 ? verifiedAc / totalAc : 1,
+    },
+    rows,
+  };
+}
+
+const browserPreviewSessions = new Map<string, SessionSnapshot>();
+const browserPreviewOrder: string[] = [];
+let browserActiveSessionId = "";
+
 /** 构建纯浏览器预览时的最小安全内存兜底快照 */
-function buildBrowserPreviewFallback(): WorkbenchSnapshot {
+function buildBrowserEmptyDemoSnapshot(): SessionSnapshot {
   const emptyDoc: ProjectDocument = {
     schema_version: 2,
     id: "browser-preview",
-    name: "浏览器预览模式（未连接桌面后端）",
+    name: "浏览器预览空白示例（未连接 Tauri 写盘引擎）",
     description:
-      "当前处于纯浏览器 Vite 预览环境，请通过 `cargo tauri dev` 启动桌面端以连接完整 Rust 后端。",
+      "当前处于纯浏览器 Vite 预览环境；可直接在左上角切换查看已自动挂载的实战测试项目，或使用 `cargo tauri dev` 启动桌面端以启用完整编辑与代码治理能力。",
     next_seq: 1,
     source_documents: {},
     glossary: {},
@@ -73,52 +228,80 @@ function buildBrowserPreviewFallback(): WorkbenchSnapshot {
     active_diagram_id: null,
     journal: [],
   };
-  const session: SessionSnapshot = {
+  return {
     session_id: "browser-preview",
     file_path: null,
     is_demo: true,
     dirty: false,
     project: emptyDoc,
-    traceability: {
-      metrics: {
-        total_clauses: 0,
-        active_clauses: 0,
-        mapped_clauses: 0,
-        clause_decomposition_rate: 1,
-        total_requirements: 0,
-        confirmed_requirements: 0,
-        assumption_requirements: 0,
-        question_requirements: 0,
-        requirement_confirmation_rate: 1,
-        full_loop_requirements: 0,
-        shallow_requirements: 0,
-        uncovered_requirements: 0,
-        deep_coverage_rate: 1,
-        total_acceptance_criteria: 0,
-        verified_acceptance_criteria: 0,
-        ac_verification_rate: 1,
-      },
-      rows: [],
-    },
+    traceability: buildPreviewTraceability(emptyDoc),
     issues: [],
     external_update: false,
   };
+}
+
+function buildBrowserWorkbenchSnapshot(): WorkbenchSnapshot {
+  const summaries: SessionSummary[] = [];
+  for (const sid of browserPreviewOrder) {
+    const snap = browserPreviewSessions.get(sid);
+    if (!snap) continue;
+    summaries.push({
+      session_id: snap.session_id,
+      title: snap.project.name,
+      file_path: snap.file_path,
+      is_demo: snap.is_demo,
+      dirty: snap.dirty,
+      element_count: Object.keys(snap.project.elements ?? {}).length,
+      diagram_count: Object.keys(snap.project.diagrams ?? {}).length,
+      last_sha256: "",
+    });
+  }
+  const active =
+    browserPreviewSessions.get(browserActiveSessionId) ??
+    browserPreviewSessions.get(browserPreviewOrder[0]) ??
+    buildBrowserEmptyDemoSnapshot();
   return {
-    sessions: [
-      {
-        session_id: "browser-preview",
-        title: emptyDoc.name,
-        file_path: null,
-        is_demo: true,
-        dirty: false,
-        element_count: 0,
-        diagram_count: 0,
-        last_sha256: "",
-      },
-    ],
-    active_session_id: "browser-preview",
-    active: session,
+    sessions: summaries,
+    active_session_id: active.session_id,
+    active,
   };
+}
+
+async function initBrowserPreviewStore(): Promise<WorkbenchSnapshot> {
+  if (browserPreviewOrder.length === 0) {
+    try {
+      const resp = await fetch("/__examples/projects.json");
+      if (resp.ok) {
+        const items = (await resp.json()) as Array<{
+          filePath: string;
+          project: ProjectDocument;
+        }>;
+        for (const item of items) {
+          if (!item?.project) continue;
+          const sid = `example-${item.project.id || browserPreviewOrder.length + 1}`;
+          if (browserPreviewSessions.has(sid)) continue;
+          browserPreviewSessions.set(sid, {
+            session_id: sid,
+            file_path: item.filePath,
+            is_demo: false,
+            dirty: false,
+            project: item.project,
+            traceability: buildPreviewTraceability(item.project),
+            issues: [],
+            external_update: false,
+          });
+          browserPreviewOrder.push(sid);
+        }
+      }
+    } catch {
+      // 忽略网络不可用（如 Vitest 无服务上下文）
+    }
+    const demo = buildBrowserEmptyDemoSnapshot();
+    browserPreviewSessions.set(demo.session_id, demo);
+    browserPreviewOrder.push(demo.session_id);
+    browserActiveSessionId = browserPreviewOrder[0];
+  }
+  return buildBrowserWorkbenchSnapshot();
 }
 
 function assertTauriForMutation(actionName: string): void {
@@ -135,14 +318,15 @@ function assertTauriForMutation(actionName: string): void {
 
 export async function bootstrapWorkbench(): Promise<WorkbenchSnapshot> {
   if (!isTauriRuntime()) {
-    return buildBrowserPreviewFallback();
+    return initBrowserPreviewStore();
   }
   return invoke<WorkbenchSnapshot>("bootstrap_workbench");
 }
 
 export async function listSessions(): Promise<SessionSummary[]> {
   if (!isTauriRuntime()) {
-    return buildBrowserPreviewFallback().sessions;
+    const wb = await initBrowserPreviewStore();
+    return wb.sessions;
   }
   return invoke<SessionSummary[]>("list_sessions");
 }
@@ -150,7 +334,14 @@ export async function listSessions(): Promise<SessionSummary[]> {
 export async function switchSession(
   sessionId: string
 ): Promise<WorkbenchSnapshot> {
-  assertTauriForMutation("切换项目会话");
+  if (!isTauriRuntime()) {
+    await initBrowserPreviewStore();
+    if (!browserPreviewSessions.has(sessionId)) {
+      throw new Error(`预览会话 ${sessionId} 不存在`);
+    }
+    browserActiveSessionId = sessionId;
+    return buildBrowserWorkbenchSnapshot();
+  }
   return invoke<WorkbenchSnapshot>("switch_session", { sessionId });
 }
 
