@@ -1,11 +1,11 @@
 ---
 name: modeling
-description: 当人给出与本工具无关的 Word 需求（.docx）、Markdown 或口述描述，要求建成可在画布打开的 V2 建模项目，或要求对已有项目增删改模型、图元、布局与追溯验证时使用。也用于必须通过 astahrust mcp 读写项目、且不能手改 JSON 的场景。
+description: 当人给出与本工具无关的 Word 需求（.docx）、Markdown 或口述描述，要求建成可在画布打开的 V2 建模项目，或要求对已有项目增删改模型、图元、布局、追溯验证，以及导出纯净代码模块与双向架构把控时使用。也用于必须通过 astahrust mcp 读写项目、且不能手改 JSON 的场景。
 ---
 
-# 从需求到全链路建模（V2 总控编排）
+# 从需求到全链路建模与架构把控（V2 总控编排）
 
-本技能确立 AstahRust V2 的标准工程闭环：**① 基线收口准备闸门 ➔ ② 第 1 阶 L0 宏观边界 ➔ ③ 第 2 阶 L1 类图与时序图互证 ➔ ④ 第 3 阶 L2 状态机与物理 ER/组件 ➔ ⑤ 四重闭环终验**。
+本技能确立 AstahRust V2 的核心软件工程方法论——**「五阶双环·风险驱动软件工程流（Five-Phase Dual-Loop SE Workflow）」**：以**正向契约收敛环**将模糊业务诉求收敛为可证伪、可追溯的语义架构基线，再以**反向演进治理环**通过纯净代码投影、适应度偏离显影与人类专家读图裁决，持续锁死架构边界、消灭代码黑盒。
 
 所有项目读写必须通过 MCP 原子事务通道完成，**严禁直接修改或拼接磁盘 JSON 文件**；所有命名必须严格源自本次抽取的正文、人类原话与 `GlossaryTerm` 标准词典，严禁套用无关示例主题。
 
@@ -13,103 +13,161 @@ description: 当人给出与本工具无关的 Word 需求（.docx）、Markdown
 
 - 人类提供 `.docx` 或口头需求，要求端到端建立包含需求基线、多层级架构/设计模型与视图投影的 V2 项目（`schema_version = 2`）。
 - 人类要求在已有项目上新增、修改、重构、布局、校验、回滚或导出图表。
+- 人类要求从定稿模型导出纯净代码模块目录，或检查/反向同步代码结构变更回架构图以进行架构把控。
 - 宿主尚未配置工具时，需要启动 `astahrust mcp`（Windows 为 `astahrust.exe mcp`）以换行分隔 JSON-RPC 2.0（`2024-11-05`）通信。
 
-## 8 个 V2 核心 MCP 工具
+## 10 个 V2 核心 MCP 工具
 
-严禁幻想或调用已废弃的单步工具名。全系统仅提供以下 8 个工具：
+严禁幻想或调用已废弃的单步工具名。全系统精确提供以下 **10 个** 核心工具（所有工具均开启 `additionalProperties: false`，禁止传入未定义参数）：
 
-| 工具名 | 核心职责 | 关键参数 |
+| 工具名 | 核心职责 | 精确参数契约 |
 | :--- | :--- | :--- |
 | `extract_docx` | 解析 `.docx` 提取 Markdown、章节与带 `SRC-xx` 和词性标注的条款 | `path` |
 | `create_project` | 初始化空 `schema_version = 2` 项目 JSON（路径已存在时禁止覆盖） | `path`, `name`, `description?` |
-| `query_project` | 只读查询工程摘要、包、元素、关系、图表、源文档、词典、需求与追溯报告 | `path`, `scope`, `diagram_id?`, `kind?`, `element_id?`, `requirement_id?` |
+| `query_project` | 只读查询工程摘要、包、元素、关系、图表、源文档、词典、需求、追溯报告与架构总览 | `path`, `scope`, `diagram_id?`, `kind?`, `element_id?`, `requirement_id?` |
 | `apply_batch` | **唯一写操作事务入口**（支持 `$ref` 前向绑定、全量不变量校验与日志记录） | `path`, `summary`, `ops[]` |
 | `auto_layout` | 按图种执行确定性自动布局并原子保存，默认保护人类 `pinned` 坐标 | `path`, `diagram_id`, `preserve_pinned?` |
 | `validate_project` | 执行全量 10 类正反向静态规则校验并返回四级覆盖率漏斗指标 | `path` |
 | `rollback_journal` | 回滚指定 `journal_id`（或最近一条事务）执行前的项目快照 | `path`, `journal_id?` |
-| `export_diagram` | 将图表导出为工程矢量 SVG 或标准 Mermaid 文本 | `path`, `diagram_id`, `format` (`svg` / `mermaid`) |
+| `export_diagram` | 将图表导出为工程矢量 SVG 或标准 Mermaid 文本 | `path`, `diagram_id`, `format` (`"svg" \| "mermaid"`) |
+| `export_code` | 将定稿模型导出为纯净的代码模块目录与源码骨架（绝不生成 `pom.xml`/`build.gradle`/Spring 等构建或框架配置） | `path`, `out_dir`, `lang?` (`"java"`), `base_package?`, `package_ids?`, `include_er_entities?` |
+| `sync_code` | 审查代码与模型结构偏离（`check`）或原子反向同步结构变化至模型与架构图（`apply`） | `path`, `src_dir`, `mode?` (`"check" \| "apply"`), `lang?` (`"java"`), `base_package?`, `target_diagram_id?`, `include_er_entities?`, `auto_layout?` |
 
-> **`query_project` 支持的 9 种 `scope`**：`summary`、`packages`、`elements`、`relations`、`diagram`、`sources`、`glossary`、`requirements`、`traceability`。
+> **`query_project` 精确支持的 10 种 `scope`**：`summary`、`packages`、`elements`、`relations`、`diagram`、`sources`、`glossary`、`requirements`、`traceability`、`architecture_overview`。
+>
+> **参数边界提示**：`sync_code` **没有** `package_ids` 参数且开启了 `additionalProperties: false`；需要按包范围导出时仅可在 `export_code` 中传入 `package_ids`。
 
-## 语义模型与 15 种图表词表
+## 语义模型与 16 种图表词表
 
 全面使用真实强类型字段，**彻底废除 `"|"` 字符串拼接黑魔法与旧单步词汇限制**：
 
-- **15 种 `DiagramKind`**：`class`、`use-case`、`sequence`、`communication`、`activity`、`state-machine`、`component`、`deployment`、`composite-structure`、`requirement`、`mind-map`、`data-flow`、`entity-relationship`、`timing`、`matrix`。按正文需要按需创建，禁止无意义建满 15 种。
-- **全量 `SemanticKind`**（结构化类型，不再局限于少数简化词）：
+- **16 种 `DiagramKind`**：`class`、`use-case`、`sequence`、`communication`、`activity`、`flowchart`、`state-machine`、`component`、`deployment`、`composite-structure`、`requirement`、`mind-map`、`data-flow`、`entity-relationship`、`timing`、`matrix`。按工程风险与正文需要按需创建，禁止无意义建满 16 种。
+- **全量 `SemanticKind`**：
   - 结构与架构：`class`、`interface`、`abstract_class`、`enum`、`service`、`value_object`、`component`、`node`、`artifact`、`port`
   - 用例：`actor`、`use_case`、`system_boundary`
   - 交互与行为：`lifeline`、`combined_fragment`、`action`、`decision`、`fork_join`、`swimlane`、`initial_node`、`final_node`、`object_node`
   - 状态机：`state`、`initial_state`、`final_state`、`choice_state`
-  - 数据流与实体关系：`process`、`external_entity`、`data_store`、`table`、`er_domain`
-  - 需求与标注：`requirement`、`test_case`、`mind_topic`、`note`、`text`
-- **全量 `RelationKind`**：`association`、`aggregation`、`composition`、`generalization`、`realization`、`dependency`、`include`、`extend`、`sync-message`、`async-message`、`return-message`、`transition`、`control-flow`、`data-flow`、`er-identifying`、`er-non-identifying`、`derive`、`satisfy`、`verify`、`trace`、`note-link`。
-- **结构化成员**：类/接口/服务使用 `attributes: AttributeDef[]`（`visibility`, `name`, `data_type`, `multiplicity?`, `default_value?`）与 `operations: OperationDef[]`（`visibility`, `name`, `params`, `return_type`）；ER 表使用 `columns: ColumnDef[]`（`name`, `logical_name?`, `data_type`, `pk`, `fk`, `not_null`, `unique`, `default_value?`）。
+  - 数据流与实体关系：`process`、`external_entity`、`data_store`、`dfd_anchor`、`table`、`er_domain`、`er_entity`、`er_attribute`、`er_relationship`
+  - 需求、脑图与标注：`requirement`、`test_case`、`mind_topic`、`note`、`text`
+- **全量 `RelationKind`**：`association`、`aggregation`、`composition`、`generalization`、`realization`、`dependency`、`include`、`extend`、`sync-message`、`async-message`、`return-message`、`transition`、`control-flow`、`data-flow`、`er-identifying`、`er-non-identifying`、`er-link`、`er-many-to-many`、`er-subtype`、`derive`、`satisfy`、`verify`、`trace`、`note-link`。
+- **结构化成员**：类/接口/服务使用 `attributes: AttributeDef[]`（`visibility`, `name`, `data_type`, `multiplicity?`, `default_value?`）与 `operations: OperationDef[]`（`visibility`, `name`, `params`, `return_type`）；ER 物理/逻辑表使用 `columns: ColumnDef[]`（`name`, `logical_name?`, `data_type`, `pk`, `fk`, `not_null`, `unique`, `default_value?`）。
 
-## 五阶段总纲编排流
+## 五阶双环·风险驱动软件工程流
 
-### ① 基线收口准备闸门
+```text
+  [正向契约收敛环：需求 ──▶ 模型 ──▶ 门禁]
+  阶 1 问题空间界定（Jackson 问题框架 + DDD 统一语言 + EARS 句式）
+         │
+         ▼
+  阶 2 L0 宏观上下文与目标边界（C4 Context + Cockburn 目标分级 + DeMarco 流守恒）
+         │
+         ▼
+  阶 3 L1 战术领域结构与交互互证（Jacobson BCE 三明治 + Larman GRASP + Tell, Don't Ask）
+         │
+         ▼
+  阶 4 L2 状态不变式、数据范式与清洁架构（Harel 状态图 + Chen/IDEF1X/Codd + 六边形/ATAM）
+         │
+         ▼
+  阶 5 正交交叉证伪与可追溯性门禁（五维交叉证伪 + 四级漏斗 + 10 规则清零 + pinned 保护布局）
+         │
+         ▼
+  [反向演进治理环：代码 ──▶ 显影 ──▶ 裁决]
+  export_code（纯净模块投影） ──▶ 局部实现自治与异常暴露 ──▶ sync_code(check -> apply, agent_added=true)
+         ▲                                                                     │
+         └──── 人类专家读图裁决（补绑 requirement_ids 吸纳 vs rollback_journal 整批驳回）
+```
 
-进入建模前，先按 `plugin/requirements-engineering/SKILL.md` 完成基线入库，并执行闸门核对：
-1. 若项目已存在，先 `query_project(scope="requirements")`、`query_project(scope="sources")`、`query_project(scope="glossary")` 与 `validate_project`；
-2. 确认所有有效 `SourceClause` 均已拆解（无 `SRC-UNMAPPED-01`）；
-3. 检查 `REQ-OPEN-01`：若存在阻塞后续设计的 `assumption` 或 `question`，先请人类拍板并调用 `apply_batch` 的 `confirm_requirement` 转正为 `confirmed`（或记录明确的阶段放行说明）；
-4. 对齐 `GlossaryTerm` 词典，确认后续包名、类名、表名、属性名绝不命中 `forbidden_synonyms`（防 `GLS-DRIFT-01`）。
+### 正向契约收敛环（阶段 1 – 5）
 
-### ② 第 1 阶 L0 宏观边界（`level: "L0"`）
+#### 阶段 1 · 问题空间界定（Problem Framing）
+进入建模前，按 `plugin/requirements-engineering/SKILL.md` 完成基线入库与闸门核对：
+1. **问题框架界定**：以 Michael Jackson 问题框架区分受控物理/业务领域（Domain）、系统机器（Machine）与共享现象接口，避免把外部世界规则误建为机器内部逻辑；
+2. **统一语言与规范句式**：建立 DDD `GlossaryTerm` 标准词典（禁止后续命名命中 `forbidden_synonyms`，防 `GLS-DRIFT-01`），将原始陈述按 **EARS 句式**做 1:N 原子拆解（清零 `SRC-UNMAPPED-01`）；
+3. **歧义拍板闸门**：对既有项目先运行 `query_project(scope="requirements"|"sources"|"glossary")` 与 `validate_project`；若存在阻塞设计的 `assumption` 或 `question`（`REQ-OPEN-01`），必须先由人类拍板并调用 `confirm_requirement` 转正为 `confirmed`。
 
-建立多级包命名空间（`upsert_package`），构建系统级边界入口：
-- **用例图（`use-case`）**：创建 `actor`、`use_case`、`system_boundary` 及 `association` / `include` / `extend`，详见 `plugin/use-case-modeling/SKILL.md`；
-- **上下文数据流（`data-flow`）**：若正文描述数据流向，创建 `external_entity`、`process`、`data_store` 及 `data-flow`，保证输入/输出流平衡（防 `DFD-BAL-01`），详见 `plugin/data-flow-design/SKILL.md`；
-- 所有核心业务节点均需绑定 `requirement_ids`。
+#### 阶段 2 · L0 宏观上下文与目标边界（`level: "L0"`）
+建立多级包命名空间（`upsert_package`），刻画系统级上下文与数据边界：
+- **用例边界（`use-case`）**：融合 C4 Context 与 Alistair Cockburn 目标分级（海平面用户目标作为核心 `use_case`，拒绝把单字段 CRUD 碎裂成伪用例），通过 `actor`、`system_boundary` 及 `association` / `include` / `extend` 锁定交互契约，详见 `plugin/use-case-modeling/SKILL.md`；
+- **上下文数据守恒（`data-flow`）**：按 Tom DeMarco 结构化分析创建 `external_entity`、`process`、`data_store`、`dfd_anchor` 及 `data-flow`，严守输入/输出流平衡（防 `DFD-BAL-01`），详见 `plugin/data-flow-design/SKILL.md`；
+- 所有核心 L0 业务节点均需绑定 `requirement_ids`。
 
-### ③ 第 2 阶 L1 领域类图与时序图互证（`level: "L1"`）
+#### 阶段 3 · L1 战术领域结构与交互互证（`level: "L1"`）
+将 `ooad` 要素与功能流程落实为「结构 + 交互」双翼互证：
+- **领域类图（`class`）**：遵循 Ivar Jacobson **BCE 鲁棒性三明治**（Boundary 接入 / Control 用例编排 / Entity 领域实体隔离）与 Craig Larman **GRASP 九大职责分配原则**（信息专家、创建者、低耦合、高内聚、多态、纯虚构、受保护变化），践行 **Tell, Don't Ask**（让数据所有者承担行为而非沦为贫血模型）。将 `ooad` 落地为 `class`、`interface`、`abstract_class`、`enum`、`service`、`value_object`，接口必须有 `realization` 实现类（防 `UML-INT-02`），详见 `plugin/class-diagram-design/SKILL.md`、`plugin/design-principles/SKILL.md` 与 `plugin/design-patterns/SKILL.md`；
+- **时序子图（`sequence`）**：挂载在对应 `UseCase` 下（`owner_element_id` + `parent_diagram_id` 构成面包屑下钻）。**跨图复用同一 `SemanticElement.id`** 创建 `NodePresentation`（`node_type: "lifeline"`），将 `FR` 异常分支与 `AC` 消化为 `combined_fragment`（`alt` / `opt` 配合 `custom_guard` / `custom_else`），详见 `plugin/sequence-diagram-design/SKILL.md`；
+- **OOAD 成员反哺补齐**：若时序消息揭示了类上尚未声明的方法，或 `query_project(scope="traceability")` 提示 `missing_ooad_members`，调用 `apply_batch` 的 `provision_ooad_member` 自动解析 `member_dsl` 补齐目标成员并绑定 `requirement_id`。
 
-将需求 `ooad` 要素与功能流程落实为结构与交互双翼互证：
-- **领域类图（`class`）**：将 `ooad.objects` / `attributes` 落地为 `class`、`interface`、`abstract_class`、`enum`、`service`、`value_object`，写入结构化 `attributes` / `operations`，接口必须有 `realization` 实现类（防 `UML-INT-02`），详见 `plugin/class-diagram-design/SKILL.md`；
-- **时序子图（`sequence`）**：挂载在对应 `UseCase` 下（设置 `owner_element_id` 与 `parent_diagram_id` 构成面包屑下钻）。**跨图复用同一 `SemanticElement.id`** 创建 `NodePresentation`（`node_type: "lifeline"`），将 `FR` 异常条件与 `AC` 消化为 `combined_fragment`（`alt` / `opt` 配合 `custom_guard` / `custom_else`），详见 `plugin/sequence-diagram-design/SKILL.md`；
-- **OOAD 反哺补齐**：若时序消息揭示了类上尚未声明的方法，或 `query_project(scope="traceability")` 提示 `missing_ooad_members`，调用 `apply_batch` 的 `provision_ooad_member` 自动解析 `member_dsl` 补齐目标元素成员并绑定 `requirement_id`。
+#### 阶段 4 · L2 状态不变式、数据范式与清洁架构（`level: "L2"`）
+彻底消化 `BR` 业务规则、持久化不变式与 `NFR` 质量属性：
+- **状态机子图（`state-machine`）**：依据 David Harel Statecharts 语义挂载在核心领域类下（`owner_element_id` 指向类），将 `BR` 守卫条件与迁移副作用精确写入 `SemanticRelation` 的 `guard` / `effect` 及 `State.state_behaviors`（`entry` / `do_activity` / `exit`），详见 `plugin/state-machine-design/SKILL.md`；
+- **双模 ER 与范式工程（`entity-relationship`）**：概念阶段采用 Peter Chen 氏 `er_entity` / `er_attribute` / `er_relationship` / `er-link`；逻辑/物理阶段按 IDEF1X 与 Edgar F. Codd 1NF–BCNF 范式规则落地为 `table` 与结构化 `columns`（`pk` / `fk` / `not_null` / `unique`），所有 `fk: true` 列所在表必须建立出向 `er-identifying` / `er-non-identifying` 关系（防 `ER-FK-03`），详见 `plugin/er-diagram-design/SKILL.md`、`plugin/database-design/SKILL.md` 与 `plugin/database-normalization/SKILL.md`；
+- **清洁/六边形架构与 ATAM（`component` / `deployment` / `composite-structure`）**：遵循依赖倒置（外层基础设施通过端口适配器依赖内层领域接口），按需消化高并发、隔离、容灾等 SEI ATAM 质量属性场景，详见 `plugin/architecture-design/SKILL.md` 与 `plugin/component-deployment-design/SKILL.md`。
 
-### ④ 第 3 阶 L2 状态机与物理 ER / 架构（`level: "L2"`）
+#### 阶段 5 · 正交交叉证伪与可追溯性门禁
+提交前执行全链路证伪与闭环门禁（详见 `plugin/requirement-tracing/SKILL.md`）：
+1. **五维正交交叉证伪**：逐项核验「用例⇄时序、时序⇄类图、类图⇄状态机、类图/DFD⇄ER表、接口/外键⇄实现/引用」五条一致性约束；
+2. **分图种确定性布局**：仅对本轮新建或明确要求重排的图表调用 `auto_layout(path, diagram_id, preserve_pinned=true)`，**严禁破坏人类 `pinned` 坐标**；
+3. **AC 印证与四级漏斗达标**：确保每条 `AcceptanceCriterion` 的 `verified_by_element_ids` 或 `verified_by_relation_ids` 已绑定，运行 `query_project(path, scope="traceability")` 核对四级漏斗指标与 4 列核对表，确保核心需求达 `full_loop` 且 `missing_ooad_members` 清零；
+4. **全量规则清零**：调用 `validate_project(path)`，确认 `error_count == 0` 且 10 类静态规则码归零；若有导出需要则调用 `export_diagram`。
 
-消化 `BR` 业务规则与 `NFR` 非功能约束：
-- **状态机子图（`state-machine`）**：挂载在核心领域类下（`owner_element_id` 指向类），将 `BR` 守卫条件与动作分别写入 `SemanticRelation` 的 `guard` / `effect` 与 `State.state_behaviors`（`entry` / `do_activity` / `exit`），详见 `plugin/state-machine-design/SKILL.md`；
-- **物理 ER 模型（`entity-relationship`）**：将持久化对象与 `NFR` 唯一/幂等约束落地为 `table` 与结构化 `columns`（`pk` / `fk` / `not_null` / `unique`），所有 `fk: true` 字段所在表必须建立出向 `er-identifying` / `er-non-identifying` 关系（防 `ER-FK-03`），详见 `plugin/er-diagram-design/SKILL.md` 与 `plugin/database-design/SKILL.md`；
-- **组件与部署架构（`component` / `deployment` / `composite-structure`）**：按需消化高并发、隔离、部署拓扑等 `NFR`，详见 `plugin/architecture-design/SKILL.md` 与 `plugin/component-deployment-design/SKILL.md`。
+### 反向演进治理环（编码阶段架构把控）
 
-### ⑤ 四重闭环终验
+模型通过阶段 5 门禁后，进入「模型立法 ➔ 代码自治 ➔ 适应度显影 ➔ 专家读图裁决」的反向演进治理环（详见 `plugin/architecture-code-governance/SKILL.md`）：
+1. **纯净代码契约投影**：调用 `query_project(scope="architecture_overview")` 核对包分层与依赖拓扑，调用 `export_code` 输出纯净 Java 21 包目录与契约骨架（**绝不生成 `pom.xml`/`build.gradle`/Spring 等构建或框架配置**）；
+2. **局部实现自治与异常暴露**：开发或修 Bug 阶段允许在方法体内部实现算法，或因真实异常场景暴露而新增 `«exception»` 类、策略实现或签名微调；
+3. **适应度偏离审查与视觉显影**：调用 `sync_code(mode="check")` 扫描 `added_in_code`、`missing_in_code` 与 `signature_mismatches`；再调用 `sync_code(mode="apply")` 将结构变化原子同步回模型与类图（新增元素强制标记 `agent_added = true` 并记录 `journal_id`）；
+4. **人类专家读图裁决**：对照五大架构腐化审校准则——若属于合理领域演进则补绑 `requirement_ids` 纳入基线，若发现依赖方向违例、跨层穿透或破损契约则调用 `rollback_journal(path, journal_id)` **一键整批驳回**。
 
-建模提交完成后，依次执行布局与终验：
-1. **分图种布局**：仅对本轮新建图表或明确要求重排的图表调用 `auto_layout(path, diagram_id, preserve_pinned=true)`。**默认必须保持 `preserve_pinned=true`，尊重人类手工拖拽固定的坐标**；
-2. **更新 AC 印证**：确保每条 `AcceptanceCriterion` 的 `verified_by_element_ids` 或 `verified_by_relation_ids` 已绑定对应设计元素或关系；
-3. **追溯漏斗核对**：调用 `query_project(path, scope="traceability")` 检查四级覆盖率指标与 4 列核对表，确保核心需求达到 `full_loop` 且 `missing_ooad_members` 清零，详见 `plugin/requirement-tracing/SKILL.md`；
-4. **全量规则门禁**：调用 `validate_project(path)`，确认 `error_count == 0` 且 10 类静态规则码归零；若有 `export` 请求则调用 `export_diagram`；若需撤销误提交则调用 `rollback_journal`。
+## Kruchten 4+1 视图与 C4 渐进缩放对齐表
 
-## 子技能路由表
+| Kruchten 4+1 视图 | C4 缩放层级 | AstahRust `level` | 对应 `DiagramKind` | 核心关注点与职责 |
+| :--- | :--- | :--- | :--- | :--- |
+| **Scenario 视图**（+1 中心） | L0 Context | `L0` | `use-case`、`requirement`、`mind-map`、`matrix` | 系统边界、干系人/外部系统目标与需求-设计映射矩阵 |
+| **Logical 逻辑视图** | L1 Container / Domain | `L1` | `class`、`sequence`、`communication`、`data-flow` | 领域词汇、BCE 分层、GRASP 职责、对象间消息协作与数据守恒 |
+| **Process 进程与行为视图** | L1 – L2 | `L1` / `L2` | `activity`、`flowchart`、`state-machine`、`timing` | 并发分叉、泳道职责、状态生命期不变式与时序约束 |
+| **Development 开发视图** | L2 Component / Code | `L2` | `component`、`composite-structure` | 模块依赖倒置、端口适配器内部装配与包导出拓扑 |
+| **Physical 物理与数据视图** | L2 Data / Infra | `L2` | `entity-relationship`、`deployment` | 概念/逻辑/物理数据范式、外键约束及运行节点/制品部署拓扑 |
 
-| 需求与建模任务 | 必读子技能 |
-| :--- | :--- |
-| 源文档切片、词性标注、1:N 拆解、OOAD、六维探针、术语表 | `plugin/requirements-engineering/SKILL.md` |
-| 4 列追溯核对、跨图复用、`provision_ooad_member`、10 类规则码排查 | `plugin/requirement-tracing/SKILL.md` |
-| 用例图（L0 业务边界、参与者、include/extend） | `plugin/use-case-modeling/SKILL.md` |
-| 类图（L1 结构化属性/操作、接口实现、泛化组合） | `plugin/class-diagram-design/SKILL.md` |
-| 时序图（L1 挂载用例、生命线复用、`alt`/`opt` 组合片段） | `plugin/sequence-diagram-design/SKILL.md` |
-| 状态机（L2 挂载领域类、`guard`/`effect` 消化 BR） | `plugin/state-machine-design/SKILL.md` |
-| 活动图（泳道、动作、分支判断、并发分叉汇合） | `plugin/activity-diagram-design/SKILL.md` |
-| 架构设计（多图协同、组件/部署/组合结构） | `plugin/architecture-design/SKILL.md` |
-| 组件图与部署图（端口、构件、运行节点与工件） | `plugin/component-deployment-design/SKILL.md` |
-| 数据流图（外部实体、加工、数据存储与流平衡校验） | `plugin/data-flow-design/SKILL.md` |
-| ER 实体关系图（逻辑/物理双视图、IE 乌鸦脚基数） | `plugin/er-diagram-design/SKILL.md` |
-| 数据库物理表设计（结构化 `columns`、`PK`/`FK`/`UQ`） | `plugin/database-design/SKILL.md` |
-| 数据库范式审查与拆分（1NF/2NF/3NF/BCNF） | `plugin/database-normalization/SKILL.md` |
-| 六大面向对象设计原则审查与重构 | `plugin/design-principles/SKILL.md` |
-| 23 种 GoF 设计模式判定与落图（附 `references/gof.md`） | `plugin/design-patterns/SKILL.md` |
-| 通信图、时间约束图、矩阵图、思维导图 | `plugin/supplementary-diagrams/SKILL.md` |
+## George Fairbanks 风险驱动选型矩阵（Risk-Driven Modeling）
+
+反对教条式建满 16 张图——**建模精度必须精准投入到最高风险与最高复杂度的领域**：
+
+| 业务复杂度 / 架构风险信号 | 必选核心图（Must-Have） | 按需补充图（On-Demand） | 禁止冗余场景 |
+| :--- | :--- | :--- | :--- |
+| **需求边界模糊 / 多干系人博弈** | `use-case` + `requirement` | `mind-map`（发散梳理）、`matrix`（覆盖评审） | 禁止直接跳过需求拆解硬画 `class` 或 `table` |
+| **跨系统数据交换 / 批处理管道** | `data-flow` + `use-case` | `activity`（带对象流/泳道） | 纯无状态内存计算无需强行建 `entity-relationship` |
+| **复杂核心域逻辑 / 多策略分支** | `class` + `sequence` | `communication`（聚焦拓扑）、`design-patterns` | 简单 CRUD 实体禁止滥用抽象工厂/访问者等过度模式 |
+| **严格生命周期 / 并发状态迁移** | `state-machine` + `class` | `timing`（硬实时/超时窗口） | 无状态转换的值对象或常量枚举禁止画 `state-machine` |
+| **强一致性持久化 / 多表关联** | `entity-relationship` + `class` | `database-normalization`（消解冗余） | 仅内存临时 DTO 禁止混入物理 `table` |
+| **分布式隔离 / 高可用 / 多端部署** | `component` + `deployment` | `composite-structure`（端口内部连接） | 单体原型未涉及独立进程与网络拓扑时不建 `deployment` |
+
+## 全部 18 个子技能路由表
+
+| 阶段 / 类别 | 任务场景与工程关注点 | 必读技能文件 |
+| :--- | :--- | :--- |
+| **总控编排** | 端到端五阶双环编排、MCP 工具契约、跨图协调与全局红线 | `plugin/modeling/SKILL.md`（本文件） |
+| **阶 1 · 需求** | `.docx` 切片、词性标注、EARS 1:N 拆解、OOAD 提取、术语词典 | `plugin/requirements-engineering/SKILL.md` |
+| **阶 2 · L0** | 用例图（L0 边界、Cockburn 目标分级、`include`/`extend`） | `plugin/use-case-modeling/SKILL.md` |
+| **阶 2 · L0** | 数据流图（外部实体、加工、存储、`dfd_anchor` 与流平衡校验） | `plugin/data-flow-design/SKILL.md` |
+| **阶 3 · L1** | 类图（结构化属性/操作、BCE 分层、接口实现、泛化组合） | `plugin/class-diagram-design/SKILL.md` |
+| **阶 3 · L1** | 时序图（挂载用例、跨图生命线复用、`alt`/`opt` 组合片段） | `plugin/sequence-diagram-design/SKILL.md` |
+| **阶 3 · L1** | 活动图（泳道职责、动作流、分支判断、并发分叉与汇合） | `plugin/activity-diagram-design/SKILL.md` |
+| **阶 3 · 审校** | 面向对象六大设计原则（SRP/OCP/LSP/ISP/DIP/LoD）与 GRASP 重构 | `plugin/design-principles/SKILL.md` |
+| **阶 3 · 审校** | 23 种 GoF 设计模式适用性判定与落图（附 `references/gof.md`） | `plugin/design-patterns/SKILL.md` |
+| **阶 4 · L2** | 状态机（挂载核心领域类、Harel 守卫 `guard`/`effect` 消化 BR） | `plugin/state-machine-design/SKILL.md` |
+| **阶 4 · L2** | ER 实体关系图（Chen 氏概念模型与 Astah 逻辑/物理双模、IE 乌鸦脚） | `plugin/er-diagram-design/SKILL.md` |
+| **阶 4 · L2** | 数据库物理表设计（结构化 `columns`、`PK`/`FK`/`UQ` 与约束） | `plugin/database-design/SKILL.md` |
+| **阶 4 · L2** | 数据库范式审查与拆分（1NF/2NF/3NF/BCNF 消解传递与部分依赖） | `plugin/database-normalization/SKILL.md` |
+| **阶 4 · L2** | 多图协同架构设计（清洁/六边形边界、ATAM 质量属性、分层拓扑） | `plugin/architecture-design/SKILL.md` |
+| **阶 4 · L2** | 组件图与部署图（接口端口、构件装配、运行节点与物理制品） | `plugin/component-deployment-design/SKILL.md` |
+| **阶 4 · 补充** | 业务流程图（`flowchart`）、通信图、时间图、追溯矩阵、思维导图 | `plugin/supplementary-diagrams/SKILL.md` |
+| **阶 5 · 门禁** | 双向追溯、五维正交交叉证伪、`provision_ooad_member`、10 规则清零 | `plugin/requirement-tracing/SKILL.md` |
+| **反向治理环** | 纯净代码导出、适应度漂移审查、反向同步 `agent_added` 上图与回滚 | `plugin/architecture-code-governance/SKILL.md` |
 
 ## 绝对红线
 
-- **严禁手改 JSON**：任何修改必须通过 `apply_batch` 提交，确保通过 `validate_invariants()` 与 `JournalEntry` 日志记录。
+- **严禁手改 JSON**：任何修改必须通过 `apply_batch`（或 `sync_code(mode="apply")`）提交，确保通过 `validate_invariants()` 与 `JournalEntry` 日志记录。
 - **严禁新建同名重复语义节点**：同一语义概念在不同图中必须复用同一个 `SemanticElement.id` 添加 `NodePresentation`。
-- **严禁批外覆写人类坐标**：除非人类明确要求全图重排，否则 `auto_layout` 必须保留 `preserve_pinned: true`。
+- **严禁破坏人类锁定版面**：除非人类明确要求全图重排，否则 `auto_layout` 必须保持 `preserve_pinned: true`。
+- **严禁越界生成构建配置**：`export_code` 只输出纯净代码模块结构，严禁混入 `pom.xml`、`build.gradle`、Spring XML/YAML 等项目构建配置或框架基础设施代码。
 - **严禁跳过闭环自证**：交付前必须附带项目绝对路径、`validate_project` 问题统计与 `query_project(scope="traceability")` 四级覆盖率指标摘要，不得声称画布已自动打开。

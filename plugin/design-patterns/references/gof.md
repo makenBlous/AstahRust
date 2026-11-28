@@ -1,36 +1,36 @@
-# GoF 23 种设计模式参考表（V2 强类型结构版）
+# GoF 23 种设计模式工程选型手册（V2 强类型结构版）
 
-共 23 种经典模式，不多不少。下表中的角色名均为**结构槽位**，实际通过 `apply_batch` 创建 `SemanticElement` 时必须替换为对齐项目 `GlossaryTerm` 的业务类名，并绑定 `requirement_ids`。
+共 23 种经典模式，不多不少。下表中的角色名均为**结构槽位**，实际通过 `apply_batch` 创建 `SemanticElement` 时必须替换为对齐项目 `GlossaryTerm` 的业务类名（防 `GLS-DRIFT-01`），并绑定对应变化轴的 `requirement_ids`（防 `DES-ORPHAN-01`）。凡引入 `interface` 必须配齐至少一条 `realization`（防 `UML-INT-02`）。
 
-箭头语义约定（对应 `UpsertRelation` 的 `source_id` 与 `target_id`）：
+箭头语义约定（对应 `upsert_relation` 的 `source_id` 与 `target_id`）：
 - `A —realization→ B`：`kind: "realization"`，`source_id` 为具体实现类 A，`target_id` 为接口 B；
 - `A —generalization→ B`：`kind: "generalization"`，`source_id` 为子类 A，`target_id` 为抽象父类 B；
 - `A —dependency→ B`：`kind: "dependency"`，`source_id` 为使用方 A，`target_id` 为被依赖方 B；
 - `A —association→ B` / `A —composition→ B` / `A —aggregation→ B`：按正文关联与整体部分关系使用对应 `RelationKind`；
 - 类的成员定义直接写入结构化 `attributes` / `operations` 数组，**禁止拼入 `name`**。
 
-| 分组 | 中文名 | English | 核心意图 | 强类型类图结构（`SemanticKind` 与 `RelationKind`） |
-| :--- | :--- | :--- | :--- | :--- |
-| 创建型 | 单例 | Singleton | 保证一个类型只有一个实例，并提供全局唯一访问点。 | `class` 节点一个；在 `operations` 中声明静态访问方法，无多余客户节点。 |
-| 创建型 | 工厂方法 | Factory Method | 由子类决定实例化哪一个产品，调用方只依赖抽象创建者与产品。 | `interface`/`abstract_class`（创建者、产品）+ `class`（具体创建者、具体产品）；具体创建者 —`generalization`/`realization`→ 创建者；具体产品 —`generalization`/`realization`→ 产品；创建者 —`dependency`→ 产品。 |
-| 创建型 | 抽象工厂 | Abstract Factory | 创建一族相关或互相依赖的产品，调用方不依赖具体产品类。 | `interface`（抽象工厂、各抽象产品）+ `class`（具体工厂、各具体产品）；具体工厂 —`realization`→ 抽象工厂；具体产品 —`realization`→ 抽象产品；抽象工厂 —`dependency`→ 抽象产品。 |
-| 创建型 | 建造者 | Builder | 将复杂对象的分步构建过程与最终表示分离。 | `class`（指挥者、具体建造者、产品）+ `interface`（建造者）；具体建造者 —`realization`→ 建造者；指挥者 —`association`→ 建造者；具体建造者 —`dependency`→ 产品。 |
-| 创建型 | 原型 | Prototype | 通过拷贝已有实例创建新对象，避免紧耦合具体构造。 | `interface`（原型，含克隆操作）+ `class`（具体原型）；具体原型 —`realization`→ 原型。 |
-| 结构型 | 适配器 | Adapter | 将已有类型的接口转换成调用方期望的另一种接口。 | `interface`（目标接口）+ `class`（适配器、被适配者）；适配器 —`realization`→ 目标接口；适配器 —`association`/`dependency`→ 被适配者（若为类适配器则 —`generalization`→ 被适配者）。 |
-| 结构型 | 桥接 | Bridge | 让抽象部分与实现部分各自独立变化、互不绑死。 | `abstract_class`/`class`（抽象、细化抽象）+ `interface`（实现者）+ `class`（具体实现）；细化抽象 —`generalization`→ 抽象；具体实现 —`realization`→ 实现者；抽象 —`aggregation`→ 实现者。 |
-| 结构型 | 组合 | Composite | 以树形结构表达部分与整体，使调用方一致对待二者。 | `interface`/`abstract_class`（构件）+ `class`（叶子、组合）；叶子 —`realization`/`generalization`→ 构件；组合 —`realization`/`generalization`→ 构件；组合 —`aggregation`→ 构件。 |
-| 结构型 | 装饰 | Decorator | 不修改原类型源码，动态为对象叠加新职责。 | `interface`（构件）+ `class`（具体构件、具体装饰）+ `abstract_class`（装饰）；具体构件 —`realization`→ 构件；装饰 —`realization`→ 构件；具体装饰 —`generalization`→ 装饰；装饰 —`association`→ 构件。 |
-| 结构型 | 外观 | Facade | 为复杂子系统提供统一的高层简化入口。 | `service`/`class`（外观）+ 多个子系统 `class`/`service`；外观 —`dependency`→ 各子系统类型。 |
-| 结构型 | 享元 | Flyweight | 共享细粒度不可变对象，将外部状态留在共享对象之外。 | `class`（享元工厂、具体享元）+ `interface`（享元）；具体享元 —`realization`→ 享元；享元工厂 —`aggregation`→ 享元。 |
-| 结构型 | 代理 | Proxy | 提供与真实对象相同的接口，以控制访问、缓存或鉴权。 | `interface`（主体）+ `class`（代理、真实主体）；代理 —`realization`→ 主体；真实主体 —`realization`→ 主体；代理 —`association`→ 真实主体。 |
-| 行为型 | 责任链 | Chain of Responsibility | 让多个处理者依次尝试处理请求，发送者无需耦合最终处理者。 | `abstract_class`/`interface`（处理者）+ `class`（具体处理者）；具体处理者 —`generalization`/`realization`→ 处理者；处理者 —`association`→ 处理者（后继指针）。 |
-| 行为型 | 命令 | Command | 将请求封装为独立对象，以便参数化、排队、审计或撤销。 | `interface`（命令）+ `class`（具体命令、调用者、接收者）；具体命令 —`realization`→ 命令；调用者 —`association`→ 命令；具体命令 —`association`→ 接收者。 |
-| 行为型 | 迭代器 | Iterator | 顺序访问聚合对象内部元素，而不暴露其底层存储表示。 | `interface`（迭代器、聚合）+ `class`（具体迭代器、具体聚合）；具体迭代器 —`realization`→ 迭代器；具体聚合 —`realization`→ 聚合；聚合 —`dependency`→ 迭代器。 |
-| 行为型 | 中介者 | Mediator | 用一个中介者封装一组同事对象的网状交互，消除多对多直接引用。 | `interface`（中介者）+ `abstract_class`（同事）+ `class`（具体中介者、具体同事）；具体中介者 —`realization`→ 中介者；具体同事 —`generalization`→ 同事；同事 —`association`→ 中介者。 |
-| 行为型 | 备忘录 | Memento | 捕获对象内部状态快照以便回滚恢复，且不破坏封装。 | `class`（原发器、备忘录、管理者）；原发器 —`dependency`→ 备忘录；管理者 —`aggregation`→ 备忘录。 |
-| 行为型 | 观察者 | Observer | 定义对象间一对多依赖，当主题状态变化时自动通知所有观察者。 | `interface`/`abstract_class`（主题、观察者）+ `class`（具体主题、具体观察者）；具体主题 —`realization`/`generalization`→ 主题；具体观察者 —`realization`→ 观察者；主题 —`association`→ 观察者。 |
-| 行为型 | 状态 | State | 允许对象在内部状态改变时动态切换其行为策略类。 | `class`（上下文、具体状态）+ `interface`（状态）；具体状态 —`realization`→ 状态；上下文 —`association`→ 状态。 |
-| 行为型 | 策略 | Strategy | 封装一族可互换算法，使上下文与具体算法解耦。 | `class`（上下文、具体策略）+ `interface`（策略）；具体策略 —`realization`→ 策略；上下文 —`association`→ 策略。 |
-| 行为型 | 模板方法 | Template Method | 在抽象父类中固定算法骨架，子类仅重写可变步骤钩子。 | `abstract_class`（抽象模板，含骨架 `operations`）+ `class`（具体子类）；具体子类 —`generalization`→ 抽象模板。 |
-| 行为型 | 访问者 | Visitor | 在不修改元素类结构的前提下，为其对象结构增加新操作。 | `interface`（访问者、元素）+ `class`（具体访问者、具体元素）；具体访问者 —`realization`→ 访问者；具体元素 —`realization`→ 元素；元素 —`dependency`→ 访问者。 |
-| 行为型 | 解释器 | Interpreter | 为领域文法定义抽象语法树类型并解释执行句子。 | `interface`/`abstract_class`（抽象表达式）+ `class`（终结表达式、非终结表达式）；终结表达式 —`realization`/`generalization`→ 抽象表达式；非终结表达式 —`realization`/`generalization`→ 抽象表达式；非终结表达式 —`composition`→ 抽象表达式。 |
+| 分组 | 中文名 | English | 核心意图 | 强类型类图结构（`SemanticKind` 与 `RelationKind`） | 需求变化轴触发信号（When to Use） | 误用警示（When NOT to Use） |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 创建型 | 单例 | Singleton | 保证一个类型只有一个实例，并提供全局唯一访问点。 | `class` 节点一个；在 `operations` 中声明静态访问方法，无多余客户节点。 | 极少数无状态硬件/系统资源总控句柄确需进程级唯一共享访问点。 | 把“业务数据唯一”误当内存单例；现代依赖注入容器已能托管单实例，手写单例会制造隐式全局状态与单测灾难。 |
+| 创建型 | 工厂方法 | Factory Method | 由子类决定实例化哪一个产品，调用方只依赖抽象创建者与产品。 | `interface`/`abstract_class`（创建者、产品）+ `class`（具体创建者、具体产品）；具体创建者 —`generalization`/`realization`→ 创建者；具体产品 —`generalization`/`realization`→ 产品；创建者 —`dependency`→ 产品。 | 需求明确存在“按渠道/格式/插件扩展新产品类型”，且创建过程伴随对应初始化逻辑需与调用方解耦。 | 只有 1 种产品或未来无扩展需求时强行建工厂接口，或只是简单 `new` 一层对象时滥用。 |
+| 创建型 | 抽象工厂 | Abstract Factory | 创建一族相关或互相依赖的产品，调用方不依赖具体产品类。 | `interface`（抽象工厂、各抽象产品）+ `class`（具体工厂、各具体产品）；具体工厂 —`realization`→ 抽象工厂；具体产品 —`realization`→ 抽象产品；抽象工厂 —`dependency`→ 抽象产品。 | 存在多套**成族配套切换**的系列组件（如不同云厂商的存储+队列+短信一套组件），且同族产品必须成套一致。 | 仅需创建单个独立产品（用工厂方法或简单多态即可）；产品族种类频繁新增会剧烈破坏抽象工厂接口（违背 OCP）。 |
+| 创建型 | 建造者 | Builder | 将复杂对象的分步构建过程与最终表示分离。 | `class`（指挥者、具体建造者、产品）+ `interface`（建造者）；具体建造者 —`realization`→ 建造者；指挥者 —`association`→ 建造者；具体建造者 —`dependency`→ 产品。 | 目标聚合或复杂配置对象包含大量可选/互斥部件，需**分步骤校验装配顺序**或按同一流程构建不同内部表示。 | 普通 3~5 个字段的实体或 `value_object`（直接构造或静态工厂方法即可），切勿为常规数据对象硬写 Builder。 |
+| 创建型 | 原型 | Prototype | 通过拷贝已有实例创建新对象，避免紧耦合具体构造。 | `interface`（原型，含克隆操作）+ `class`（具体原型）；具体原型 —`realization`→ 原型。 | 初始化对象需昂贵外部计算/IO，或需要在运行期基于已有模板实例动态复制微调生成新副本（深拷贝语义明确）。 | 对象构造廉价且属性简单时无需引入克隆体系，易因浅/深拷贝边界不清埋下隐蔽 Bug。 |
+| 结构型 | 适配器 | Adapter | 将已有类型的接口转换成调用方期望的另一种接口。 | `interface`（目标接口）+ `class`（适配器、被适配者）；适配器 —`realization`→ 目标接口；适配器 —`association`/`dependency`→ 被适配者（若为类适配器则 —`generalization`→ 被适配者）。 | 接入**签名不兼容的外部第三方 SDK 或遗留系统**，且必须保护核心领域层不被外部异构 API 污染（防腐层）。 | 双方源码均可自由修改且原本同属一个上下文时，直接重构统一接口即可，无需绕弯套适配器。 |
+| 结构型 | 桥接 | Bridge | 让抽象部分与实现部分各自独立变化、互不绑死。 | `abstract_class`/`class`（抽象、细化抽象）+ `interface`（实现者）+ `class`（具体实现）；细化抽象 —`generalization`→ 抽象；具体实现 —`realization`→ 实现者；抽象 —`aggregation`→ 实现者。 | 存在**两个正交独立的变化维度**（如“消息紧急程度 × 发送通道”），若用继承会产生 $M \times N$ 类爆炸。 | 只有一个变化维度时，用简单策略（Strategy）或单个接口实现即可，无需双层桥接。 |
+| 结构型 | 组合 | Composite | 以树形结构表达部分与整体，使调用方一致对待二者。 | `interface`/`abstract_class`（构件）+ `class`（叶子、组合）；叶子 —`realization`/`generalization`→ 构件；组合 —`realization`/`generalization`→ 构件；组合 —`aggregation`→ 构件。 | 需求明确存在**递归树形层级结构**（如多级组织架构、嵌套审批组、目录树），且客户端需统一汇总计算。 | 只有固定两层主从结构（如 `Order` 与 `OrderItem`）直接用 `composition` 即可，严禁强套递归树。 |
+| 结构型 | 装饰 | Decorator | 不修改原类型源码，动态为对象叠加新职责。 | `interface`（构件）+ `class`（具体构件、具体装饰）+ `abstract_class`（装饰）；具体构件 —`realization`→ 构件；装饰 —`realization`→ 构件；具体装饰 —`generalization`→ 装饰；装饰 —`association`→ 构件。 | 需要在运行期对同一对象**动态、可排列组合地多层叠加**增强能力（如折扣叠加、流式编码+加密+校验）。 | 功能组合固定且不需动态嵌套时，直接组合调用或单一策略即可，过度套娃会导致调用栈极难排查。 |
+| 结构型 | 外观 | Facade | 为复杂子系统提供统一的高层简化入口。 | `service`/`class`（外观）+ 多个子系统 `class`/`service`；外观 —`dependency`→ 各子系统类型。 | 上游调用方需要跨越多个复杂内部子系统完成单一高层用例，需收拢交互入口并降低外部对内部细节的耦合。 | 子系统本身只有一两个简单类，或让 Facade 演变成吞噬所有业务不变式的超级上帝服务。 |
+| 结构型 | 享元 | Flyweight | 共享细粒度不可变对象，将外部状态留在共享对象之外。 | `class`（享元工厂、具体享元）+ `interface`（享元）；具体享元 —`realization`→ 享元；享元工厂 —`aggregation`→ 享元。 | 存在明确海量细粒度重复对象造成内存瓶颈的 `NFR`（如成千上万只读地形格/字体字形），且可清晰剥离内/外部状态。 | 无高基数内存压力 `NFR` 的常规业务系统严禁提前引入，拆离内外部状态会显著破坏封装与可读性。 |
+| 结构型 | 代理 | Proxy | 提供与真实对象相同的接口，以控制访问、缓存或鉴权。 | `interface`（主体）+ `class`（代理、真实主体）；代理 —`realization`→ 主体；真实主体 —`realization`→ 主体；代理 —`association`→ 真实主体。 | 需在不更改核心业务主体前提下统一施加**访问控制（鉴权、熔断限流、缓存、延迟加载或远程代理）**。 | 只是为了顺手包一层转发而无横切控制职责，属于冗余中间层；或与需要改接口签名的 Adapter 混淆。 |
+| 行为型 | 责任链 | Chain of Responsibility | 让多个处理者依次尝试处理请求，发送者无需耦合最终处理者。 | `abstract_class`/`interface`（处理者）+ `class`（具体处理者）；具体处理者 —`generalization`/`realization`→ 处理者；处理者 —`association`→ 处理者（后继指针）。 | 存在顺序不固定或可动态插拔的**多级审批流、风控校验链或规则过滤器链**，节点可能拦截或放行至下一节点。 | 校验步骤少且顺序完全固定时，直接顺序调用方法或用列表迭代规则器，避免盲目拉长链表指针。 |
+| 行为型 | 命令 | Command | 将请求封装为独立对象，以便参数化、排队、审计或撤销。 | `interface`（命令）+ `class`（具体命令、调用者、接收者）；具体命令 —`realization`→ 命令；调用者 —`association`→ 命令；具体命令 —`association`→ 接收者。 | 需求明确要求**操作队列化、延迟执行、操作审计重放、宏观组合宏命令或 Undo/Redo 撤销回滚**。 | 仅是普通即时同步方法调用时，直接调用目标方法或端口接口即可，不必为每次调用造一个 Command 类。 |
+| 行为型 | 迭代器 | Iterator | 顺序访问聚合对象内部元素，而不暴露其底层存储表示。 | `interface`（迭代器、聚合）+ `class`（具体迭代器、具体聚合）；具体迭代器 —`realization`→ 迭代器；具体聚合 —`realization`→ 聚合；聚合 —`dependency`→ 迭代器。 | 需要对自定义复杂内部容器（如树/图/分页流式游标）提供多种统一遍历方式且屏蔽底层结构。 | 标准语言内置集合（`List` / `Stream`）已原生提供完善迭代能力，常规业务模型严禁重复造轮子。 |
+| 行为型 | 中介者 | Mediator | 用一个中介者封装一组同事对象的网状交互，消除多对多直接引用。 | `interface`（中介者）+ `abstract_class`（同事）+ `class`（具体中介者、具体同事）；具体中介者 —`realization`→ 中介者；具体同事 —`generalization`→ 同事；同事 —`association`→ 中介者。 | 一组对象之间存在**复杂的多对多双向联动规则**（如复杂联动表单、多端并发调度协调），直接相连将导致网状死耦合。 | 对象间只有一对多单向广播通知（应用 Observer），或只有两三个简单协作类时，防止中介者膨胀成新上帝类。 |
+| 行为型 | 备忘录 | Memento | 捕获对象内部状态快照以便回滚恢复，且不破坏封装。 | `class`（原发器、备忘录、管理者）；原发器 —`dependency`→ 备忘录；管理者 —`aggregation`→ 备忘录。 | 需要支持**草稿快照存档、编辑回退或事务前内存级状态还原**，同时不暴露对象私有属性给外部。 | 持久化历史版本由数据库审计表或事件溯源承担即可，无需在领域层生造冗余内存快照树。 |
+| 行为型 | 观察者 | Observer | 定义对象间一对多依赖，当主题状态变化时自动通知所有观察者。 | `interface`/`abstract_class`（主题、观察者）+ `class`（具体主题、具体观察者）；具体主题 —`realization`/`generalization`→ 主题；具体观察者 —`realization`→ 观察者；主题 —`association`→ 观察者。 | 一个核心事件发生后，需触发**多个独立、可动态增删的下游反应**（或跨聚合领域事件订阅），且发布方不应耦合订阅者。 | 若下游永远只有唯一固定目标动作，直接调用抽象端口或注入服务即可，过度事件化会破坏调用链可追踪性。 |
+| 行为型 | 状态 | State | 允许对象在内部状态改变时动态切换其行为策略类。 | `class`（上下文、具体状态）+ `interface`（状态）；具体状态 —`realization`→ 状态；上下文 —`association`→ 状态。 | 核心实体拥有复杂的生命周期状态（通常伴随 L2 `state-machine`），且**同一操作在不同状态下行为差异巨大**，分支已难以维护。 | 只有 2~3 个简单状态且状态间行为差异极小（如仅改一个标志位），用 `enum` + `guard` 方法校验远比建一堆状态类简洁。 |
+| 行为型 | 策略 | Strategy | 封装一族可互换算法，使上下文与具体算法解耦。 | `class`（上下文、具体策略）+ `interface`（策略）；具体策略 —`realization`→ 策略；上下文 —`association`→ 策略。 | 需求明确存在**平行可替换的业务算法或规则族**（如多计费公式、多渠道通知、多排序策略），且允许独立新增/替换。 | 算法只有 1 种实现或仅有一处固定 `if/else` 永不扩展时，严禁提前抽取策略接口。 |
+| 行为型 | 模板方法 | Template Method | 在抽象父类中固定算法骨架，子类仅重写可变步骤钩子。 | `abstract_class`（抽象模板，含骨架 `operations`）+ `class`（具体子类）；具体子类 —`generalization`→ 抽象模板。 | 多个业务流程的**主干步骤序列完全固定**，仅其中 1~2 个可插拔局部子步骤需要多态差异化（受控继承）。 | 子类需要大幅改写流程骨架或存在多维变化时，继承会造成刚性耦合，应改用策略（Strategy）组合。 |
+| 行为型 | 访问者 | Visitor | 在不修改元素类结构的前提下，为其对象结构增加新操作。 | `interface`（访问者、元素）+ `class`（具体访问者、具体元素）；具体访问者 —`realization`→ 访问者；具体元素 —`realization`→ 元素；元素 —`dependency`→ 访问者。 | 对象元素类型集合**长期极度稳定**（如语法树 AST 节点），但需要**频繁新增跨多种元素的统计/导出/校验操作**。 | 如果元素类型本身频繁增减，每次新增元素都要修改所有 Visitor 接口与实现（严重破坏开闭原则），常规业务极少适用。 |
+| 行为型 | 解释器 | Interpreter | 为领域文法定义抽象语法树类型并解释执行句子。 | `interface`/`abstract_class`（抽象表达式）+ `class`（终结表达式、非终结表达式）；终结表达式 —`realization`/`generalization`→ 抽象表达式；非终结表达式 —`realization`/`generalization`→ 抽象表达式；非终结表达式 —`composition`→ 抽象表达式。 | 需求要求执行**可自定义组合的轻量级 DSL 规则表达式**（如动态布尔筛选条件树、简单公式解析）。 | 文法规则复杂或只需固定几个规则判断时，切勿手写解释器 AST，应采用规则配置或成熟表达式引擎。 |
