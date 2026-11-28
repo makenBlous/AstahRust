@@ -31,6 +31,7 @@ pub fn build_app_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> 
         .separator()
         .item(&MenuItemBuilder::with_id("file:export_svg", "导出当前图为 SVG...").build(app)?)
         .item(&MenuItemBuilder::with_id("file:export_mermaid", "导出当前图为 Mermaid...").build(app)?)
+        .item(&MenuItemBuilder::with_id("file:export_code", "导出代码模块 (Java)...").build(app)?)
         .separator()
         .item(&MenuItemBuilder::with_id("file:close_session", "关闭当前项目会话").build(app)?)
         .item(&PredefinedMenuItem::quit(app, Some("退出 AstahRust"))?)
@@ -86,6 +87,8 @@ pub fn build_app_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> 
 
     // 6. Agent 菜单
     let agent_menu = SubmenuBuilder::new(app, "Agent")
+        .item(&MenuItemBuilder::with_id("agent:sync_code", "代码现状审查与反向成图...").build(app)?)
+        .separator()
         .item(&MenuItemBuilder::with_id("agent:open_mcp_info", "查看 MCP 协同状态").build(app)?)
         .item(&MenuItemBuilder::with_id("agent:reload_disk", "从磁盘刷新当前项目").build(app)?)
         .build()?;

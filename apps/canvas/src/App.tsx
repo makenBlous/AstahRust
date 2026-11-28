@@ -13,10 +13,12 @@ import {
   bootstrapWorkbench,
   closeSession,
   createProjectFile,
+  exportSessionCode,
   exportSessionDiagram,
   formatRpcError,
   importDocxFile,
   importPlainRequirementText,
+  inspectSessionCodeDrift,
   listSessions,
   moveDiagramNodes,
   openProjectFile,
@@ -29,12 +31,17 @@ import {
   saveSessionAs,
   subscribeWorkbenchEvents,
   switchSession,
+  syncSessionCodeToModel,
 } from "./api/tauriClient";
 import { BottomDrawer, type DrawerTab } from "./components/BottomDrawer";
 import {
   CanvasWorkspace,
   DiagramTabsBar,
 } from "./components/CanvasWorkspace";
+import {
+  CodeGovernanceModal,
+  type CodeGovernanceTab,
+} from "./components/CodeGovernanceModal";
 import { CommandPalette } from "./components/CommandPalette";
 import { Icon } from "./components/Icon";
 import { LeftSidebar, type ReqSubTabKey } from "./components/LeftSidebar";
@@ -53,8 +60,12 @@ import {
 } from "./store/workbenchHelpers";
 import type {
   BatchOp,
+  CodeDriftReport,
+  CodeSyncSessionResponse,
   DiagramKind,
   DiagramLevel,
+  JavaCodeOptions,
+  JavaExportReport,
   NodeMoveUpdate,
   ProjectDocument,
   ScaffoldSelection,
@@ -120,6 +131,9 @@ export function App() {
 
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [scaffoldOpen, setScaffoldOpen] = useState(false);
+  const [codeGovernanceOpen, setCodeGovernanceOpen] = useState(false);
+  const [codeGovernanceTab, setCodeGovernanceTab] =
+    useState<CodeGovernanceTab>("export");
   const [createDiagramModalRequest, setCreateDiagramModalRequest] = useState<{
     nonce: number;
     ownerPackageId?: string | null;
@@ -581,6 +595,107 @@ export function App() {
     [snapshot, activeDiagram, showToast]
   );
 
+  const handleExportCode = useCallback(
+    async (
+      outDir: string,
+      options: JavaCodeOptions
+    ): Promise<JavaExportReport> => {
+      if (!snapshot) {
+        throw new Error("当前没有激活项目会话");
+      }
+      return exportSessionCode(snapshot.session_id, outDir, options);
+    },
+    [snapshot]
+  );
+
+  const handleInspectCodeDrift = useCallback(
+    async (
+      srcDir: string,
+      options: JavaCodeOptions
+    ): Promise<CodeDriftReport> => {
+      if (!snapshot) {
+        throw new Error("当前没有激活项目会话");
+      }
+      return inspectSessionCodeDrift(snapshot.session_id, srcDir, options);
+    },
+    [snapshot]
+  );
+
+  const handleSyncCodeToModel = useCallback(
+    async (
+      srcDir: string,
+      options: JavaCodeOptions,
+      autoLayout: boolean
+    ): Promise<CodeSyncSessionResponse> => {
+      if (!snapshot) {
+        throw new Error("当前没有激活项目会话");
+      }
+      setBusy(true);
+      try {
+        const prevElementIds = new Set(Object.keys(snapshot.project.elements));
+        const res = await syncSessionCodeToModel(
+          snapshot.session_id,
+          srcDir,
+          options,
+          autoLayout
+        );
+        const targetDiagramId =
+          res.result.diagram_id ??
+          res.snapshot.project.active_diagram_id ??
+          null;
+        applySessionUpdate(res.snapshot, targetDiagramId);
+
+        if (
+          targetDiagramId &&
+          res.snapshot.project.diagrams[targetDiagramId]
+        ) {
+          const diag = res.snapshot.project.diagrams[targetDiagramId];
+          const addedAgentElId =
+            Object.values(res.snapshot.project.elements).find(
+              (el) => !prevElementIds.has(el.id) && el.agent_added
+            )?.id ??
+            Object.values(res.snapshot.project.elements).find(
+              (el) => !prevElementIds.has(el.id)
+            )?.id ??
+            null;
+          const targetNode = addedAgentElId
+            ? diag.nodes.find((n) => n.element_id === addedAgentElId)
+            : diag.nodes.find((n) => {
+                const el = n.element_id
+                  ? res.snapshot.project.elements[n.element_id]
+                  : null;
+                return Boolean(el?.agent_added);
+              });
+          if (targetNode) {
+            setSelection({
+              type: "node",
+              nodeId: targetNode.id,
+              elementId: targetNode.element_id ?? null,
+            });
+            setFocusNodeRequest({ nodeId: targetNode.id, nonce: Date.now() });
+          } else {
+            setSelection({ type: "none" });
+          }
+        }
+
+        if (res.result.applied_ops_count > 0) {
+          showToast(
+            `已同步 ${res.result.applied_ops_count} 项代码结构至架构图（Agent 新增已标注，支持 Ctrl+Z 一键回滚）`
+          );
+        } else {
+          showToast("当前源码与语义模型已对齐，无新增偏离");
+        }
+        return res;
+      } catch (err) {
+        showToast(`代码反向同步失败: ${formatRpcError(err)}`);
+        throw err;
+      } finally {
+        setBusy(false);
+      }
+    },
+    [snapshot, applySessionUpdate, showToast]
+  );
+
   // 订阅后端事件推送（外部 MCP 修改、校验刷新、原生桌面菜单）
   const menuHandlerRef = useRef<(actionId: string) => void>(() => {});
   menuHandlerRef.current = (actionId: string) => {
@@ -606,6 +721,10 @@ export function App() {
         break;
       case "file:export_mermaid":
         void handleExportDiagram("mermaid");
+        break;
+      case "file:export_code":
+        setCodeGovernanceTab("export");
+        setCodeGovernanceOpen(true);
         break;
       case "file:close_session":
         if (activeSessionId) void handleCloseSession(activeSessionId);
@@ -658,6 +777,10 @@ export function App() {
         break;
       case "layout:auto_reset":
         if (activeDiagram) void handleRunLayout(activeDiagram.id, false);
+        break;
+      case "agent:sync_code":
+        setCodeGovernanceTab("sync");
+        setCodeGovernanceOpen(true);
         break;
       case "agent:open_mcp_info":
         setFocusMode(false);
@@ -728,6 +851,10 @@ export function App() {
           setScaffoldOpen(false);
           return;
         }
+        if (codeGovernanceOpen) {
+          setCodeGovernanceOpen(false);
+          return;
+        }
         if (exportModal) {
           setExportModal(null);
           return;
@@ -779,6 +906,7 @@ export function App() {
   }, [
     paletteOpen,
     scaffoldOpen,
+    codeGovernanceOpen,
     exportModal,
     activeTool,
     snapshot,
@@ -837,6 +965,16 @@ export function App() {
         detail: "由后端生成自包含矢量 SVG",
       },
       {
+        id: "code_export",
+        label: "导出纯净 Java 代码模块...",
+        detail: "生成零构建配置污染的纯 Java 21 包结构与源码",
+      },
+      {
+        id: "code_sync",
+        label: "代码现状审查与反向成图 (反黑盒)...",
+        detail: "检测源码与模型漂移并一键反向同步至架构类图",
+      },
+      {
         id: "rollback",
         label: "回滚最近一批事务变更",
         detail: "恢复最近一条 JournalEntry 执行前快照",
@@ -879,6 +1017,14 @@ export function App() {
           break;
         case "export_svg":
           void handleExportDiagram("svg");
+          break;
+        case "code_export":
+          setCodeGovernanceTab("export");
+          setCodeGovernanceOpen(true);
+          break;
+        case "code_sync":
+          setCodeGovernanceTab("sync");
+          setCodeGovernanceOpen(true);
           break;
         case "rollback":
           void handleRollback();
@@ -971,6 +1117,53 @@ export function App() {
           setTheme((t) => (t === "light" ? "dark" : "light"))
         }
       />
+
+      {!focusMode && (
+        <div className="workbench-gov-strip">
+          <div className="workbench-gov-strip-left">
+            <span className="workbench-gov-tag">反黑盒代码治理</span>
+            <span className="workbench-gov-hint">
+              正向导出纯净 Java 21 模块 / 反向审查代码偏离并同步成图（支持 Ctrl+Z 回滚）
+            </span>
+          </div>
+          <div className="workbench-gov-strip-actions">
+            <button
+              type="button"
+              className="workbench-gov-btn primary"
+              onClick={() => {
+                setCodeGovernanceTab("sync");
+                setCodeGovernanceOpen(true);
+              }}
+              title="打开代码把控中心（模块导出与反向成图）"
+            >
+              <Icon name="class" size={12} />
+              <span>代码把控</span>
+            </button>
+            <button
+              type="button"
+              className="workbench-gov-btn"
+              onClick={() => {
+                setCodeGovernanceTab("export");
+                setCodeGovernanceOpen(true);
+              }}
+              title="导出零构建配置污染的纯净 Java 21 代码模块"
+            >
+              <span>导出 Java 模块</span>
+            </button>
+            <button
+              type="button"
+              className="workbench-gov-btn"
+              onClick={() => {
+                setCodeGovernanceTab("sync");
+                setCodeGovernanceOpen(true);
+              }}
+              title="扫描本地源码目录检测漂移并反向同步至架构类图"
+            >
+              <span>代码现状反向成图</span>
+            </button>
+          </div>
+        </div>
+      )}
 
       <main className="workspace-body">
         <LeftSidebar
@@ -1158,6 +1351,18 @@ export function App() {
         onClose={() => setScaffoldOpen(false)}
         onFetchPreview={handleFetchScaffoldPreview}
         onApplyScaffold={handleApplyScaffold}
+      />
+
+      <CodeGovernanceModal
+        open={codeGovernanceOpen}
+        initialTab={codeGovernanceTab}
+        project={project}
+        busy={busy}
+        onClose={() => setCodeGovernanceOpen(false)}
+        onExportCode={handleExportCode}
+        onInspectDrift={handleInspectCodeDrift}
+        onSyncCodeToModel={handleSyncCodeToModel}
+        onNotify={showToast}
       />
 
       {exportModal && (

@@ -21,6 +21,8 @@ import {
   resolveInspectorMode,
   searchCommandPaletteItems,
 } from "./workbenchHelpers.ts";
+// @ts-expect-error -- 兼容 Node --experimental-strip-types 直接执行 TS 模块
+import { getToolboxGroupsForDiagram } from "./astahMetamodel.ts";
 import type {
   DiagramDocument,
   NodePresentation,
@@ -1054,5 +1056,178 @@ describe("workbenchHelpers", () => {
         m5: "2",
       }
     );
+  });
+
+  it("全 16 种 DiagramKind 前端端到端链路验证：建图 -> 专属工具箱 -> 节点投射 -> 合法连线推荐全通", () => {
+    assert.equal(ALL_DIAGRAM_KINDS.length, 16);
+
+    const skippedKinds = new Set([
+      "combined_fragment",
+      "swimlane",
+      "system_boundary",
+      "text",
+      "initial_node",
+      "final_node",
+      "initial_state",
+      "final_state",
+      "decision",
+      "choice_state",
+      "fork_join",
+      "note",
+    ]);
+
+    const visitedKinds = new Set<string>();
+
+    for (const [idx, meta] of ALL_DIAGRAM_KINDS.entries()) {
+      visitedKinds.add(meta.kind);
+
+      // 1. buildCreateDiagramOps 建图
+      const { diagramRefId, ops: createOps } = buildCreateDiagramOps({
+        kind: meta.kind,
+        name: `E2E_${meta.label}`,
+        ownerPackageId: "pkg-e2e",
+      });
+      assert.equal(diagramRefId, "diag_new");
+      assert.equal(createOps.length, 1);
+      const createOp = createOps[0];
+      assert.equal(createOp.op, "create_diagram");
+      if (createOp.op === "create_diagram") {
+        assert.equal(createOp.kind, meta.kind);
+        assert.equal(createOp.level, meta.defaultLevel);
+        assert.equal(createOp.owner_package_id, "pkg-e2e");
+      }
+
+      // 2. getToolboxGroupsForDiagram 返回专属有效工具项
+      const toolbox = getToolboxGroupsForDiagram(meta.kind);
+      assert.ok(toolbox.common.length > 0, `${meta.kind} common 工具箱不能为空`);
+      assert.ok(toolbox.advanced.length > 0, `${meta.kind} advanced 工具箱不能为空`);
+
+      const allTools = [...toolbox.common, ...toolbox.advanced];
+      const nodeTools = allTools.filter(
+        (t) => t.mode === "node" && t.semanticKind && !skippedKinds.has(t.semanticKind)
+      );
+      const edgeTools = allTools.filter((t) => t.mode === "edge" && t.edgeKind);
+      assert.ok(
+        nodeTools.length >= 1,
+        `${meta.kind} 必须至少包含 1 个可连接特征节点工具`
+      );
+      assert.ok(
+        edgeTools.length >= 1,
+        `${meta.kind} 必须至少包含 1 个连线工具`
+      );
+
+      // 挑选两个不触发容器/起终态禁连的专属特征节点工具
+      const srcTool = nodeTools[0];
+      const tgtTool = nodeTools.find((t) => t.id !== srcTool.id) ?? nodeTools[0];
+
+      const diagram = makeDiagram(
+        `diag-e2e-${idx}`,
+        meta.kind,
+        `E2E_${meta.label}`,
+        meta.defaultLevel
+      );
+
+      const baseEl = makeOrderElement();
+      const srcEl: SemanticElement = {
+        ...baseEl,
+        id: `el-src-${idx}`,
+        kind: srcTool.semanticKind!,
+        name: `${srcTool.label}_源`,
+      };
+      const tgtEl: SemanticElement = {
+        ...baseEl,
+        id: `el-tgt-${idx}`,
+        kind: tgtTool.semanticKind!,
+        name: `${tgtTool.label}_宿`,
+      };
+
+      // 3. buildProjectExistingElementToDiagramOps 投射对应特征节点
+      const srcProjOps = buildProjectExistingElementToDiagramOps({
+        diagram,
+        element: srcEl,
+        x: 80,
+        y: 120,
+      });
+      const tgtProjOps = buildProjectExistingElementToDiagramOps({
+        diagram,
+        element: tgtEl,
+        x: 360,
+        y: 120,
+      });
+      assert.equal(srcProjOps.length, 1);
+      assert.equal(tgtProjOps.length, 1);
+      const srcAdd = srcProjOps[0];
+      const tgtAdd = tgtProjOps[0];
+      assert.equal(srcAdd.op, "add_node_presentation");
+      assert.equal(tgtAdd.op, "add_node_presentation");
+
+      if (
+        srcAdd.op !== "add_node_presentation" ||
+        tgtAdd.op !== "add_node_presentation"
+      ) {
+        assert.fail("期望输出 add_node_presentation");
+      }
+
+      assert.equal(srcAdd.diagram_id, diagram.id);
+      assert.equal(tgtAdd.diagram_id, diagram.id);
+      assert.ok((srcAdd.w ?? 0) > 0 && (srcAdd.h ?? 0) > 0);
+      assert.ok((tgtAdd.w ?? 0) > 0 && (tgtAdd.h ?? 0) > 0);
+
+      const srcNode: NodePresentation = {
+        id: `nd-src-${idx}`,
+        element_id: srcEl.id,
+        node_type: srcAdd.node_type,
+        x: srcAdd.x,
+        y: srcAdd.y,
+        w: srcAdd.w ?? 160,
+        h: srcAdd.h ?? 80,
+        pinned: false,
+        view: {
+          show_attributes: true,
+          show_operations: true,
+          hide_private: false,
+          color_token: "",
+          edge_style: "orthogonal",
+          collapsed: false,
+        },
+      };
+      const tgtNode: NodePresentation = {
+        id: `nd-tgt-${idx}`,
+        element_id: tgtEl.id,
+        node_type: tgtAdd.node_type,
+        x: tgtAdd.x,
+        y: tgtAdd.y,
+        w: tgtAdd.w ?? 160,
+        h: tgtAdd.h ?? 80,
+        pinned: false,
+        view: {
+          show_attributes: true,
+          show_operations: true,
+          hide_private: false,
+          color_token: "",
+          edge_style: "orthogonal",
+          collapsed: false,
+        },
+      };
+
+      // 4. getValidRelationsForConnection 返回合规关系列表
+      const validRelations = getValidRelationsForConnection({
+        diagramKind: meta.kind,
+        sourceElement: srcEl,
+        sourceNode: srcNode,
+        targetElement: tgtEl,
+        targetNode: tgtNode,
+      });
+      assert.ok(
+        validRelations.length >= 1,
+        `${meta.kind} (${srcEl.kind} -> ${tgtEl.kind}) 未返回任何合规关系`
+      );
+      for (const rel of validRelations) {
+        assert.ok(rel.kind.length > 0, `${meta.kind} 关系 kind 不能为空`);
+        assert.ok(rel.label.length > 0, `${meta.kind} 关系 label 不能为空`);
+      }
+    }
+
+    assert.equal(visitedKinds.size, 16);
   });
 });

@@ -9,11 +9,15 @@ pub mod state;
 pub mod watcher;
 
 use astahrust_model::{parse_member_dsl, JournalActor, ParsedMember};
-use astahrust_project::{BatchOp, ScaffoldPreview, ScaffoldSelection};
+use astahrust_project::{
+    BatchOp, CodeDriftReport, JavaCodeOptions, JavaExportReport, ScaffoldPreview,
+    ScaffoldSelection,
+};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::state::{
-    AppState, NodeMoveUpdate, SessionSnapshot, SessionSummary, WorkbenchSnapshot,
+    AppState, CodeSyncSessionResponse, NodeMoveUpdate, SessionSnapshot, SessionSummary,
+    WorkbenchSnapshot,
 };
 
 /// 启动或重置工作台：返回全部已打开会话摘要与当前激活会话完整快照。
@@ -203,6 +207,44 @@ fn export_session_diagram(
     state.export_diagram(&session_id, &diagram_id, &format)
 }
 
+/// 导出指定会话模型为纯净 Java 21 代码模块目录与 `.java` 文件清单。
+#[tauri::command]
+fn export_session_code(
+    state: State<'_, AppState>,
+    session_id: String,
+    out_dir: String,
+    options: JavaCodeOptions,
+) -> Result<JavaExportReport, String> {
+    state.export_code(&session_id, &out_dir, options)
+}
+
+/// 扫描本地 Java 源码目录并检查与模型之间的结构偏离。
+#[tauri::command]
+fn inspect_session_code_drift(
+    state: State<'_, AppState>,
+    session_id: String,
+    src_dir: String,
+    options: JavaCodeOptions,
+) -> Result<CodeDriftReport, String> {
+    state.inspect_code_drift(&session_id, &src_dir, options)
+}
+
+/// 将 Java 源码目录中的新增结构反向同步至模型并呈现到架构类图。
+#[tauri::command]
+fn sync_session_code_to_model(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    src_dir: String,
+    options: JavaCodeOptions,
+    auto_layout: bool,
+) -> Result<CodeSyncSessionResponse, String> {
+    let (snapshot, result) =
+        state.sync_code_to_model(&session_id, &src_dir, options, auto_layout)?;
+    let _ = app.emit("validation-updated", &snapshot.issues);
+    Ok(CodeSyncSessionResponse { snapshot, result })
+}
+
 /// Tauri 2 桌面应用主入口。
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -240,7 +282,10 @@ pub fn run() {
             preview_scaffold,
             apply_scaffold,
             rollback_session_journal,
-            export_session_diagram
+            export_session_diagram,
+            export_session_code,
+            inspect_session_code_drift,
+            sync_session_code_to_model
         ])
         .run(tauri::generate_context!())
         .expect("error while running AstahRust desktop application");

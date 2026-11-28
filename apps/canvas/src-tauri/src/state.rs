@@ -19,10 +19,11 @@ use astahrust_model::{
 };
 use astahrust_project::{
     apply_batch, apply_batch_in_memory, apply_three_stage_scaffold, compute_traceability,
-    create_project, draft_requirements_from_clauses, extract_docx, load_project,
-    preview_three_stage_scaffold, rollback_journal, rollback_journal_in_memory,
-    save_project_atomic, slice_plain_text_clauses, validate_rules, BatchOp, ScaffoldPreview,
-    ScaffoldSelection,
+    create_project, draft_requirements_from_clauses, export_java_modules, extract_docx,
+    inspect_java_drift, load_project, preview_three_stage_scaffold, rollback_journal,
+    rollback_journal_in_memory, save_project_atomic, slice_plain_text_clauses, sync_java_to_model,
+    validate_rules, BatchOp, CodeDriftReport, JavaCodeOptions, JavaExportReport, JavaSyncResult,
+    ScaffoldPreview, ScaffoldSelection,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -77,6 +78,13 @@ pub struct NodeMoveUpdate {
     pub node_id: String,
     pub x: f64,
     pub y: f64,
+}
+
+/// Java 代码反向同步至语义模型与架构类图的聚合响应。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodeSyncSessionResponse {
+    pub snapshot: SessionSnapshot,
+    pub result: JavaSyncResult,
 }
 
 /// 内部单个项目会话状态。
@@ -794,6 +802,111 @@ impl AppState {
             "mermaid" | "mmd" => export_mermaid(&session.project, diagram_id),
             other => Err(format!("不支持的导出格式 `{other}`，仅支持 svg 或 mermaid")),
         }
+    }
+
+    /// 将指定会话的语义模型导出为纯净的 Java 21 代码模块目录与 `.java` 文件。
+    pub fn export_code(
+        &self,
+        session_id: &str,
+        out_dir: &str,
+        options: JavaCodeOptions,
+    ) -> Result<JavaExportReport, String> {
+        let trimmed = out_dir.trim();
+        if trimmed.is_empty() {
+            return Err("导出目标目录不能为空".to_string());
+        }
+        let project = {
+            let inner = self.lock_inner()?;
+            let session = inner
+                .sessions
+                .get(session_id)
+                .ok_or_else(|| format!("项目会话 `{session_id}` 不存在"))?;
+            session.project.clone()
+        };
+        export_java_modules(&project, Path::new(trimmed), &options).map_err(|e| e.to_string())
+    }
+
+    /// 扫描本地 Java 源码目录并与当前会话模型比对，返回结构漂移报告。
+    pub fn inspect_code_drift(
+        &self,
+        session_id: &str,
+        src_dir: &str,
+        options: JavaCodeOptions,
+    ) -> Result<CodeDriftReport, String> {
+        let trimmed = src_dir.trim();
+        if trimmed.is_empty() {
+            return Err("Java 源码目录不能为空".to_string());
+        }
+        let project = {
+            let inner = self.lock_inner()?;
+            let session = inner
+                .sessions
+                .get(session_id)
+                .ok_or_else(|| format!("项目会话 `{session_id}` 不存在"))?;
+            session.project.clone()
+        };
+        inspect_java_drift(&project, Path::new(trimmed), &options).map_err(|e| e.to_string())
+    }
+
+    /// 将 Java 源码目录中的新增类型、成员与关系反向同步到语义模型并呈现到架构类图。
+    pub fn sync_code_to_model(
+        &self,
+        session_id: &str,
+        src_dir: &str,
+        options: JavaCodeOptions,
+        auto_layout: bool,
+    ) -> Result<(SessionSnapshot, JavaSyncResult), String> {
+        let trimmed = src_dir.trim();
+        if trimmed.is_empty() {
+            return Err("Java 源码目录不能为空".to_string());
+        }
+
+        let mut inner = self.lock_inner()?;
+        let session = inner
+            .sessions
+            .get_mut(session_id)
+            .ok_or_else(|| format!("项目会话 `{session_id}` 不存在"))?;
+
+        let mut working = match &session.file_path {
+            Some(path) => load_project(path).map_err(|e| e.to_string())?,
+            None => session.project.clone(),
+        };
+
+        let result = sync_java_to_model(&mut working, Path::new(trimmed), &options)
+            .map_err(|e| e.to_string())?;
+
+        if auto_layout {
+            if let Some(ref diag_id) = result.diagram_id {
+                auto_layout_diagram(&mut working, diag_id, true)?;
+            }
+        }
+
+        if let Some(ref diag_id) = result.diagram_id {
+            if working.diagrams.contains_key(diag_id) {
+                if !working.open_diagram_ids.contains(diag_id) {
+                    working.open_diagram_ids.push(diag_id.clone());
+                }
+                working.active_diagram_id = Some(diag_id.clone());
+            }
+        }
+
+        let mutated = result.applied_ops_count > 0 || (auto_layout && result.diagram_id.is_some());
+        if mutated {
+            if let Some(path) = session.file_path.clone() {
+                let sha256 = save_project_atomic(&path, &working).map_err(|e| e.to_string())?;
+                session.project = working;
+                session.last_written_sha256 = sha256.clone();
+                session.watched_meta = read_watched_meta(&path, &sha256);
+                session.dirty = false;
+            } else {
+                let sha256 = compute_doc_sha256(&working);
+                session.project = working;
+                session.last_written_sha256 = sha256;
+                session.dirty = true;
+            }
+        }
+
+        Ok((build_session_snapshot(session, false), result))
     }
 
     /// 扫描全部绑定了本地磁盘路径的会话，比对 mtime/len 与 SHA-256 指纹：

@@ -724,3 +724,56 @@ export type WorkbenchSelection =
   | { type: "element"; elementId: string }
   | { type: "requirement"; requirementId: string }
   | { type: "source"; sourceDocId: string; clauseId: string };
+
+/** Java 代码模块正反向同步配置选项 */
+export interface JavaCodeOptions {
+  base_package?: string | null;
+  package_ids?: string[];
+  include_er_entities?: boolean;
+  target_diagram_id?: string | null;
+}
+
+/** 单个已导出的纯净 Java 源文件元数据 */
+export interface ExportedJavaFile {
+  relative_path: string;
+  java_package: string;
+  type_name: string;
+  element_id: string;
+  kind: SemanticKind;
+}
+
+/** 正向导出 Java 代码模块报告 */
+export interface JavaExportReport {
+  out_dir: string;
+  files: ExportedJavaFile[];
+}
+
+/** 单条代码与语义模型结构漂移记录 */
+export interface DriftItem {
+  category: string;
+  target: string;
+  detail: string;
+}
+
+/** Java 代码与模型架构偏离检查报告 */
+export interface CodeDriftReport {
+  in_sync: boolean;
+  scanned_files: number;
+  added_in_code: DriftItem[];
+  missing_in_code: DriftItem[];
+  signature_mismatches: DriftItem[];
+}
+
+/** Java 代码反向同步至模型与架构类图的事务结果 */
+export interface JavaSyncResult {
+  drift: CodeDriftReport;
+  applied_ops_count: number;
+  diagram_id?: string | null;
+  journal_id?: string | null;
+}
+
+/** 代码反向同步 Tauri 聚合响应 */
+export interface CodeSyncSessionResponse {
+  snapshot: SessionSnapshot;
+  result: JavaSyncResult;
+}

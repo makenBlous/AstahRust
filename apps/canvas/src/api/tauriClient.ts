@@ -12,6 +12,10 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
   BatchOp,
+  CodeDriftReport,
+  CodeSyncSessionResponse,
+  JavaCodeOptions,
+  JavaExportReport,
   JournalActor,
   NodeMoveUpdate,
   ParsedMember,
@@ -305,9 +309,64 @@ export async function exportSessionDiagram(
   });
 }
 
+/** 导出当前项目会话的纯净 Java 21 代码模块目录 */
+export async function exportSessionCode(
+  sessionId: string,
+  outDir: string,
+  options: JavaCodeOptions = {}
+): Promise<JavaExportReport> {
+  assertTauriForMutation("导出 Java 代码模块");
+  return invoke<JavaExportReport>("export_session_code", {
+    sessionId,
+    outDir,
+    options,
+  });
+}
+
+/** 扫描本地 Java 源码目录并检查代码与模型之间的结构偏离 */
+export async function inspectSessionCodeDrift(
+  sessionId: string,
+  srcDir: string,
+  options: JavaCodeOptions = {}
+): Promise<CodeDriftReport> {
+  assertTauriForMutation("检测代码与模型偏离");
+  return invoke<CodeDriftReport>("inspect_session_code_drift", {
+    sessionId,
+    srcDir,
+    options,
+  });
+}
+
+/** 将 Java 源码目录的现状反向同步回语义模型并呈现在架构类图上 */
+export async function syncSessionCodeToModel(
+  sessionId: string,
+  srcDir: string,
+  options: JavaCodeOptions = {},
+  autoLayout = true
+): Promise<CodeSyncSessionResponse> {
+  assertTauriForMutation("代码现状反向同步上图");
+  return invoke<CodeSyncSessionResponse>("sync_session_code_to_model", {
+    sessionId,
+    srcDir,
+    options,
+    autoLayout,
+  });
+}
+
 // ============================================================================
 // 系统文件对话框（仅使用 @tauri-apps/plugin-dialog）
 // ============================================================================
+
+/** 打开系统目录选择对话框（用于代码导出目标目录或源码审查目录） */
+export async function pickDirectory(title?: string): Promise<string | null> {
+  assertTauriForMutation("选择本地目录");
+  const picked = await open({
+    directory: true,
+    multiple: false,
+    title: title || "选择本地目录",
+  });
+  return typeof picked === "string" ? picked : null;
+}
 
 export async function pickOpenProjectJson(): Promise<string | null> {
   assertTauriForMutation("选择项目文件");
