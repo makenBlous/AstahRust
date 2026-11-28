@@ -18,7 +18,10 @@ description: Use when the human asks for 需求工程 from a .docx, SRS Markdown
 
 无论输入形态如何，**必须先将原始依据持久化为一等公民 `SourceDocument`**，严禁跳过原文直接凭记忆或文件名臆造需求：
 
-1. **无格式 `.docx` 输入**：先调用 `extract_docx(path)` 提取结构化 `markdown`、`sections` 与预切片的 `clauses`（含稳定 `SRC-01`, `SRC-02`... 编码、`ClauseKind` 与启发式 `annotations`）。若工具报错则立即停止并向人类报告，不得猜测正文。
+1. **无格式 `.docx` / `.emmx` 输入**：
+   - 中小文档直接调用 `extract_docx(path)` 提取结构化 `markdown`、`sections` 与预切片的 `clauses`；
+   - **百页级大型商业 SRS 或多源脑图输入**：先调用 `extract_docx(path, mode="toc", code_prefix="SRS")` 读取完整目录与各章条款编码起止区间，再按章节分页调用 `extract_docx(path, mode="section", section_query="<章节>", limit=100)` 精读正文；严禁跳过原文直接凭记忆或文件名臆造需求。
+   - **大文档零拷贝入库与区间溯源**：在 `apply_batch` 中优先使用 `{"op":"import_docx_source","ref_id":"$src_srs","docx_path":"...","title":"...","code_prefix":"SRS"}` 直接导入全部条款，可用 `set_clauses_ignored` 批量屏蔽目录/封面/模板噪声；写 `upsert_requirement` 时，`source_clause_ids` 支持直接填 `"SRS-0452"` 或闭区间 `"SRS-0450..SRS-0478"`（自动展开区间内所有非 `ignored` 条款），并通过 `query_project(scope="sources", query="unmapped_summary")` 核对尚未拆解的条款区间，逐段清零 `SRC-UNMAPPED-01`。
 2. **SRS Markdown 或口述原话输入**：按标题、段落、列表项与表格行切分为稳定 `SRC-01..` 条款，标注 `format`（`srs_markdown` 或 `plain_text`）及 `ClauseKind`（`heading` / `paragraph` / `list_item` / `table_row`）。
 3. **Michael Jackson 问题框架（Problem Frames）边界界定**：
    在筛选与拆解条款前，先厘清三元问题边界，避免范围失真：

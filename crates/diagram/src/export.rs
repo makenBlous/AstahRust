@@ -6,7 +6,8 @@
 //!   `stateDiagram-v2`、`erDiagram`、`gantt`、`flowchart LR` 与 `flowchart TD`）。
 
 use crate::layout::{
-    estimate_text_width, is_container_node, node_display_title, resolve_node_kind, visibility_symbol,
+    estimate_text_width, is_container_node, is_sequence_lifeline, node_display_title,
+    resolve_node_kind, visibility_symbol,
 };
 use astahrust_model::{
     DiagramDocument, DiagramKind, EdgePresentation, ErCardinality, ErDisplayMode,
@@ -360,6 +361,12 @@ fn render_node_svg(
 ) {
     let resolved = resolve_node_kind(el, node);
     let _ = writeln!(svg, r#"  <g data-node-id="{}">"#, escape_xml(&node.id));
+
+    if diag.kind == DiagramKind::Sequence && is_sequence_lifeline(el, node) {
+        render_lifeline_svg(svg, node, el);
+        let _ = writeln!(svg, "  </g>");
+        return;
+    }
 
     match resolved {
         Some(SemanticKind::InitialNode | SemanticKind::InitialState) => {
@@ -1818,10 +1825,7 @@ fn compute_sequence_activations<'a>(
         .iter()
         .filter(|n| {
             let el = n.element_id.as_deref().and_then(|id| elements.get(id));
-            matches!(
-                resolve_node_kind(el, n),
-                Some(SemanticKind::Lifeline | SemanticKind::Actor)
-            )
+            is_sequence_lifeline(el, n)
         })
         .map(|n| n.id.as_str())
         .collect();
@@ -2745,10 +2749,7 @@ fn export_mermaid_sequence(doc: &ProjectDocument, diag: &DiagramDocument) -> Str
         .iter()
         .filter(|n| {
             let el = n.element_id.as_deref().and_then(|id| doc.elements.get(id));
-            matches!(
-                resolve_node_kind(el, n),
-                Some(SemanticKind::Lifeline | SemanticKind::Actor)
-            )
+            is_sequence_lifeline(el, n)
         })
         .collect();
     participants.sort_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.id.cmp(&b.id)));
@@ -2969,6 +2970,43 @@ fn export_mermaid_er(doc: &ProjectDocument, diag: &DiagramDocument) -> String {
             out,
             "    {src} {left_card}{line_kind}{right_card} {tgt} : \"{text}\""
         );
+    }
+
+    // 对 Chen 氏概念 ER 中的 ErRelationship 菱形中转节点做投影折叠，导出实体间连接关系
+    for rel_node in &diag.nodes {
+        let rel_el = rel_node
+            .element_id
+            .as_deref()
+            .and_then(|id| doc.elements.get(id));
+        if resolve_node_kind(rel_el, rel_node) != Some(SemanticKind::ErRelationship) {
+            continue;
+        }
+        let rel_title = node_display_title(rel_el, rel_node);
+        let mut connected_entities: Vec<(String, String)> = Vec::new();
+        for edge in &diag.edges {
+            let (other_id, role_label) = if edge.source_node_id == rel_node.id {
+                (&edge.target_node_id, compose_edge_label(edge, edge.relation_id.as_deref().and_then(|id| doc.relations.get(id))))
+            } else if edge.target_node_id == rel_node.id {
+                (&edge.source_node_id, compose_edge_label(edge, edge.relation_id.as_deref().and_then(|id| doc.relations.get(id))))
+            } else {
+                continue;
+            };
+            if let Some(eid) = id_map.get(other_id.as_str()) {
+                connected_entities.push((eid.clone(), role_label));
+            }
+        }
+        if connected_entities.len() >= 2 {
+            let (ref src, ref c1) = connected_entities[0];
+            for (tgt, c2) in connected_entities.iter().skip(1) {
+                let card_txt = if c1.is_empty() && c2.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({}:{})", if c1.is_empty() { "*" } else { c1 }, if c2.is_empty() { "*" } else { c2 })
+                };
+                let label = escape_mermaid_label(&format!("{rel_title}{card_txt}"));
+                let _ = writeln!(out, "    {src} ||--o{{ {tgt} : \"{label}\"");
+            }
+        }
     }
 
     out

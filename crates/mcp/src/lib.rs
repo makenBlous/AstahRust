@@ -19,9 +19,10 @@ use astahrust_model::{
     RequirementStatus, SemanticKind, ValidationSeverity, Visibility,
 };
 use astahrust_project::{
-    apply_batch, compute_traceability, create_project, export_java_modules, extract_docx,
-    inspect_java_drift, load_project, rollback_journal, save_project_atomic, sync_java_to_model,
-    validate_rules, BatchOp, JavaCodeOptions, ProjectError,
+    apply_batch, compute_traceability, create_project, export_java_modules,
+    extract_docx_with_prefix, inspect_java_drift, load_project, rollback_journal,
+    save_project_atomic, sync_java_to_model, validate_rules, BatchOp, JavaCodeOptions,
+    ProjectError,
 };
 use serde_json::{json, Value};
 
@@ -121,24 +122,146 @@ pub fn call_tool(name: &str, arguments: &Value) -> Result<Value, String> {
 
 fn handle_extract_docx(args: &Value) -> Result<Value, String> {
     let path = path_arg(args)?;
-    let docx = extract_docx(&path).map_err(project_err)?;
-    let sections: Vec<Value> = docx
-        .sections
-        .into_iter()
-        .map(|sec| {
-            json!({
-                "heading": sec.heading,
-                "level": sec.level,
-                "body": sec.body,
-            })
-        })
-        .collect();
-    let clauses = serde_json::to_value(&docx.clauses).map_err(|e| e.to_string())?;
-    Ok(json!({
-        "markdown": docx.markdown,
-        "sections": sections,
-        "clauses": clauses,
-    }))
+    let mode = optional_nonempty_string_arg(args, "mode")?;
+    let section_query = optional_nonempty_string_arg(args, "section_query")?;
+    let offset = optional_usize_arg(args, "offset")?.unwrap_or(0);
+    let limit = optional_usize_arg(args, "limit")?;
+    let code_prefix = optional_nonempty_string_arg(args, "code_prefix")?;
+
+    let docx = extract_docx_with_prefix(&path, code_prefix.as_deref().unwrap_or("SRC"))
+        .map_err(project_err)?;
+    let total_clauses = docx.clauses.len();
+    let active_clauses = docx.clauses.iter().filter(|c| !c.ignored).count();
+
+    match mode.as_deref().unwrap_or("full") {
+        "toc" => {
+            let mut section_stats: Vec<Value> = Vec::new();
+            let mut cursor = 0usize;
+            for (sec_idx, sec) in docx.sections.iter().enumerate() {
+                let start_pos = docx.clauses[cursor..]
+                    .iter()
+                    .position(|c| !c.ignored && c.section.ends_with(&sec.heading))
+                    .map(|p| cursor + p);
+                let next_heading = docx.sections.get(sec_idx + 1).map(|s| s.heading.as_str());
+                let (cnt, start_code, end_code) = if let Some(sp) = start_pos {
+                    let ep = next_heading
+                        .and_then(|nh| {
+                            docx.clauses[sp + 1..]
+                                .iter()
+                                .position(|c| {
+                                    !c.ignored
+                                        && matches!(c.kind, astahrust_model::ClauseKind::Heading)
+                                        && c.text == nh
+                                })
+                                .map(|p| sp + 1 + p)
+                        })
+                        .unwrap_or(docx.clauses.len());
+                    cursor = ep;
+                    let active_slice: Vec<_> = docx.clauses[sp..ep]
+                        .iter()
+                        .filter(|c| !c.ignored)
+                        .collect();
+                    (
+                        active_slice.len(),
+                        active_slice.first().map(|c| c.code.clone()),
+                        active_slice.last().map(|c| c.code.clone()),
+                    )
+                } else {
+                    (0, None, None)
+                };
+                section_stats.push(json!({
+                    "heading": sec.heading,
+                    "level": sec.level,
+                    "clause_count": cnt,
+                    "start_code": start_code,
+                    "end_code": end_code,
+                }));
+            }
+            Ok(json!({
+                "mode": "toc",
+                "format": docx.format,
+                "total_clauses": total_clauses,
+                "active_clauses": active_clauses,
+                "ignored_clauses": total_clauses.saturating_sub(active_clauses),
+                "section_count": docx.sections.len(),
+                "sections": section_stats,
+            }))
+        }
+        "section" => {
+            let q_lower = section_query.as_deref().unwrap_or("").to_ascii_lowercase();
+            let filtered: Vec<_> = docx
+                .clauses
+                .into_iter()
+                .filter(|c| !c.ignored)
+                .filter(|c| {
+                    q_lower.is_empty()
+                        || c.section.to_ascii_lowercase().contains(&q_lower)
+                        || c.text.to_ascii_lowercase().contains(&q_lower)
+                })
+                .collect();
+            let matched_total = filtered.len();
+            let page_limit = limit.unwrap_or(120);
+            let page: Vec<_> = filtered
+                .into_iter()
+                .skip(offset)
+                .take(page_limit)
+                .collect();
+            let sections: Vec<Value> = docx
+                .sections
+                .into_iter()
+                .filter(|sec| q_lower.is_empty() || sec.heading.to_ascii_lowercase().contains(&q_lower))
+                .map(|sec| {
+                    json!({
+                        "heading": sec.heading,
+                        "level": sec.level,
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "mode": "section",
+                "format": docx.format,
+                "matched_total": matched_total,
+                "offset": offset,
+                "returned": page.len(),
+                "sections": sections,
+                "clauses": page,
+            }))
+        }
+        "full" => {
+            let sections: Vec<Value> = docx
+                .sections
+                .into_iter()
+                .map(|sec| {
+                    json!({
+                        "heading": sec.heading,
+                        "level": sec.level,
+                        "body": sec.body,
+                    })
+                })
+                .collect();
+            let clauses = if offset > 0 || limit.is_some() {
+                let page_limit = limit.unwrap_or(total_clauses);
+                let slice: Vec<_> = docx
+                    .clauses
+                    .into_iter()
+                    .skip(offset)
+                    .take(page_limit)
+                    .collect();
+                serde_json::to_value(slice).map_err(|e| e.to_string())?
+            } else {
+                serde_json::to_value(&docx.clauses).map_err(|e| e.to_string())?
+            };
+            Ok(json!({
+                "format": docx.format,
+                "total_clauses": total_clauses,
+                "active_clauses": active_clauses,
+                "markdown": docx.markdown,
+                "sections": sections,
+                "clauses": clauses,
+            }))
+        }
+        other => Err(format!("不支持的 extract_docx mode `{other}`（可选 full/toc/section）")),
+    }
 }
 
 fn handle_create_project(args: &Value) -> Result<Value, String> {
@@ -162,6 +285,9 @@ fn handle_query_project(args: &Value) -> Result<Value, String> {
     let kind = optional_string_arg(args, "kind")?;
     let element_id = optional_string_arg(args, "element_id")?;
     let requirement_id = optional_string_arg(args, "requirement_id")?;
+    let query = optional_nonempty_string_arg(args, "query")?;
+    let offset = optional_usize_arg(args, "offset")?.unwrap_or(0);
+    let limit = optional_usize_arg(args, "limit")?;
 
     let doc = load_project(&path).map_err(project_err)?;
     query_project_doc(
@@ -171,9 +297,13 @@ fn handle_query_project(args: &Value) -> Result<Value, String> {
         kind.as_deref(),
         element_id.as_deref(),
         requirement_id.as_deref(),
+        query.as_deref(),
+        offset,
+        limit,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn query_project_doc(
     doc: &ProjectDocument,
     scope: &str,
@@ -181,6 +311,9 @@ fn query_project_doc(
     kind: Option<&str>,
     element_id: Option<&str>,
     requirement_id: Option<&str>,
+    query: Option<&str>,
+    offset: usize,
+    limit: Option<usize>,
 ) -> Result<Value, String> {
     match scope {
         "summary" => {
@@ -275,8 +408,86 @@ fn query_project_doc(
             }
         }
         "sources" => {
-            let sources: Vec<_> = doc.source_documents.values().collect();
-            Ok(json!({ "sources": sources }))
+            if query == Some("unmapped_summary") {
+                let mapped_ids: HashSet<&str> = doc
+                    .requirements
+                    .values()
+                    .flat_map(|r| r.source_clause_ids.iter().map(String::as_str))
+                    .collect();
+                let mut summaries = Vec::new();
+                let page_limit = limit.unwrap_or(60);
+                for src in doc.source_documents.values() {
+                    let active: Vec<(usize, &astahrust_model::SourceClause)> = src
+                        .clauses
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, c)| !c.ignored)
+                        .collect();
+                    let unmapped: Vec<(usize, &astahrust_model::SourceClause)> = active
+                        .iter()
+                        .copied()
+                        .filter(|(_, c)| !mapped_ids.contains(c.id.as_str()))
+                        .collect();
+                    let ranges = collapse_clause_ranges(&unmapped);
+                    let samples: Vec<Value> = unmapped
+                        .iter()
+                        .skip(offset)
+                        .take(page_limit)
+                        .map(|(_, c)| {
+                            json!({
+                                "id": c.id,
+                                "code": c.code,
+                                "kind": c.kind,
+                                "section": c.section,
+                                "text": c.text,
+                            })
+                        })
+                        .collect();
+                    summaries.push(json!({
+                        "id": src.id,
+                        "title": src.title,
+                        "format": src.format,
+                        "total_clauses": src.clauses.len(),
+                        "active_clauses": active.len(),
+                        "ignored_clauses": src.clauses.len().saturating_sub(active.len()),
+                        "mapped_active_clauses": active.len().saturating_sub(unmapped.len()),
+                        "unmapped_active_count": unmapped.len(),
+                        "unmapped_ranges": ranges,
+                        "sample_unmapped": samples,
+                    }));
+                }
+                Ok(json!({ "sources_summary": summaries }))
+            } else if query.is_some() || offset > 0 || limit.is_some() {
+                let q_lower = query.unwrap_or("").to_ascii_lowercase();
+                let page_limit = limit.unwrap_or(100);
+                let mut rows = Vec::new();
+                for src in doc.source_documents.values() {
+                    let matched: Vec<_> = src
+                        .clauses
+                        .iter()
+                        .filter(|c| !c.ignored)
+                        .filter(|c| {
+                            q_lower.is_empty()
+                                || c.section.to_ascii_lowercase().contains(&q_lower)
+                                || c.text.to_ascii_lowercase().contains(&q_lower)
+                                || c.code.to_ascii_lowercase().contains(&q_lower)
+                        })
+                        .collect();
+                    let matched_total = matched.len();
+                    let page: Vec<_> = matched.into_iter().skip(offset).take(page_limit).collect();
+                    rows.push(json!({
+                        "id": src.id,
+                        "title": src.title,
+                        "format": src.format,
+                        "matched_total": matched_total,
+                        "clauses": page,
+                    }));
+                }
+                Ok(json!({ "sources": rows }))
+            } else {
+                let sources: Vec<_> = doc.source_documents.values().collect();
+                Ok(json!({ "sources": sources }))
+            }
         }
         "glossary" => {
             let glossary: Vec<_> = doc.glossary.values().collect();
@@ -848,6 +1059,51 @@ fn optional_bool_arg(args: &Value, key: &str) -> Result<Option<bool>, String> {
     }
 }
 
+fn optional_usize_arg(args: &Value, key: &str) -> Result<Option<usize>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .map(|v| Some(v as usize))
+            .ok_or_else(|| format!("参数 `{key}` 必须为非负整数")),
+        Some(_) => Err(format!("参数 `{key}` 必须为非负整数")),
+    }
+}
+
+fn collapse_clause_ranges(items: &[(usize, &astahrust_model::SourceClause)]) -> Vec<String> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let mut ranges = Vec::new();
+    let mut start_idx = items[0].0;
+    let mut prev_idx = items[0].0;
+    let mut start_code = items[0].1.code.as_str();
+    let mut prev_code = items[0].1.code.as_str();
+
+    for &(idx, c) in items.iter().skip(1) {
+        if idx == prev_idx + 1 {
+            prev_idx = idx;
+            prev_code = c.code.as_str();
+        } else {
+            if start_idx == prev_idx {
+                ranges.push(start_code.to_string());
+            } else {
+                ranges.push(format!("{start_code}..{prev_code}"));
+            }
+            start_idx = idx;
+            prev_idx = idx;
+            start_code = c.code.as_str();
+            prev_code = c.code.as_str();
+        }
+    }
+    if start_idx == prev_idx {
+        ranges.push(start_code.to_string());
+    } else {
+        ranges.push(format!("{start_code}..{prev_code}"));
+    }
+    ranges
+}
+
 fn optional_string_array_arg(args: &Value, key: &str) -> Result<Vec<String>, String> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(Vec::new()),
@@ -880,11 +1136,16 @@ fn tool_specs() -> Vec<Value> {
     vec![
         tool(
             "extract_docx",
-            "解析 .docx 需求文档，提取保留标题/列表/表格的 Markdown、章节结构以及带稳定 SRC-xx 编号和词性标注的 SourceClause 条款切片。",
+            "解析 .docx 或 .emmx 需求文档，支持按 mode=toc（目录大纲） / mode=section（章节分页切片） / mode=full 返回 Markdown、层级章节与带稳定编号和词性标注的 SourceClause 条款。",
             json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": ".docx 文件路径。" }
+                    "path": { "type": "string", "description": ".docx 或 .emmx 文件路径。" },
+                    "mode": { "type": "string", "enum": ["full", "toc", "section"], "description": "提取模式：full（默认全量）、toc（仅章节目录统计）、section（按 section_query 与分页返回切片）。" },
+                    "section_query": { "type": "string", "description": "mode=section 时的章节/内容关键词过滤。" },
+                    "offset": { "type": "integer", "minimum": 0, "description": "可选条款分页偏移量。" },
+                    "limit": { "type": "integer", "minimum": 1, "description": "可选条款分页返回条数上限。" },
+                    "code_prefix": { "type": "string", "description": "可选条款编号前缀（默认 SRC，例如 SRS / RAW / EMMX）。" }
                 },
                 "required": ["path"],
                 "additionalProperties": false
@@ -930,7 +1191,10 @@ fn tool_specs() -> Vec<Value> {
                     "diagram_id": { "type": "string", "description": "可选图表 ID（scope=diagram 时定位单张图表）。" },
                     "kind": { "type": "string", "description": "可选类型过滤（元素/关系/图表/需求类别或状态）。" },
                     "element_id": { "type": "string", "description": "可选语义元素 ID 过滤。" },
-                    "requirement_id": { "type": "string", "description": "可选需求 ID 或编号过滤。" }
+                    "requirement_id": { "type": "string", "description": "可选需求 ID 或编号过滤。" },
+                    "query": { "type": "string", "description": "scope=sources 时传 unmapped_summary 可汇总未拆解有效条款区间；或传章节/正文过滤词。" },
+                    "offset": { "type": "integer", "minimum": 0, "description": "scope=sources 时的分页偏移。" },
+                    "limit": { "type": "integer", "minimum": 1, "description": "scope=sources 时的返回数量上限。" }
                 },
                 "required": ["path", "scope"],
                 "additionalProperties": false
@@ -938,7 +1202,7 @@ fn tool_specs() -> Vec<Value> {
         ),
         tool(
             "apply_batch",
-            "以整批原子事务提交一组强类型 BatchOp（支持 $ref 临时变量、需求基线、confirm_requirement、provision_ooad_member 及图表投影），校验全部引用不变量并记录可回滚日志。",
+            "以整批原子事务提交一组强类型 BatchOp（支持 $ref 临时变量、import_docx_source 原生导入大文档、confirm_requirement、provision_ooad_member 及图表投影），校验全部引用不变量并记录可回滚日志。",
             json!({
                 "type": "object",
                 "properties": {
@@ -956,6 +1220,8 @@ fn tool_specs() -> Vec<Value> {
                                         "upsert_package",
                                         "delete_package",
                                         "upsert_source_document",
+                                        "import_docx_source",
+                                        "set_clauses_ignored",
                                         "delete_source_document",
                                         "upsert_glossary_term",
                                         "delete_glossary_term",

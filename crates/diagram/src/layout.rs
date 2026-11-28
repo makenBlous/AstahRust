@@ -62,15 +62,9 @@ pub(crate) fn visibility_symbol(vis: Visibility) -> &'static str {
     }
 }
 
-/// 解析节点实际代表的语义类型（优先读取 [`SemanticElement::kind`]，无绑定元素时按 `node_type` 推断）。
-pub(crate) fn resolve_node_kind(
-    el: Option<&SemanticElement>,
-    node: &NodePresentation,
-) -> Option<SemanticKind> {
-    if let Some(element) = el {
-        return Some(element.kind);
-    }
-    let normalized = node.node_type.trim().to_ascii_lowercase().replace('-', "_");
+/// 仅按画布投影的 `node_type` 字符串推断视觉节点语义。
+fn kind_from_node_type(node_type: &str) -> Option<SemanticKind> {
+    let normalized = node_type.trim().to_ascii_lowercase().replace('-', "_");
     match normalized.as_str() {
         "class" => Some(SemanticKind::Class),
         "interface" => Some(SemanticKind::Interface),
@@ -116,6 +110,17 @@ pub(crate) fn resolve_node_kind(
     }
 }
 
+/// 解析节点实际代表的语义类型（优先读取 [`SemanticElement::kind`]，无绑定元素时按 `node_type` 推断）。
+pub(crate) fn resolve_node_kind(
+    el: Option<&SemanticElement>,
+    node: &NodePresentation,
+) -> Option<SemanticKind> {
+    if let Some(element) = el {
+        return Some(element.kind);
+    }
+    kind_from_node_type(&node.node_type)
+}
+
 /// 判断节点是否为容器节点（`SystemBoundary` 或 `Swimlane`）。
 pub(crate) fn is_container_node(el: Option<&SemanticElement>, node: &NodePresentation) -> bool {
     matches!(
@@ -124,10 +129,23 @@ pub(crate) fn is_container_node(el: Option<&SemanticElement>, node: &NodePresent
     )
 }
 
-/// 判断节点在时序图中是否作为生命线参与水平排布。
-fn is_sequence_lifeline(el: Option<&SemanticElement>, node: &NodePresentation) -> bool {
+/// 判断节点在时序图中是否作为生命线参与水平排布（兼容跨图复用 `Class`/`Service`/`Interface` 作为生命线投影）。
+pub(crate) fn is_sequence_lifeline(
+    el: Option<&SemanticElement>,
+    node: &NodePresentation,
+) -> bool {
+    let resolved = resolve_node_kind(el, node);
+    if matches!(
+        resolved,
+        Some(SemanticKind::CombinedFragment | SemanticKind::Note | SemanticKind::Text)
+    ) {
+        return false;
+    }
     matches!(
-        resolve_node_kind(el, node),
+        kind_from_node_type(&node.node_type),
+        Some(SemanticKind::Lifeline | SemanticKind::Actor)
+    ) || matches!(
+        resolved,
         Some(SemanticKind::Lifeline | SemanticKind::Actor)
     )
 }
@@ -188,6 +206,15 @@ pub fn estimate_node_size(
     if node.view.collapsed {
         let w = (title_w + 40.0).clamp(130.0, 320.0);
         return (w, 42.0);
+    }
+
+    if kind == DiagramKind::Sequence && is_sequence_lifeline(el, node) {
+        let stereo_w = el
+            .and_then(|e| e.stereotypes.first())
+            .map(|s| estimate_text_width(s, 7.2) + 24.0)
+            .unwrap_or(0.0);
+        let w = (title_w.max(stereo_w) + 40.0).clamp(132.0, 280.0);
+        return (w, 260.0);
     }
 
     match resolved_kind {

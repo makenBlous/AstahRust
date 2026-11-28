@@ -22,7 +22,7 @@ pub use batch::{
 };
 pub use docx::{
     annotate_clause_pos, draft_requirements_from_clauses, draft_requirements_preview,
-    extract_docx, slice_plain_text_clauses, DocxDocument, DocxSection,
+    extract_docx, extract_docx_with_prefix, slice_plain_text_clauses, DocxDocument, DocxSection,
 };
 pub use java_code::{
     export_java_modules, inspect_java_drift, sync_java_to_model, CodeDriftReport, DriftItem,

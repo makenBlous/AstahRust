@@ -526,3 +526,75 @@ fn full_v2_workflow_validation_ooad_provision_layout_export_and_rollback() {
         call_tool("query_project", &json!({ "path": p, "scope": "requirements" })).unwrap();
     assert_eq!(reqs_after_rb["requirements"][0]["status"], "assumption");
 }
+
+#[test]
+fn extract_docx_toc_section_and_unmapped_summary_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let docx_path = dir.path().join("chinese_styles.docx");
+    let doc_xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+        <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>1 主动语音关怀</w:t></w:r></w:p>
+        <w:p><w:r><w:t>22:00-06:00 免打扰窗口内禁止主动发起闲聊。</w:t></w:r></w:p>
+        <w:p><w:r><w:t>跌倒检测触发后必须在 5 秒内发起确认询问。</w:t></w:r></w:p>
+    </w:body></w:document>"#
+        .as_bytes();
+    write_minimal_docx(&docx_path, doc_xml);
+
+    let toc = call_tool(
+        "extract_docx",
+        &json!({ "path": docx_path.to_string_lossy(), "mode": "toc", "code_prefix": "TST" }),
+    )
+    .unwrap();
+    assert_eq!(toc["mode"], "toc");
+    assert_eq!(toc["section_count"], 1);
+    assert_eq!(toc["sections"][0]["start_code"], "TST-01");
+    assert_eq!(toc["sections"][0]["end_code"], "TST-03");
+
+    let sec = call_tool(
+        "extract_docx",
+        &json!({ "path": docx_path.to_string_lossy(), "mode": "section", "section_query": "主动语音", "code_prefix": "TST" }),
+    )
+    .unwrap();
+    assert_eq!(sec["returned"], 3);
+
+    let proj_path = dir.path().join("unmapped.json");
+    let p = proj_path.to_string_lossy().to_string();
+    call_tool("create_project", &json!({ "path": p, "name": "UnmappedCheck" })).unwrap();
+    call_tool(
+        "apply_batch",
+        &json!({
+            "path": p,
+            "summary": "导入测试文档与部分需求",
+            "ops": [
+                {
+                    "op": "import_docx_source",
+                    "ref_id": "$src",
+                    "docx_path": docx_path.to_string_lossy(),
+                    "title": "测试规格",
+                    "code_prefix": "TST"
+                },
+                {
+                    "op": "upsert_requirement",
+                    "code": "BR-01",
+                    "category": "business_rule",
+                    "priority": "P0",
+                    "status": "confirmed",
+                    "title": "夜间免打扰拦截",
+                    "description": "在免打扰窗口内系统应当禁止闲聊",
+                    "source_clause_ids": ["TST-01", "TST-02"],
+                    "acceptance_criteria": [],
+                    "ooad": { "objects": [], "behaviors": [], "attributes": [], "metrics": [] }
+                }
+            ]
+        }),
+    )
+    .unwrap();
+
+    let summary = call_tool(
+        "query_project",
+        &json!({ "path": p, "scope": "sources", "query": "unmapped_summary" }),
+    )
+    .unwrap();
+    let doc_sum = &summary["sources_summary"][0];
+    assert_eq!(doc_sum["unmapped_active_count"], 1);
+    assert_eq!(doc_sum["unmapped_ranges"], json!(["TST-03"]));
+}

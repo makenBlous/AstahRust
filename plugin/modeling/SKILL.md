@@ -22,10 +22,10 @@ description: 当人给出与本工具无关的 Word 需求（.docx）、Markdown
 
 | 工具名 | 核心职责 | 精确参数契约 |
 | :--- | :--- | :--- |
-| `extract_docx` | 解析 `.docx` 提取 Markdown、章节与带 `SRC-xx` 和词性标注的条款 | `path` |
+| `extract_docx` | 解析 `.docx`/`.emmx` 文档，支持 `toc` 目录大纲、`section` 分章切片与全量条款提取 | `path`, `mode?` (`"full" \| "toc" \| "section"`), `section_query?`, `offset?`, `limit?`, `code_prefix?` |
 | `create_project` | 初始化空 `schema_version = 2` 项目 JSON（路径已存在时禁止覆盖） | `path`, `name`, `description?` |
-| `query_project` | 只读查询工程摘要、包、元素、关系、图表、源文档、词典、需求、追溯报告与架构总览 | `path`, `scope`, `diagram_id?`, `kind?`, `element_id?`, `requirement_id?` |
-| `apply_batch` | **唯一写操作事务入口**（支持 `$ref` 前向绑定、全量不变量校验与日志记录） | `path`, `summary`, `ops[]` |
+| `query_project` | 只读查询工程摘要、包、元素、关系、图表、源文档未拆解区间、词典、需求、追溯报告与架构总览 | `path`, `scope`, `diagram_id?`, `kind?`, `element_id?`, `requirement_id?`, `query?`, `offset?`, `limit?` |
+| `apply_batch` | **唯一写操作事务入口**（支持 `import_docx_source` 大文档入库、`set_clauses_ignored`、`$ref` 前向绑定、全量不变量校验与日志记录） | `path`, `summary`, `ops[]` |
 | `auto_layout` | 按图种执行确定性自动布局并原子保存，默认保护人类 `pinned` 坐标 | `path`, `diagram_id`, `preserve_pinned?` |
 | `validate_project` | 执行全量 10 类正反向静态规则校验并返回四级覆盖率漏斗指标 | `path` |
 | `rollback_journal` | 回滚指定 `journal_id`（或最近一条事务）执行前的项目快照 | `path`, `journal_id?` |

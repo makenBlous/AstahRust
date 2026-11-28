@@ -109,6 +109,7 @@ pub struct PackageNode {
 #[serde(rename_all = "snake_case")]
 pub enum SourceFormat {
     Docx,
+    Emmx,
     SrsMarkdown,
     PlainText,
 }

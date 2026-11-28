@@ -5,7 +5,7 @@
  * 及 `apps/canvas/src-tauri/src/state.rs` 保持 100% 字段对齐（snake_case）。
  */
 
-export type SourceFormat = "docx" | "srs_markdown" | "plain_text";
+export type SourceFormat = "docx" | "emmx" | "srs_markdown" | "plain_text";
 
 export type ClauseKind = "heading" | "paragraph" | "table_row" | "list_item";
 
@@ -501,6 +501,20 @@ export type BatchOp =
       raw_path?: string | null;
       imported_at?: string;
       clauses: SourceClause[];
+    }
+  | {
+      op: "import_docx_source";
+      ref_id?: string | null;
+      id?: string | null;
+      docx_path: string;
+      title: string;
+      code_prefix?: string | null;
+    }
+  | {
+      op: "set_clauses_ignored";
+      source_id: string;
+      clause_codes: string[];
+      ignored: boolean;
     }
   | { op: "delete_source_document"; id: string }
   | {

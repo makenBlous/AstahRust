@@ -976,3 +976,62 @@ fn conceptual_er_traceability_and_scaffold_sequence_bounds() {
         .values()
         .any(|e| e.kind == SemanticKind::ErEntity));
 }
+
+#[test]
+fn import_docx_emmx_and_clause_range_resolution_work_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let emmx = dir.path().join("mind.emmx");
+    {
+        let f = std::fs::File::create(&emmx).unwrap();
+        let mut w = zip::ZipWriter::new(f);
+        w.start_file("page/page.xml", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        w.write_all(
+            r#"<?xml version="1.0" encoding="UTF-8"?><Page><Shape ID="1"><TextBlock><Text><pp><tp>安伴APP</tp></pp><pp><tp>3.1 模块化堆叠架构设计</tp></pp></Text></TextBlock></Shape></Page>"#
+                .as_bytes(),
+        )
+        .unwrap();
+        w.finish().unwrap();
+    }
+
+    let proj_path = dir.path().join("anban.json");
+    create_project(&proj_path, "Anban", "test").unwrap();
+    apply_batch(
+        &proj_path,
+        JournalActor::Agent,
+        "导入 EMMX 并按区间编码绑定需求",
+        vec![
+            BatchOp::ImportDocxSource {
+                ref_id: Some("$src_emmx".into()),
+                id: None,
+                docx_path: emmx.to_string_lossy().to_string(),
+                title: "安伴APP脑图".into(),
+                code_prefix: Some("EMMX".into()),
+            },
+            BatchOp::UpsertRequirement {
+                ref_id: Some("$req_1".into()),
+                id: None,
+                code: "NFR-01".into(),
+                category: RequirementCategory::NonFunctional,
+                priority: RequirementPriority::P0,
+                status: RequirementStatus::Confirmed,
+                title: "模块化低耦合架构".into(),
+                description: "系统应当采用模块化低耦合架构".into(),
+                probe_dimension: None,
+                gap_note: None,
+                source_clause_ids: vec!["EMMX-01..EMMX-02".into()],
+                acceptance_criteria: vec![],
+                ooad: OoadExtraction::default(),
+                stakeholder: None,
+            },
+        ],
+    )
+    .unwrap();
+
+    let doc = load_project(&proj_path).unwrap();
+    let src = doc.source_documents.values().next().unwrap();
+    assert_eq!(src.format, SourceFormat::Emmx);
+    assert_eq!(src.clauses.len(), 2);
+    let req = doc.requirements.values().next().unwrap();
+    assert_eq!(req.source_clause_ids.len(), 2);
+}

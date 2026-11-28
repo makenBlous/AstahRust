@@ -1,10 +1,10 @@
-//! `.docx` 流式结构化解析、纯文本条款切片与启发式 Abbott OOAD 初稿提取。
+//! `.docx` / `.emmx` 流式结构化解析、纯文本条款切片与启发式 Abbott OOAD 初稿提取。
 //!
-//! 基于 `zip` + `quick-xml` 流式读取 `word/document.xml`，还原标题层级（`Heading1..6`）、
-//! 列表项、正文与 Markdown 表格，并生成带稳定 `SRC-xx` 编号及启发式词性标注的
-//! [`SourceClause`] 列表。
+//! 基于 `zip` + `quick-xml` 流式读取 `word/styles.xml` 与 `word/document.xml`（以及 MindMaster
+//! `.emmx` 的 `page/page.xml`），精确还原中英文标题层级、列表项、正文与 Markdown 表格，自动识别
+//! 目录（TOC）与表头噪声为 `ignored = true`，生成稳定编号及启发式词性标注的 [`SourceClause`] 列表。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -13,7 +13,7 @@ use astahrust_model::{
     AcceptanceCriterion, ClauseAnnotation, ClauseKind, GlossaryTerm, OoadExtraction,
     OoadMemberKind, OoadMemberRef, OoadMetric, OoadObjectRef, PosKind, ProjectDocument,
     RequirementCategory, RequirementPriority, RequirementSpec, RequirementStatus, SemanticKind,
-    SourceClause,
+    SourceClause, SourceFormat,
 };
 use quick_xml::events::Event;
 use quick_xml::{Reader, XmlVersion};
@@ -28,36 +28,142 @@ pub struct DocxSection {
     pub body: String,
 }
 
-/// `.docx` 解析完整产物。
+/// `.docx` / `.emmx` 解析完整产物。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DocxDocument {
+    pub format: SourceFormat,
     pub markdown: String,
     pub sections: Vec<DocxSection>,
     pub clauses: Vec<SourceClause>,
 }
 
-/// 解析 `.docx` 文件，提取保留标题层级、列表与表格的 Markdown、章节结构及条款切片。
+/// 解析 `.docx` 或 `.emmx` 文件（默认条款编号前缀 `"SRC"`）。
 pub fn extract_docx(path: &Path) -> Result<DocxDocument, ProjectError> {
+    extract_docx_with_prefix(path, "SRC")
+}
+
+/// 解析 `.docx` 或 `.emmx` 文件，按指定 `code_prefix` 生成稳定递增条款编码（如 `SRS-0001` / `RAW-01`）。
+pub fn extract_docx_with_prefix(
+    path: &Path,
+    code_prefix: &str,
+) -> Result<DocxDocument, ProjectError> {
+    let prefix = if code_prefix.trim().is_empty() {
+        "SRC"
+    } else {
+        code_prefix.trim()
+    };
     let file = File::open(path).map_err(|err| {
-        ProjectError::DocxError(format!("无法打开 docx 文件 {}: {err}", path.display()))
+        ProjectError::DocxError(format!("无法打开文档 {}: {err}", path.display()))
     })?;
     let mut archive = zip::ZipArchive::new(file)
-        .map_err(|err| ProjectError::DocxError(format!("无效的 docx 压缩包: {err}")))?;
-    let mut entry = archive
-        .by_name("word/document.xml")
-        .map_err(|_| ProjectError::DocxError("docx 缺少 word/document.xml".to_string()))?;
+        .map_err(|err| ProjectError::DocxError(format!("无效的文档压缩包: {err}")))?;
 
-    let mut xml = String::new();
-    entry
-        .read_to_string(&mut xml)
-        .map_err(|err| ProjectError::DocxError(format!("读取 word/document.xml 失败: {err}")))?;
+    if archive.by_name("word/document.xml").is_ok() {
+        let styles_xml = read_optional_zip_entry(&mut archive, "word/styles.xml");
+        let style_roles = styles_xml
+            .as_deref()
+            .map(parse_styles_roles)
+            .unwrap_or_default();
+        let mut entry = archive
+            .by_name("word/document.xml")
+            .map_err(|_| ProjectError::DocxError("docx 缺少 word/document.xml".to_string()))?;
+        let mut xml = String::new();
+        entry
+            .read_to_string(&mut xml)
+            .map_err(|err| ProjectError::DocxError(format!("读取 word/document.xml 失败: {err}")))?;
+        return parse_word_document_xml(&xml, &style_roles, prefix);
+    }
 
-    parse_word_document_xml(&xml)
+    if archive.by_name("page/page.xml").is_ok() {
+        let mut entry = archive
+            .by_name("page/page.xml")
+            .map_err(|_| ProjectError::DocxError("emmx 缺少 page/page.xml".to_string()))?;
+        let mut xml = String::new();
+        entry
+            .read_to_string(&mut xml)
+            .map_err(|err| ProjectError::DocxError(format!("读取 page/page.xml 失败: {err}")))?;
+        return parse_emmx_page_xml(&xml, prefix);
+    }
+
+    Err(ProjectError::DocxError(
+        "文档既不包含 word/document.xml 也不包含 page/page.xml".to_string(),
+    ))
+}
+
+fn read_optional_zip_entry(archive: &mut zip::ZipArchive<File>, name: &str) -> Option<String> {
+    let mut entry = archive.by_name(name).ok()?;
+    let mut out = String::new();
+    entry.read_to_string(&mut out).ok()?;
+    Some(out)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StyleRole {
+    Heading(u8),
+    Toc,
+}
+
+fn parse_styles_roles(styles_xml: &str) -> BTreeMap<String, StyleRole> {
+    let mut roles = BTreeMap::new();
+    let mut reader = Reader::from_str(styles_xml);
+    reader.config_mut().trim_text(false);
+
+    let mut cur_id: Option<String> = None;
+    let mut cur_name: Option<String> = None;
+    let mut cur_outline: Option<u8> = None;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
+                match local_name(e.name().as_ref()) {
+                    "style" => {
+                        cur_id = attr_val(e, "styleId");
+                        cur_name = None;
+                        cur_outline = None;
+                    }
+                    "name" if cur_id.is_some() => {
+                        cur_name = attr_val(e, "val");
+                    }
+                    "outlineLvl" if cur_id.is_some() => {
+                        if let Some(v) = attr_val(e, "val").and_then(|s| s.parse::<u8>().ok()) {
+                            cur_outline = Some((v + 1).clamp(1, 6));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::End(ref e)) if local_name(e.name().as_ref()) == "style" => {
+                if let Some(sid) = cur_id.take() {
+                    let lower_name = cur_name
+                        .as_deref()
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    if lower_name.starts_with("toc") || lower_name == "table of contents" {
+                        roles.insert(sid, StyleRole::Toc);
+                    } else if let Some(lvl) = cur_outline
+                        .filter(|_| lower_name != "toc heading")
+                        .or_else(|| heading_level(cur_name.as_deref()))
+                        .or_else(|| heading_level(Some(&sid)))
+                    {
+                        roles.insert(sid, StyleRole::Heading(lvl));
+                    }
+                }
+                cur_name = None;
+                cur_outline = None;
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => break,
+            _ => {}
+        }
+    }
+    roles
 }
 
 #[derive(Debug, Default)]
 struct ParagraphState {
     style: Option<String>,
+    outline_lvl: Option<u8>,
     is_list: bool,
     in_text: bool,
     text: String,
@@ -73,7 +179,11 @@ struct TableState {
 }
 
 /// 流式解析 `word/document.xml` 内容。
-fn parse_word_document_xml(xml: &str) -> Result<DocxDocument, ProjectError> {
+fn parse_word_document_xml(
+    xml: &str,
+    style_roles: &BTreeMap<String, StyleRole>,
+    code_prefix: &str,
+) -> Result<DocxDocument, ProjectError> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
 
@@ -81,7 +191,10 @@ fn parse_word_document_xml(xml: &str) -> Result<DocxDocument, ProjectError> {
     let mut sections: Vec<DocxSection> = Vec::new();
     let mut clauses: Vec<SourceClause> = Vec::new();
 
-    let mut current_section_title = String::new();
+    let mut section_stack: Vec<(u8, String)> = Vec::new();
+    let mut current_section_path = String::new();
+    let mut in_toc_region = false;
+    let mut seen_body_heading = false;
     let mut seq: usize = 1;
 
     let mut para: Option<ParagraphState> = None;
@@ -115,6 +228,13 @@ fn parse_word_document_xml(xml: &str) -> Result<DocxDocument, ProjectError> {
                             p.style = attr_val(e, "val");
                         }
                     }
+                    "outlineLvl" => {
+                        if let Some(p) = para.as_mut() {
+                            if let Some(v) = attr_val(e, "val").and_then(|s| s.parse::<u8>().ok()) {
+                                p.outline_lvl = Some((v + 1).clamp(1, 6));
+                            }
+                        }
+                    }
                     "numPr" => {
                         if let Some(p) = para.as_mut() {
                             p.is_list = true;
@@ -136,17 +256,19 @@ fn parse_word_document_xml(xml: &str) -> Result<DocxDocument, ProjectError> {
                             p.style = attr_val(e, "val");
                         }
                     }
+                    "outlineLvl" => {
+                        if let Some(p) = para.as_mut() {
+                            if let Some(v) = attr_val(e, "val").and_then(|s| s.parse::<u8>().ok()) {
+                                p.outline_lvl = Some((v + 1).clamp(1, 6));
+                            }
+                        }
+                    }
                     "numPr" => {
                         if let Some(p) = para.as_mut() {
                             p.is_list = true;
                         }
                     }
-                    "tab" => {
-                        if let Some(p) = para.as_mut() {
-                            p.text.push(' ');
-                        }
-                    }
-                    "br" | "cr" => {
+                    "tab" | "br" | "cr" => {
                         if let Some(p) = para.as_mut() {
                             p.text.push(' ');
                         }
@@ -185,42 +307,127 @@ fn parse_word_document_xml(xml: &str) -> Result<DocxDocument, ProjectError> {
                                     if tbl.in_cell {
                                         tbl.current_cell_parts.push(clean);
                                     }
-                                } else if let Some(level) = heading_level(p.style.as_deref()) {
-                                    let hashes = "#".repeat(level as usize);
-                                    markdown_blocks.push(format!("{hashes} {clean}"));
-                                    current_section_title = clean.clone();
-                                    sections.push(DocxSection {
-                                        heading: clean.clone(),
-                                        level,
-                                        body: String::new(),
-                                    });
-                                    clauses.push(build_clause(
-                                        seq,
-                                        ClauseKind::Heading,
-                                        &current_section_title,
-                                        &clean,
-                                    ));
-                                    seq += 1;
-                                } else if p.is_list {
-                                    markdown_blocks.push(format!("- {clean}"));
-                                    append_section_body(&mut sections, &clean);
-                                    clauses.push(build_clause(
-                                        seq,
-                                        ClauseKind::ListItem,
-                                        &current_section_title,
-                                        &clean,
-                                    ));
-                                    seq += 1;
                                 } else {
-                                    markdown_blocks.push(clean.clone());
-                                    append_section_body(&mut sections, &clean);
-                                    clauses.push(build_clause(
-                                        seq,
-                                        ClauseKind::Paragraph,
-                                        &current_section_title,
-                                        &clean,
-                                    ));
-                                    seq += 1;
+                                    let style_role = p
+                                        .style
+                                        .as_deref()
+                                        .and_then(|s| style_roles.get(s).copied());
+                                    let clean_lower = clean.to_ascii_lowercase();
+                                    let is_toc_marker = matches!(
+                                        clean_lower.as_str(),
+                                        "目录" | "toc" | "table of contents"
+                                    );
+                                    let explicit_level = p
+                                        .outline_lvl
+                                        .or_else(|| match style_role {
+                                            Some(StyleRole::Heading(lvl)) => Some(lvl),
+                                            _ => None,
+                                        })
+                                        .or_else(|| heading_level(p.style.as_deref()));
+
+                                    let is_toc_line = style_role == Some(StyleRole::Toc)
+                                        || is_toc_marker
+                                        || (in_toc_region
+                                            && !(explicit_level.is_some()
+                                                && !has_trailing_page_number(&clean))
+                                            && !is_formal_body_chapter_start(&clean));
+
+                                    if is_toc_marker {
+                                        in_toc_region = true;
+                                        clauses.push(build_clause_with_override(
+                                            seq,
+                                            code_prefix,
+                                            ClauseKind::Heading,
+                                            "",
+                                            &clean,
+                                            Some(true),
+                                        ));
+                                        seq += 1;
+                                    } else if is_toc_line {
+                                        clauses.push(build_clause_with_override(
+                                            seq,
+                                            code_prefix,
+                                            ClauseKind::Paragraph,
+                                            "目录",
+                                            &clean,
+                                            Some(true),
+                                        ));
+                                        seq += 1;
+                                    } else if is_structural_sublabel(&clean) {
+                                        markdown_blocks.push(format!("**{clean}**"));
+                                        append_section_body(&mut sections, &clean);
+                                        clauses.push(build_clause_with_override(
+                                            seq,
+                                            code_prefix,
+                                            ClauseKind::Paragraph,
+                                            &current_section_path,
+                                            &clean,
+                                            Some(true),
+                                        ));
+                                        seq += 1;
+                                    } else if let Some(level) = explicit_level
+                                        .or_else(|| detect_chinese_heading_level(&clean))
+                                    {
+                                        in_toc_region = false;
+                                        seen_body_heading = true;
+                                        let hashes = "#".repeat(level as usize);
+                                        markdown_blocks.push(format!("{hashes} {clean}"));
+                                        while section_stack
+                                            .last()
+                                            .is_some_and(|(lvl, _)| *lvl >= level)
+                                        {
+                                            section_stack.pop();
+                                        }
+                                        section_stack.push((level, clean.clone()));
+                                        current_section_path = section_stack
+                                            .iter()
+                                            .map(|(_, s)| s.as_str())
+                                            .collect::<Vec<_>>()
+                                            .join(" > ");
+                                        sections.push(DocxSection {
+                                            heading: clean.clone(),
+                                            level,
+                                            body: String::new(),
+                                        });
+                                        clauses.push(build_clause_with_override(
+                                            seq,
+                                            code_prefix,
+                                            ClauseKind::Heading,
+                                            &current_section_path,
+                                            &clean,
+                                            None,
+                                        ));
+                                        seq += 1;
+                                    } else if p.is_list {
+                                        markdown_blocks.push(format!("- {clean}"));
+                                        append_section_body(&mut sections, &clean);
+                                        clauses.push(build_clause_with_override(
+                                            seq,
+                                            code_prefix,
+                                            ClauseKind::ListItem,
+                                            &current_section_path,
+                                            &clean,
+                                            is_structural_sublabel(&clean).then_some(true),
+                                        ));
+                                        seq += 1;
+                                    } else {
+                                        markdown_blocks.push(clean.clone());
+                                        append_section_body(&mut sections, &clean);
+                                        let pre_body_cover = !seen_body_heading
+                                            && is_cover_metadata_line(&clean);
+                                        let ignored_override =
+                                            (pre_body_cover || is_structural_sublabel(&clean))
+                                                .then_some(true);
+                                        clauses.push(build_clause_with_override(
+                                            seq,
+                                            code_prefix,
+                                            ClauseKind::Paragraph,
+                                            &current_section_path,
+                                            &clean,
+                                            ignored_override,
+                                        ));
+                                        seq += 1;
+                                    }
                                 }
                             }
                         }
@@ -237,13 +444,22 @@ fn parse_word_document_xml(xml: &str) -> Result<DocxDocument, ProjectError> {
                         if let Some(tbl) = table.as_mut() {
                             tbl.in_row = false;
                             if tbl.current_row.iter().any(|c| !c.is_empty()) {
+                                let row_idx = tbl.rows.len();
                                 let row_line = format!("| {} |", tbl.current_row.join(" | "));
                                 append_section_body(&mut sections, &row_line);
-                                clauses.push(build_clause(
+                                let is_ignored_row = in_toc_region
+                                    || (row_idx == 0 && looks_like_table_header(&tbl.current_row));
+                                clauses.push(build_clause_with_override(
                                     seq,
+                                    code_prefix,
                                     ClauseKind::TableRow,
-                                    &current_section_title,
+                                    if in_toc_region {
+                                        "目录"
+                                    } else {
+                                        &current_section_path
+                                    },
                                     &row_line,
+                                    is_ignored_row.then_some(true),
                                 ));
                                 seq += 1;
                                 tbl.rows.push(std::mem::take(&mut tbl.current_row));
@@ -273,7 +489,153 @@ fn parse_word_document_xml(xml: &str) -> Result<DocxDocument, ProjectError> {
         }
     }
 
+    reformat_clause_codes(&mut clauses, code_prefix);
     Ok(DocxDocument {
+        format: SourceFormat::Docx,
+        markdown: markdown_blocks.join("\n\n"),
+        sections,
+        clauses,
+    })
+}
+
+/// 解析 MindMaster `.emmx` 脑图 `page/page.xml` 内容。
+fn parse_emmx_page_xml(xml: &str, code_prefix: &str) -> Result<DocxDocument, ProjectError> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+
+    let mut markdown_blocks: Vec<String> = Vec::new();
+    let mut sections: Vec<DocxSection> = Vec::new();
+    let mut clauses: Vec<SourceClause> = Vec::new();
+    let mut current_section = String::new();
+    let mut seq: usize = 1;
+
+    let mut in_text_block = false;
+    let mut in_pp = false;
+    let mut in_tp = false;
+    let mut cur_pp = String::new();
+    let mut cur_paragraphs: Vec<String> = Vec::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) => match local_name(e.name().as_ref()) {
+                "Text" => {
+                    in_text_block = true;
+                    cur_paragraphs.clear();
+                }
+                "pp" if in_text_block => {
+                    in_pp = true;
+                    cur_pp.clear();
+                }
+                "tp" if in_pp => {
+                    in_tp = true;
+                }
+                _ => {}
+            },
+            Ok(Event::Text(e)) => {
+                if in_tp {
+                    cur_pp.push_str(&e.xml10_content());
+                }
+            }
+            Ok(Event::GeneralRef(e)) => {
+                if in_tp {
+                    cur_pp.push_str(&decode_entity(&e.xml10_content()));
+                }
+            }
+            Ok(Event::End(ref e)) => match local_name(e.name().as_ref()) {
+                "tp" => in_tp = false,
+                "pp" if in_pp => {
+                    in_pp = false;
+                    let clean = normalize_whitespace(&cur_pp);
+                    if !clean.is_empty() {
+                        cur_paragraphs.push(clean);
+                    }
+                    cur_pp.clear();
+                }
+                "Text" if in_text_block => {
+                    in_text_block = false;
+                    if cur_paragraphs.is_empty() {
+                        continue;
+                    }
+                    if cur_paragraphs.len() >= 2 && cur_paragraphs[0].chars().count() <= 32 {
+                        let heading = cur_paragraphs[0].clone();
+                        current_section = heading.clone();
+                        markdown_blocks.push(format!("## {heading}"));
+                        sections.push(DocxSection {
+                            heading: heading.clone(),
+                            level: 2,
+                            body: String::new(),
+                        });
+                        clauses.push(build_clause_with_override(
+                            seq,
+                            code_prefix,
+                            ClauseKind::Heading,
+                            &current_section,
+                            &heading,
+                            None,
+                        ));
+                        seq += 1;
+                        for line in cur_paragraphs.iter().skip(1) {
+                            markdown_blocks.push(format!("- {line}"));
+                            append_section_body(&mut sections, line);
+                            clauses.push(build_clause_with_override(
+                                seq,
+                                code_prefix,
+                                ClauseKind::ListItem,
+                                &current_section,
+                                line,
+                                None,
+                            ));
+                            seq += 1;
+                        }
+                    } else {
+                        let line = cur_paragraphs.join(" ");
+                        if sections.is_empty() && line.chars().count() <= 24 {
+                            current_section = line.clone();
+                            markdown_blocks.push(format!("# {line}"));
+                            sections.push(DocxSection {
+                                heading: line.clone(),
+                                level: 1,
+                                body: String::new(),
+                            });
+                            clauses.push(build_clause_with_override(
+                                seq,
+                                code_prefix,
+                                ClauseKind::Heading,
+                                &current_section,
+                                &line,
+                                None,
+                            ));
+                        } else {
+                            markdown_blocks.push(format!("- {line}"));
+                            append_section_body(&mut sections, &line);
+                            clauses.push(build_clause_with_override(
+                                seq,
+                                code_prefix,
+                                ClauseKind::ListItem,
+                                &current_section,
+                                &line,
+                                None,
+                            ));
+                        }
+                        seq += 1;
+                    }
+                    cur_paragraphs.clear();
+                }
+                _ => {}
+            },
+            Ok(Event::Eof) => break,
+            Err(err) => {
+                return Err(ProjectError::DocxError(format!(
+                    "page/page.xml 语法解析错误: {err}"
+                )));
+            }
+            _ => {}
+        }
+    }
+
+    reformat_clause_codes(&mut clauses, code_prefix);
+    Ok(DocxDocument {
+        format: SourceFormat::Emmx,
         markdown: markdown_blocks.join("\n\n"),
         sections,
         clauses,
@@ -444,7 +806,18 @@ fn strip_list_prefix(line: &str) -> Option<&str> {
 }
 
 fn build_clause(seq: usize, kind: ClauseKind, section: &str, text: &str) -> SourceClause {
-    let ignored = is_boilerplate_clause(kind, text);
+    build_clause_with_override(seq, "SRC", kind, section, text, None)
+}
+
+fn build_clause_with_override(
+    seq: usize,
+    prefix: &str,
+    kind: ClauseKind,
+    section: &str,
+    text: &str,
+    ignored_override: Option<bool>,
+) -> SourceClause {
+    let ignored = ignored_override.unwrap_or_else(|| is_boilerplate_clause(kind, text));
     let annotations = if ignored {
         Vec::new()
     } else {
@@ -452,13 +825,147 @@ fn build_clause(seq: usize, kind: ClauseKind, section: &str, text: &str) -> Sour
     };
     SourceClause {
         id: format!("clause-{seq}"),
-        code: format!("SRC-{seq:02}"),
+        code: format!("{prefix}-{seq:02}"),
         kind,
         section: section.to_string(),
         text: text.to_string(),
         ignored,
         annotations,
     }
+}
+
+fn reformat_clause_codes(clauses: &mut [SourceClause], prefix: &str) {
+    let total = clauses.len();
+    let width = if total >= 1000 {
+        4
+    } else if total >= 100 {
+        3
+    } else {
+        2
+    };
+    for (idx, c) in clauses.iter_mut().enumerate() {
+        c.code = format!("{prefix}-{:0width$}", idx + 1, width = width);
+    }
+}
+
+fn has_trailing_page_number(text: &str) -> bool {
+    let parts: Vec<&str> = text.split_whitespace().collect();
+    parts.len() >= 2
+        && parts
+            .last()
+            .is_some_and(|last| !last.is_empty() && last.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn is_formal_body_chapter_start(text: &str) -> bool {
+    let t = text.trim();
+    if has_trailing_page_number(t) || t.chars().count() > 36 {
+        return false;
+    }
+    matches!(
+        t,
+        "1 引言" | "一、产品定位" | "一、需求概述" | "2 产品总体说明"
+    ) || detect_chinese_heading_level(t) == Some(1)
+}
+
+fn detect_chinese_heading_level(text: &str) -> Option<u8> {
+    let t = text.trim();
+    if t.is_empty()
+        || t.chars().count() > 64
+        || t.ends_with(['。', '？', '！', '；', '，', '.', ':'])
+        || has_trailing_page_number(t)
+    {
+        return None;
+    }
+
+    // 汉字一级大标题："一、产品定位"、"六、风险规避"
+    if let Some((cn, rest)) = t.split_once('、') {
+        if !cn.is_empty()
+            && cn.chars().count() <= 3
+            && cn
+                .chars()
+                .all(|c| matches!(c, '一' | '二' | '三' | '四' | '五' | '六' | '七' | '八' | '九' | '十'))
+            && !rest.trim().is_empty()
+        {
+            return Some(1);
+        }
+    }
+
+    // 特殊无编号顶级标题
+    if t == "用户角色" {
+        return Some(1);
+    }
+
+    // 附录标题："附录A 页面与功能入口索引"
+    if t.starts_with("附录") && t.chars().count() <= 40 {
+        return Some(1);
+    }
+
+    // 空格分隔数字/多级编号："1 引言", "1.1 编写目的", "4.3-10 日常中..."
+    if let Some((num_part, title_part)) = t.split_once(' ') {
+        if !title_part.trim().is_empty() {
+            if num_part.chars().all(|c| c.is_ascii_digit()) && num_part.len() <= 2 {
+                return Some(1);
+            }
+            if num_part
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == '.' || c == '-')
+                && num_part.contains('.')
+                && num_part.chars().next().is_some_and(|c| c.is_ascii_digit())
+            {
+                let dots = num_part.bytes().filter(|&b| b == b'.').count();
+                return Some(((dots + 1) as u8).clamp(2, 4));
+            }
+            // 规则/参数编号标题："G01 定时：用药", "X09 跌倒与SOS闭环", "P-C08 ...", "Q-01 ...", "T-01 ...", "P01 ..."
+            let is_spec_code = (num_part.starts_with("G0")
+                || num_part.starts_with("X0")
+                || num_part.starts_with("X1")
+                || num_part.starts_with("P-")
+                || num_part.starts_with("Q-")
+                || num_part.starts_with("T-")
+                || (num_part.starts_with('P')
+                    && num_part.len() == 3
+                    && num_part[1..].chars().all(|c| c.is_ascii_digit())))
+                && num_part.len() <= 6;
+            if is_spec_code {
+                return Some(3);
+            }
+        }
+    }
+
+    None
+}
+
+fn is_structural_sublabel(text: &str) -> bool {
+    matches!(
+        text.trim(),
+        "正常操作流程" | "业务规则与能力要求" | "验收条件" | "业务规则与接口说明交付"
+    )
+}
+
+fn is_cover_metadata_line(text: &str) -> bool {
+    let t = text.trim();
+    t.chars().count() <= 48
+        && (t == "安伴项目"
+            || t == "需求规格说明书"
+            || t == "安伴AI智能体产品需求文档"
+            || t.starts_with("4.3-10 ")
+            || t.starts_with("《安伴")
+            || t.starts_with("文档日期：")
+            || t.starts_with("阅读方法："))
+}
+
+fn looks_like_table_header(row: &[String]) -> bool {
+    if row.is_empty() {
+        return false;
+    }
+    let header_keywords = [
+        "编号", "项目", "类型", "场景", "阶段", "触发事件", "触发方式", "步骤", "配置项",
+        "动作", "风险", "范围", "边界", "页码", "名称", "字段", "说明", "角色", "身份",
+    ];
+    row.iter().all(|c| c.chars().count() <= 14)
+        && row
+            .iter()
+            .any(|c| header_keywords.iter().any(|kw| c.trim() == *kw))
 }
 
 fn is_boilerplate_clause(kind: ClauseKind, text: &str) -> bool {

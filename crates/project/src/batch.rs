@@ -16,6 +16,7 @@ use astahrust_model::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::docx::extract_docx_with_prefix;
 use crate::store::{
     acquire_project_lock, compute_sha256_hex, current_utc_timestamp, load_project_unlocked,
     save_project_atomic_unlocked, ProjectError,
@@ -70,6 +71,23 @@ pub enum BatchOp {
         imported_at: String,
         #[serde(default)]
         clauses: Vec<SourceClause>,
+    },
+    /// 直接从磁盘 `.docx` 或 `.emmx` 解析提取条款并原子导入为项目 `SourceDocument`。
+    ImportDocxSource {
+        #[serde(default)]
+        ref_id: Option<String>,
+        #[serde(default)]
+        id: Option<String>,
+        docx_path: String,
+        title: String,
+        #[serde(default)]
+        code_prefix: Option<String>,
+    },
+    /// 批量调整指定源文档条款（支持单条 code/id 或 `"CODE_A..CODE_B"` 闭区间）的 `ignored` 标记。
+    SetClausesIgnored {
+        source_id: String,
+        clause_codes: Vec<String>,
+        ignored: bool,
     },
     DeleteSourceDocument {
         id: String,
@@ -567,6 +585,47 @@ fn execute_single_op(
                 },
             );
         }
+        BatchOp::ImportDocxSource {
+            ref_id,
+            id,
+            docx_path,
+            title,
+            code_prefix,
+        } => {
+            let target_id = resolve_or_alloc_id(doc, id, "src", ref_id, ref_map, created_ids)?;
+            let prefix = code_prefix.as_deref().unwrap_or("SRC");
+            let mut extracted = extract_docx_with_prefix(Path::new(&docx_path), prefix)?;
+            for c in &mut extracted.clauses {
+                c.id = doc.allocate_id("clause");
+            }
+            doc.source_documents.insert(
+                target_id.clone(),
+                SourceDocument {
+                    id: target_id,
+                    title,
+                    format: extracted.format,
+                    raw_path: Some(docx_path),
+                    imported_at: current_utc_timestamp(),
+                    clauses: extracted.clauses,
+                },
+            );
+        }
+        BatchOp::SetClausesIgnored {
+            source_id,
+            clause_codes,
+            ignored,
+        } => {
+            let target_src_id = resolve_str(&source_id, ref_map)?;
+            let src = doc.source_documents.get_mut(&target_src_id).ok_or_else(|| {
+                ProjectError::NotFound(format!("源文档 `{target_src_id}` 不存在"))
+            })?;
+            let matched_ids = resolve_clause_targets_in_doc(src, &clause_codes)?;
+            for c in &mut src.clauses {
+                if matched_ids.contains(&c.id) {
+                    c.ignored = ignored;
+                }
+            }
+        }
         BatchOp::DeleteSourceDocument { id } => {
             let target_id = resolve_str(&id, ref_map)?;
             let removed = doc.source_documents.remove(&target_id).ok_or_else(|| {
@@ -621,7 +680,8 @@ fn execute_single_op(
             stakeholder,
         } => {
             let target_id = resolve_or_alloc_id(doc, id, "req", ref_id, ref_map, created_ids)?;
-            let resolved_clauses = resolve_vec(source_clause_ids, ref_map)?;
+            let raw_clauses = resolve_vec(source_clause_ids, ref_map)?;
+            let resolved_clauses = resolve_clause_refs_or_ranges(doc, raw_clauses)?;
             for ac in &mut acceptance_criteria {
                 if ac.id.trim().is_empty() {
                     ac.id = doc.allocate_id("ac");
@@ -1286,6 +1346,10 @@ fn preallocate_batch_refs(
                     }
                 }
             }
+            BatchOp::ImportDocxSource { ref_id, id, .. } => {
+                prebind(doc, id.as_deref(), "src", ref_id.as_deref(), ref_map, created_ids)?;
+            }
+            BatchOp::SetClausesIgnored { .. } => {}
             BatchOp::UpsertGlossaryTerm { ref_id, id, .. } => {
                 prebind(doc, id.as_deref(), "gls", ref_id.as_deref(), ref_map, created_ids)?;
             }
@@ -1414,4 +1478,141 @@ fn resolve_vec(
         .into_iter()
         .map(|s| resolve_str(&s, ref_map))
         .collect()
+}
+
+fn resolve_clause_targets_in_doc(
+    src: &SourceDocument,
+    specs: &[String],
+) -> Result<BTreeSet<String>, ProjectError> {
+    let mut matched = BTreeSet::new();
+    for spec in specs {
+        let token = spec.trim();
+        if let Some((start_code, end_code)) = token.split_once("..") {
+            let s_idx = src
+                .clauses
+                .iter()
+                .position(|c| c.code == start_code.trim() || c.id == start_code.trim())
+                .ok_or_else(|| {
+                    ProjectError::NotFound(format!(
+                        "源文档 `{}` 未找到起始条款 `{start_code}`",
+                        src.id
+                    ))
+                })?;
+            let e_idx = src
+                .clauses
+                .iter()
+                .position(|c| c.code == end_code.trim() || c.id == end_code.trim())
+                .ok_or_else(|| {
+                    ProjectError::NotFound(format!(
+                        "源文档 `{}` 未找到结束条款 `{end_code}`",
+                        src.id
+                    ))
+                })?;
+            if s_idx > e_idx {
+                return Err(ProjectError::BatchError(format!(
+                    "条款区间 `{token}` 起始位置晚于结束位置"
+                )));
+            }
+            for c in &src.clauses[s_idx..=e_idx] {
+                matched.insert(c.id.clone());
+            }
+        } else if let Some(c) = src
+            .clauses
+            .iter()
+            .find(|c| c.id == token || c.code == token)
+        {
+            matched.insert(c.id.clone());
+        } else {
+            return Err(ProjectError::NotFound(format!(
+                "源文档 `{}` 未找到条款 `{token}`",
+                src.id
+            )));
+        }
+    }
+    Ok(matched)
+}
+
+fn resolve_clause_refs_or_ranges(
+    doc: &ProjectDocument,
+    raw_items: Vec<String>,
+) -> Result<Vec<String>, ProjectError> {
+    let all_ids: BTreeSet<&str> = doc
+        .source_documents
+        .values()
+        .flat_map(|s| s.clauses.iter().map(|c| c.id.as_str()))
+        .collect();
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    for item in raw_items {
+        let token = item.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if all_ids.contains(token) {
+            if seen.insert(token.to_string()) {
+                out.push(token.to_string());
+            }
+            continue;
+        }
+        if let Some((start_code, end_code)) = token.split_once("..") {
+            let s_key = start_code.trim();
+            let e_key = end_code.trim();
+            let mut found_range = false;
+            for src in doc.source_documents.values() {
+                if let (Some(si), Some(ei)) = (
+                    src.clauses
+                        .iter()
+                        .position(|c| c.code == s_key || c.id == s_key),
+                    src.clauses
+                        .iter()
+                        .position(|c| c.code == e_key || c.id == e_key),
+                ) {
+                    if si > ei {
+                        return Err(ProjectError::BatchError(format!(
+                            "条款区间 `{token}` 起始位置晚于结束位置"
+                        )));
+                    }
+                    let slice = &src.clauses[si..=ei];
+                    let active: Vec<&SourceClause> =
+                        slice.iter().filter(|c| !c.ignored).collect();
+                    let chosen: Vec<&SourceClause> = if active.is_empty() {
+                        slice.iter().collect()
+                    } else {
+                        active
+                    };
+                    for c in chosen {
+                        if seen.insert(c.id.clone()) {
+                            out.push(c.id.clone());
+                        }
+                    }
+                    found_range = true;
+                    break;
+                }
+            }
+            if !found_range {
+                return Err(ProjectError::NotFound(format!(
+                    "未找到条款区间 `{token}` 对应的同一源文档起止编码"
+                )));
+            }
+            continue;
+        }
+        // 按条款编码精确查找（如 "SRS-0452" / "RAW-10"）
+        if let Some(c) = doc
+            .source_documents
+            .values()
+            .flat_map(|s| s.clauses.iter())
+            .find(|c| c.code == token)
+        {
+            if seen.insert(c.id.clone()) {
+                out.push(c.id.clone());
+            }
+            continue;
+        }
+        // 保留未匹配文本交由后续 validate_invariants() 报错以兼容原有显式报错行为
+        if seen.insert(token.to_string()) {
+            out.push(token.to_string());
+        }
+    }
+    Ok(out)
 }

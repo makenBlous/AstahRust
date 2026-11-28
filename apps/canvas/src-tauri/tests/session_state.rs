@@ -8,11 +8,12 @@
 //! - `after-sales` 0 图工程调用 `preview_scaffold` & `apply_scaffold` 长出 5+ 张分层图并可 `rollback_journal` 原子回滚回 0 图。
 
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 
 use astahrust_app::demo::build_demo_projects;
 use astahrust_app::state::{AppState, NodeMoveUpdate};
-use astahrust_model::{DiagramLevel, JournalActor, RequirementStatus, TraceabilityConclusion};
-use astahrust_project::{apply_batch, BatchOp, ScaffoldSelection};
+use astahrust_model::{DiagramKind, DiagramLevel, JournalActor, RequirementStatus, TraceabilityConclusion};
+use astahrust_project::{apply_batch, BatchOp, JavaCodeOptions, ScaffoldSelection};
 use tempfile::tempdir;
 
 #[test]
@@ -361,4 +362,81 @@ fn plain_text_import_with_auto_draft_updates_session_cleanly() {
     assert_eq!(snap.project.source_documents.len(), 2);
     assert!(snap.project.requirements.len() > 6);
     assert!(snap.project.validate_invariants().is_ok());
+}
+
+#[test]
+fn anban_real_project_opens_exports_all_18_diagrams_and_checks_java_sync() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let anban_proj = repo_root.join("examples/anban-smart-care/anban-smart-care.json");
+    let anban_java = repo_root.join("examples/anban-smart-care/java-modules");
+    assert!(anban_proj.exists(), "安伴真实测试工程缺失: {}", anban_proj.display());
+    assert!(anban_java.exists(), "安伴纯 Java 导出目录缺失: {}", anban_java.display());
+
+    let state = AppState::with_demos();
+    let wb = state
+        .open_project_file(&anban_proj.to_string_lossy())
+        .expect("桌面端加载安伴真实工程失败");
+    let sid = wb.active_session_id;
+
+    assert!(wb.active.issues.is_empty(), "应零校验问题，实际: {:?}", wb.active.issues);
+    assert_eq!(wb.active.project.diagrams.len(), 18, "应包含 18 张业务图");
+
+    let kinds: BTreeSet<DiagramKind> = wb
+        .active
+        .project
+        .diagrams
+        .values()
+        .map(|d| d.kind)
+        .collect();
+    for k in DiagramKind::ALL {
+        assert!(kinds.contains(&k), "缺失图种 {:?}", k);
+    }
+
+    let m = &wb.active.traceability.metrics;
+    assert!((m.clause_decomposition_rate - 1.0).abs() < 1e-6);
+    assert!((m.requirement_confirmation_rate - 1.0).abs() < 1e-6);
+    assert!((m.deep_coverage_rate - 1.0).abs() < 1e-6);
+    assert!((m.ac_verification_rate - 1.0).abs() < 1e-6);
+
+    for (did, diag) in &wb.active.project.diagrams {
+        let svg = state
+            .export_diagram(&sid, did, "svg")
+            .unwrap_or_else(|e| panic!("导出 `{}` SVG 失败: {e}", diag.name));
+        assert!(svg.contains("<svg"), "{} SVG 缺少根标签", diag.name);
+        let mmd = state
+            .export_diagram(&sid, did, "mermaid")
+            .unwrap_or_else(|e| panic!("导出 `{}` Mermaid 失败: {e}", diag.name));
+        assert!(!mmd.trim().is_empty(), "{} Mermaid 为空", diag.name);
+        if diag.kind == DiagramKind::Sequence {
+            assert!(
+                mmd.contains("->>") || mmd.contains("-->>") || mmd.contains("-)"),
+                "时序图 `{}` Mermaid 应包含完整消息流，实际:\n{mmd}",
+                diag.name
+            );
+        }
+    }
+
+    let drift = state
+        .inspect_code_drift(
+            &sid,
+            &anban_java.to_string_lossy(),
+            JavaCodeOptions {
+                base_package: Some("com.anban.care".to_string()),
+                package_ids: vec![
+                    "pkg-3795".to_string(),
+                    "pkg-3796".to_string(),
+                    "pkg-3797".to_string(),
+                ],
+                include_er_entities: false,
+                target_diagram_id: None,
+            },
+        )
+        .expect("inspect_code_drift 失败");
+    assert!(
+        drift.in_sync,
+        "安伴模型与纯 Java 模块应处于完全同步状态，实际漂移: added={:?}, missing={:?}, mismatch={:?}",
+        drift.added_in_code,
+        drift.missing_in_code,
+        drift.signature_mismatches
+    );
 }

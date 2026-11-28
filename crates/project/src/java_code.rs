@@ -450,6 +450,20 @@ fn build_planned_models(doc: &ProjectDocument, opts: &JavaCodeOptions) -> Vec<Pl
             }
         }
 
+        // 携带 «exception» 构造型且无显式业务父类时，Java 侧默认映射为 extends RuntimeException，保持正反向同构
+        if !is_interface
+            && !is_enum
+            && !is_record
+            && extends_types.is_empty()
+            && el
+                .stereotypes
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case("exception"))
+        {
+            extends_types.push("RuntimeException".to_string());
+            extends_fqns.push("java.lang.RuntimeException".to_string());
+        }
+
         // 2.2 成员字段：自身 attributes + (include_er_entities 时的 columns) + 关联/聚合/组合关系字段
         let mut fields = Vec::new();
         let mut seen_field_names: HashSet<String> = HashSet::new();
@@ -3393,7 +3407,13 @@ fn build_sync_ops(
                 ParsedTypeKind::Class => SemanticKind::Class,
             };
             let mut stereotypes = Vec::new();
-            if pt.name.ends_with("Exception") {
+            let inherits_std_exception = pt.extends_list.iter().any(|e| {
+                matches!(
+                    e.rsplit('.').next().unwrap_or(e),
+                    "RuntimeException" | "Exception" | "Throwable"
+                )
+            });
+            if pt.name.ends_with("Exception") || inherits_std_exception {
                 stereotypes.push("exception".to_string());
             }
             let attributes: Vec<AttributeDef> = pt
