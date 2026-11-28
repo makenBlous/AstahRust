@@ -365,7 +365,7 @@ fn plain_text_import_with_auto_draft_updates_session_cleanly() {
 }
 
 #[test]
-fn anban_real_project_opens_exports_all_18_diagrams_and_checks_java_sync() {
+fn anban_real_project_opens_exports_all_22_diagrams_and_checks_java_sync() {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let anban_proj = repo_root.join("examples/anban-smart-care/anban-smart-care.json");
     let anban_java = repo_root.join("examples/anban-smart-care/java-modules");
@@ -379,7 +379,8 @@ fn anban_real_project_opens_exports_all_18_diagrams_and_checks_java_sync() {
     let sid = wb.active_session_id;
 
     assert!(wb.active.issues.is_empty(), "应零校验问题，实际: {:?}", wb.active.issues);
-    assert_eq!(wb.active.project.diagrams.len(), 18, "应包含 18 张业务图");
+    assert_eq!(wb.active.project.diagrams.len(), 22, "应包含 22 张业务图");
+    assert_eq!(wb.active.project.requirements.len(), 145, "应包含 145 条细粒度确认态需求");
 
     let kinds: BTreeSet<DiagramKind> = wb
         .active

@@ -167,6 +167,11 @@ description: "Use when the user asks to draw, update, or explain a 类图, inclu
 
 > 注：实际完整项目中，还需为示例中的 `INotificationGateway` 补齐具体实现类（如 `SmsNotificationGateway`）并通过 `realization` 相连，同时确保 `AppointmentStatus` 枚举已建，从而满足 `validate_project` 的 `UML-INT-02` 门禁。
 
+## 规模控制与限界上下文分图原则
+
+1. **单图认知负荷上限（8–18 个核心类型）**：单张类图建议控制在 8~18 个核心类型以内，避免将整个系统的 30–50 个类全部塞入同一张宽达数千像素的大图中。
+2. **DDD 限界上下文按域分拆专题类图**：当领域规模较大时，应在共享同一套底层 `SemanticElement` 仓库与 `PackageNode` 分层树的前提下，按限界上下文拆建多张聚焦专题类图（如「安全守护域上下文类图」、「主动关怀与记忆域类图」、「交易账本与权益上下文类图」），核心跨上下文枢纽类直接跨图复用同一 `element_id`。
+
 ## 工程规范与校验闭环
 
 1. **术语同源**：所有类名、属性名、方法名必须对齐 `GlossaryTerm`，禁止命中 `forbidden_synonyms`（防 `GLS-DRIFT-01`）。

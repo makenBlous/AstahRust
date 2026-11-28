@@ -974,3 +974,149 @@ fn uml2_component_3d_node_open_datastore_and_clip_svg() {
         "ErRelationship 菱形射线裁剪点 ({tx}, {ty}) 未落在菱形边界上: {diamond_val}"
     );
 }
+
+#[test]
+fn swimlane_columns_never_overlap_and_usecase_stays_compact_aspect_ratio() {
+    // 1. 4 泳道跨道往返活动图：泳道矩形必须左右并排零重叠、等高且子节点全在所属泳道内
+    let mut act_doc = ProjectDocument::new("p_act", "SwimlaneTest", "");
+    for i in 1..=4 {
+        act_doc.elements.insert(
+            format!("lane{i}"),
+            SemanticElement::minimal(format!("lane{i}"), SemanticKind::Swimlane, format!("泳道{i}")),
+        );
+    }
+    for i in 1..=6 {
+        act_doc.elements.insert(
+            format!("a{i}"),
+            SemanticElement::minimal(format!("a{i}"), SemanticKind::Action, format!("处理步骤{i}")),
+        );
+    }
+    let mut act_diag = DiagramDocument::empty("d_act", DiagramKind::Activity, "跨端流程", DiagramLevel::L1);
+    for i in 1..=4 {
+        act_diag.nodes.push(NodePresentation::for_element(
+            format!("nl{i}"),
+            format!("lane{i}"),
+            "swimlane",
+            0.0,
+            0.0,
+        ));
+    }
+    let lane_assign = [1, 2, 1, 3, 4, 2];
+    for i in 1..=6 {
+        let mut np = NodePresentation::for_element(format!("na{i}"), format!("a{i}"), "action", 0.0, 0.0);
+        np.parent_node_id = Some(format!("nl{}", lane_assign[i - 1]));
+        act_diag.nodes.push(np);
+    }
+    for i in 1..6 {
+        act_diag.edges.push(make_edge(
+            &format!("e{i}"),
+            RelationKind::ControlFlow,
+            &format!("na{i}"),
+            &format!("na{}", i + 1),
+            "",
+        ));
+    }
+    act_doc.diagrams.insert("d_act".into(), act_diag);
+    auto_layout_diagram(&mut act_doc, "d_act", false).unwrap();
+
+    let d_act = &act_doc.diagrams["d_act"];
+    let lanes: Vec<&NodePresentation> = d_act.nodes.iter().filter(|n| n.node_type == "swimlane").collect();
+    assert_eq!(lanes.len(), 4);
+    for i in 0..4 {
+        assert!((lanes[i].y - lanes[0].y).abs() < 1e-6);
+        assert!((lanes[i].h - lanes[0].h).abs() < 1e-6);
+        if i + 1 < 4 {
+            assert!(
+                lanes[i].x + lanes[i].w <= lanes[i + 1].x,
+                "泳道 {} ({}..{}) 与 {} ({}) 发生重叠",
+                i,
+                lanes[i].x,
+                lanes[i].x + lanes[i].w,
+                i + 1,
+                lanes[i + 1].x
+            );
+        }
+    }
+    for n in d_act.nodes.iter().filter(|n| n.node_type != "swimlane") {
+        let p = lanes.iter().find(|l| l.id == n.parent_node_id.as_deref().unwrap()).unwrap();
+        assert!(n.x >= p.x && n.x + n.w <= p.x + p.w);
+        assert!(n.y >= p.y && n.y + n.h <= p.y + p.h);
+    }
+
+    // 2. 16 用例 + 5 Actor 用例图：左右分栏 + 边界内多列，整体宽高比保持紧凑（< 2.5）
+    let mut uc_doc = ProjectDocument::new("p_uc", "UseCaseCompact", "");
+    uc_doc.elements.insert(
+        "bnd".into(),
+        SemanticElement::minimal("bnd", SemanticKind::SystemBoundary, "系统边界"),
+    );
+    let actor_names = ["老人", "家属", "管理员", "智能体硬件Gateway", "外部支付网关"];
+    for (i, nm) in actor_names.iter().enumerate() {
+        uc_doc.elements.insert(
+            format!("act{i}"),
+            SemanticElement::minimal(format!("act{i}"), SemanticKind::Actor, *nm),
+        );
+    }
+    for i in 1..=16 {
+        uc_doc.elements.insert(
+            format!("uc{i}"),
+            SemanticElement::minimal(format!("uc{i}"), SemanticKind::UseCase, format!("核心业务用例{i}")),
+        );
+    }
+    let mut uc_diag = DiagramDocument::empty("d_uc", DiagramKind::UseCase, "总览", DiagramLevel::L0);
+    uc_diag.nodes.push(NodePresentation::for_element("nbnd", "bnd", "system_boundary", 0.0, 0.0));
+    for i in 0..5 {
+        uc_diag.nodes.push(NodePresentation::for_element(
+            format!("na{i}"),
+            format!("act{i}"),
+            "actor",
+            0.0,
+            0.0,
+        ));
+    }
+    for i in 1..=16 {
+        let mut ucn = NodePresentation::for_element(format!("nuc{i}"), format!("uc{i}"), "use_case", 0.0, 0.0);
+        ucn.parent_node_id = Some("nbnd".into());
+        uc_diag.nodes.push(ucn);
+        let a_idx = (i - 1) % 5;
+        uc_diag.edges.push(make_edge(
+            &format!("eu{i}"),
+            RelationKind::Association,
+            &format!("na{a_idx}"),
+            &format!("nuc{i}"),
+            "",
+        ));
+    }
+    uc_doc.diagrams.insert("d_uc".into(), uc_diag);
+    auto_layout_diagram(&mut uc_doc, "d_uc", false).unwrap();
+
+    let d_uc = &uc_doc.diagrams["d_uc"];
+    let min_x = d_uc.nodes.iter().map(|n| n.x).fold(f64::INFINITY, f64::min);
+    let max_x = d_uc.nodes.iter().map(|n| n.x + n.w).fold(f64::NEG_INFINITY, f64::max);
+    let min_y = d_uc.nodes.iter().map(|n| n.y).fold(f64::INFINITY, f64::min);
+    let max_y = d_uc.nodes.iter().map(|n| n.y + n.h).fold(f64::NEG_INFINITY, f64::max);
+    let ratio = (max_x - min_x) / (max_y - min_y).max(1.0);
+    assert!(ratio < 2.5, "16 用例图宽高比过高: {ratio:.2} ({}x{})", max_x - min_x, max_y - min_y);
+
+    // 3. 25 个独立类自适应网格折行，严禁横向拉成 5000px+ 扁担图
+    let mut cls_doc = ProjectDocument::new("p_cls", "GridWrap", "");
+    let mut cls_diag = DiagramDocument::empty("d_cls", DiagramKind::Class, "Large", DiagramLevel::L1);
+    for i in 1..=25 {
+        cls_doc.elements.insert(
+            format!("c{i}"),
+            SemanticElement::minimal(format!("c{i}"), SemanticKind::Class, format!("DomainEntity{i}")),
+        );
+        cls_diag.nodes.push(NodePresentation::for_element(
+            format!("nc{i}"),
+            format!("c{i}"),
+            "class",
+            0.0,
+            0.0,
+        ));
+    }
+    cls_doc.diagrams.insert("d_cls".into(), cls_diag);
+    auto_layout_diagram(&mut cls_doc, "d_cls", false).unwrap();
+    let d_cls = &cls_doc.diagrams["d_cls"];
+    assert_no_node_overlap(&d_cls.nodes);
+    let cls_w = d_cls.nodes.iter().map(|n| n.x + n.w).fold(0.0, f64::max);
+    assert!(cls_w < 2200.0, "25 类自适应折行后宽度仍过高: {cls_w}");
+}

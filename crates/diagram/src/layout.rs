@@ -559,13 +559,19 @@ pub fn auto_layout_diagram(
         return Ok(());
     }
 
-    // 第二步：按图种分派布局算法
+    // 第二步：按图种与容器特征分派专业布局算法
+    let has_swimlanes = diag.nodes.iter().any(|n| {
+        let el = n.element_id.as_deref().and_then(|id| elements.get(id));
+        resolve_node_kind(el, n) == Some(SemanticKind::Swimlane)
+    });
+
     match diag.kind {
         DiagramKind::Sequence => layout_sequence(diag, elements, preserve_pinned),
         DiagramKind::Timing => layout_timing(diag, elements, preserve_pinned),
         DiagramKind::MindMap => layout_mindmap(diag, elements, preserve_pinned),
+        DiagramKind::UseCase => layout_use_case(diag, elements, preserve_pinned),
+        _ if has_swimlanes => layout_swimlane_partitioned(diag, elements, preserve_pinned),
         DiagramKind::Class
-        | DiagramKind::UseCase
         | DiagramKind::Activity
         | DiagramKind::StateMachine
         | DiagramKind::Component
@@ -1328,7 +1334,467 @@ fn assign_mindmap_coords(
     }
 }
 
-/// 分支 3：Sugiyama 分层有向图布局。
+/// 分支 3：Astah 三栏式用例图布局（主 Actor 居左 + SystemBoundary 包裹双列用例 + 辅 Actor 居右）。
+fn layout_use_case(
+    diag: &mut DiagramDocument,
+    elements: &BTreeMap<String, SemanticElement>,
+    preserve_pinned: bool,
+) {
+    let n_count = diag.nodes.len();
+    let id_to_idx: BTreeMap<String, usize> = diag
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.id.clone(), i))
+        .collect();
+
+    let mut actor_indices = Vec::new();
+    let mut usecase_indices = Vec::new();
+    let mut boundary_indices = Vec::new();
+    let mut other_indices = Vec::new();
+
+    for (idx, node) in diag.nodes.iter().enumerate() {
+        let el = node.element_id.as_deref().and_then(|id| elements.get(id));
+        match resolve_node_kind(el, node) {
+            Some(SemanticKind::Actor | SemanticKind::ExternalEntity) => actor_indices.push(idx),
+            Some(SemanticKind::UseCase) => usecase_indices.push(idx),
+            Some(SemanticKind::SystemBoundary) => boundary_indices.push(idx),
+            _ => other_indices.push(idx),
+        }
+    }
+
+    if usecase_indices.is_empty() && actor_indices.is_empty() {
+        layout_sugiyama(diag, elements, preserve_pinned);
+        return;
+    }
+
+    // 统计各用例的入/出关联，区分“被包含/扩展的子用例”与“主海平面用例”
+    let mut actor_adj: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut uc_has_actor: BTreeSet<usize> = BTreeSet::new();
+    let mut is_sub_uc: BTreeSet<usize> = BTreeSet::new();
+    for edge in &diag.edges {
+        let (Some(&u), Some(&v)) = (
+            id_to_idx.get(&edge.source_node_id),
+            id_to_idx.get(&edge.target_node_id),
+        ) else {
+            continue;
+        };
+        if actor_indices.contains(&u) && usecase_indices.contains(&v) {
+            actor_adj.entry(u).or_default().push(v);
+            uc_has_actor.insert(v);
+        } else if actor_indices.contains(&v) && usecase_indices.contains(&u) {
+            actor_adj.entry(v).or_default().push(u);
+            uc_has_actor.insert(u);
+        } else if usecase_indices.contains(&u) && usecase_indices.contains(&v) {
+            if edge.kind == RelationKind::Include {
+                is_sub_uc.insert(v);
+            } else if edge.kind == RelationKind::Extend {
+                is_sub_uc.insert(u);
+            }
+        }
+    }
+
+    let mut main_ucs: Vec<usize> = Vec::new();
+    let mut sub_ucs: Vec<usize> = Vec::new();
+    for &u in &usecase_indices {
+        if is_sub_uc.contains(&u) && !uc_has_actor.contains(&u) {
+            sub_ucs.push(u);
+        } else {
+            main_ucs.push(u);
+        }
+    }
+
+    // 划分左右侧 Actor
+    let mut left_actors: Vec<usize> = Vec::new();
+    let mut right_actors: Vec<usize> = Vec::new();
+    for &a_idx in &actor_indices {
+        let el = diag.nodes[a_idx]
+            .element_id
+            .as_deref()
+            .and_then(|id| elements.get(id));
+        let title = node_display_title(el, &diag.nodes[a_idx]);
+        let lower = title.to_ascii_lowercase();
+        let is_aux = lower.contains("gateway")
+            || lower.contains("external")
+            || lower.contains("robot")
+            || title.contains("网关")
+            || title.contains("外部")
+            || title.contains("硬件")
+            || title.contains("机器人")
+            || title.contains("第三方")
+            || title.contains("辅");
+        if is_aux {
+            right_actors.push(a_idx);
+        } else {
+            left_actors.push(a_idx);
+        }
+    }
+    if actor_indices.len() >= 2 && right_actors.is_empty() && left_actors.len() >= 2 {
+        if let Some(last) = left_actors.pop() {
+            right_actors.push(last);
+        }
+    } else if actor_indices.len() >= 2 && left_actors.is_empty() && right_actors.len() >= 2 {
+        let first = right_actors.remove(0);
+        left_actors.push(first);
+    }
+
+    let left_col_max_w = left_actors
+        .iter()
+        .map(|&i| diag.nodes[i].w)
+        .fold(0.0, f64::max);
+    let uc_area_left = if left_actors.is_empty() {
+        CANVAS_MARGIN_X + 40.0
+    } else {
+        CANVAS_MARGIN_X + left_col_max_w + 132.0
+    };
+    let uc_area_top = CANVAS_MARGIN_Y + if boundary_indices.is_empty() { 16.0 } else { 60.0 };
+
+    // 主用例多列纵向排列（<= 7 个排 1 列，> 7 个排 2 列），从属用例排最右子列
+    let main_cols = if main_ucs.len() > 7 { 2 } else { 1 };
+    let rows_per_main_col = if main_cols == 1 {
+        main_ucs.len()
+    } else {
+        (main_ucs.len() + 1) / 2
+    }
+    .max(1);
+
+    let mut uc_cols: Vec<Vec<usize>> = vec![Vec::new(); main_cols];
+    for (pos, &u) in main_ucs.iter().enumerate() {
+        let col = (pos / rows_per_main_col).min(main_cols - 1);
+        uc_cols[col].push(u);
+    }
+    if !sub_ucs.is_empty() {
+        uc_cols.push(sub_ucs);
+    }
+
+    let mut target_pos: Vec<Option<(f64, f64)>> = vec![None; n_count];
+    let mut cur_x = uc_area_left;
+    let mut uc_max_right = uc_area_left;
+    let mut uc_max_bottom = uc_area_top;
+    let uc_col_gap = 72.0;
+    let uc_row_gap = 28.0;
+
+    for col in &uc_cols {
+        if col.is_empty() {
+            continue;
+        }
+        let col_w = col.iter().map(|&i| diag.nodes[i].w).fold(156.0, f64::max);
+        let mut cur_y = uc_area_top;
+        for &u in col {
+            let nw = diag.nodes[u].w;
+            let nh = diag.nodes[u].h;
+            let nx = cur_x + (col_w - nw) / 2.0;
+            target_pos[u] = Some((nx, cur_y));
+            uc_max_right = uc_max_right.max(nx + nw);
+            uc_max_bottom = uc_max_bottom.max(cur_y + nh);
+            cur_y += nh + uc_row_gap;
+        }
+        cur_x += col_w + uc_col_gap;
+    }
+
+    // 让左右 Actor 垂直居中于其关联用例中心，保证紧凑平衡
+    let uc_mid_y = (uc_area_top + uc_max_bottom) / 2.0;
+    let place_actor_column =
+        |actors: &mut Vec<usize>, fixed_x: f64, target: &mut Vec<Option<(f64, f64)>>| {
+            if actors.is_empty() {
+                return;
+            }
+            actors.sort_by(|&a, &b| {
+                let ya = actor_adj
+                    .get(&a)
+                    .filter(|v| !v.is_empty())
+                    .map(|v| {
+                        v.iter()
+                            .filter_map(|&u| target[u].map(|p| p.1))
+                            .sum::<f64>()
+                            / v.len() as f64
+                    })
+                    .unwrap_or(uc_mid_y);
+                let yb = actor_adj
+                    .get(&b)
+                    .filter(|v| !v.is_empty())
+                    .map(|v| {
+                        v.iter()
+                            .filter_map(|&u| target[u].map(|p| p.1))
+                            .sum::<f64>()
+                            / v.len() as f64
+                    })
+                    .unwrap_or(uc_mid_y);
+                ya.total_cmp(&yb).then_with(|| a.cmp(&b))
+            });
+            let gap = 52.0;
+            let total_h: f64 = actors.iter().map(|&i| diag.nodes[i].h).sum::<f64>()
+                + gap * (actors.len().saturating_sub(1) as f64);
+            let mut ay = (uc_mid_y - total_h / 2.0).max(CANVAS_MARGIN_Y);
+            for &a in actors.iter() {
+                target[a] = Some((fixed_x, ay));
+                ay += diag.nodes[a].h + gap;
+            }
+        };
+
+    place_actor_column(&mut left_actors, CANVAS_MARGIN_X, &mut target_pos);
+    let right_actor_x = uc_max_right + 128.0;
+    place_actor_column(&mut right_actors, right_actor_x, &mut target_pos);
+
+    // 其他注释或辅助元素置放在底部一行
+    if !other_indices.is_empty() {
+        let mut ox = uc_area_left;
+        let oy = uc_max_bottom + 76.0;
+        for &o in &other_indices {
+            target_pos[o] = Some((ox, oy));
+            ox += diag.nodes[o].w + 48.0;
+        }
+    }
+
+    // 排除容器先执行防重叠落位
+    let mut container_mask = vec![false; n_count];
+    for &b in &boundary_indices {
+        container_mask[b] = true;
+    }
+    apply_positions_with_pinned_protection(diag, &target_pos, preserve_pinned);
+
+    // 依据落位后的用例真实包围盒更新 SystemBoundary（及外扩防交叉检查）
+    let parent_ids: BTreeSet<String> = diag
+        .nodes
+        .iter()
+        .filter_map(|n| n.parent_node_id.clone())
+        .collect();
+    let is_container: Vec<bool> = (0..n_count)
+        .map(|i| boundary_indices.contains(&i) || parent_ids.contains(&diag.nodes[i].id))
+        .collect();
+    if !boundary_indices.is_empty() {
+        update_container_bounds(diag, elements, &is_container, preserve_pinned);
+    }
+
+    route_orthogonal_edges(diag, elements);
+}
+
+/// 分支 4：Astah 标准垂直分栏泳道布局（多泳道并排等高且严格不重叠）。
+fn layout_swimlane_partitioned(
+    diag: &mut DiagramDocument,
+    elements: &BTreeMap<String, SemanticElement>,
+    preserve_pinned: bool,
+) {
+    let n_count = diag.nodes.len();
+    let id_to_idx: BTreeMap<String, usize> = diag
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.id.clone(), i))
+        .collect();
+
+    let mut lane_indices: Vec<usize> = (0..n_count)
+        .filter(|&i| {
+            let el = diag.nodes[i]
+                .element_id
+                .as_deref()
+                .and_then(|id| elements.get(id));
+            resolve_node_kind(el, &diag.nodes[i]) == Some(SemanticKind::Swimlane)
+        })
+        .collect();
+    if lane_indices.is_empty() {
+        layout_sugiyama(diag, elements, preserve_pinned);
+        return;
+    }
+
+    let lane_set: BTreeSet<usize> = lane_indices.iter().copied().collect();
+    if preserve_pinned && lane_indices.iter().any(|&i| diag.nodes[i].pinned) {
+        lane_indices.sort_by(|&a, &b| {
+            diag.nodes[a]
+                .x
+                .total_cmp(&diag.nodes[b].x)
+                .then_with(|| a.cmp(&b))
+        });
+    }
+
+    let non_lane_indices: Vec<usize> = (0..n_count).filter(|i| !lane_set.contains(i)).collect();
+    if non_lane_indices.is_empty() {
+        let mut lx = CANVAS_MARGIN_X;
+        for &li in &lane_indices {
+            if !(preserve_pinned && diag.nodes[li].pinned) {
+                diag.nodes[li].x = lx;
+                diag.nodes[li].y = CANVAS_MARGIN_Y;
+            }
+            diag.nodes[li].w = diag.nodes[li].w.max(260.0);
+            diag.nodes[li].h = diag.nodes[li].h.max(360.0);
+            lx = diag.nodes[li].x + diag.nodes[li].w + 6.0;
+        }
+        return;
+    }
+
+    // 1. 计算全部动作/判定/同步节点的全局纵向步骤层
+    let mut raw_edges: Vec<(usize, usize)> = Vec::new();
+    for edge in &diag.edges {
+        let (Some(&u), Some(&v)) = (
+            id_to_idx.get(&edge.source_node_id),
+            id_to_idx.get(&edge.target_node_id),
+        ) else {
+            continue;
+        };
+        if u == v || lane_set.contains(&u) || lane_set.contains(&v) {
+            continue;
+        }
+        if !raw_edges.contains(&(u, v)) {
+            raw_edges.push((u, v));
+        }
+    }
+    let dag_edges = break_cycles_dfs(&non_lane_indices, &raw_edges);
+    let layer_of = assign_longest_path_layers(&non_lane_indices, &dag_edges);
+    let max_layer = layer_of.values().copied().max().unwrap_or(0);
+
+    // 2. 将所有非泳道节点归属于对应泳道列（无 parent_node_id 的挂入第 0 列）
+    let lane_id_to_col: BTreeMap<&str, usize> = lane_indices
+        .iter()
+        .enumerate()
+        .map(|(col, &li)| (diag.nodes[li].id.as_str(), col))
+        .collect();
+    let mut col_of: BTreeMap<usize, usize> = BTreeMap::new();
+    for &u in &non_lane_indices {
+        let col = diag.nodes[u]
+            .parent_node_id
+            .as_deref()
+            .and_then(|pid| lane_id_to_col.get(pid).copied())
+            .unwrap_or(0);
+        col_of.insert(u, col);
+    }
+
+    // 3. 按 (layer, lane_col) 聚合，对同一泳道同层多节点做 2 列微折行，并统计每列最小安全宽度
+    let lane_count = lane_indices.len();
+    let mut cell_subrows: BTreeMap<(usize, usize), Vec<Vec<usize>>> = BTreeMap::new();
+    let mut col_content_w = vec![200.0_f64; lane_count];
+    for (col, &li) in lane_indices.iter().enumerate() {
+        let el = diag.nodes[li]
+            .element_id
+            .as_deref()
+            .and_then(|id| elements.get(id));
+        let title_w = estimate_text_width(node_display_title(el, &diag.nodes[li]), 8.5) + 48.0;
+        col_content_w[col] = col_content_w[col].max(title_w);
+    }
+
+    let mut layer_subrow_count = vec![1usize; max_layer + 1];
+    let inner_gap = 36.0;
+    for l in 0..=max_layer {
+        for col in 0..lane_count {
+            let mut items: Vec<usize> = non_lane_indices
+                .iter()
+                .copied()
+                .filter(|u| layer_of.get(u).copied().unwrap_or(0) == l && col_of[u] == col)
+                .collect();
+            if items.is_empty() {
+                continue;
+            }
+            items.sort();
+            let subrows: Vec<Vec<usize>> = items.chunks(2).map(|c| c.to_vec()).collect();
+            layer_subrow_count[l] = layer_subrow_count[l].max(subrows.len());
+            for sr in &subrows {
+                let w_sum: f64 = sr.iter().map(|&u| diag.nodes[u].w).sum::<f64>()
+                    + inner_gap * (sr.len().saturating_sub(1) as f64);
+                col_content_w[col] = col_content_w[col].max(w_sum);
+            }
+            cell_subrows.insert((l, col), subrows);
+        }
+    }
+
+    // 4. 分配互不重叠的垂直泳道列 X 坐标与宽度
+    let lane_gap = 6.0;
+    let mut lane_x = vec![0.0; lane_count];
+    let mut lane_w = vec![0.0; lane_count];
+    let mut cur_lx = CANVAS_MARGIN_X;
+    for col in 0..lane_count {
+        let li = lane_indices[col];
+        let w = (col_content_w[col] + CONTAINER_PAD_SIDE * 2.0).max(248.0);
+        let x = if preserve_pinned && diag.nodes[li].pinned {
+            diag.nodes[li].x.max(cur_lx)
+        } else {
+            cur_lx
+        };
+        lane_x[col] = x;
+        lane_w[col] = w;
+        cur_lx = x + w + lane_gap;
+    }
+
+    // 5. 自顶向下排布每一全局层的子节点坐标
+    let mut target_pos: Vec<Option<(f64, f64)>> = vec![None; n_count];
+    let mut cur_y = CANVAS_MARGIN_Y + CONTAINER_PAD_TOP + 26.0;
+    let row_v_gap = 58.0;
+    let subrow_v_gap = 36.0;
+
+    for l in 0..=max_layer {
+        let num_sr = layer_subrow_count[l];
+        for sr_idx in 0..num_sr {
+            let mut sr_max_h = 0.0f64;
+            for col in 0..lane_count {
+                let Some(subrows) = cell_subrows.get(&(l, col)) else {
+                    continue;
+                };
+                let Some(sr) = subrows.get(sr_idx) else {
+                    continue;
+                };
+                let row_w: f64 = sr.iter().map(|&u| diag.nodes[u].w).sum::<f64>()
+                    + inner_gap * (sr.len().saturating_sub(1) as f64);
+                let mut nx = lane_x[col] + (lane_w[col] - row_w) / 2.0;
+                for &u in sr {
+                    target_pos[u] = Some((nx, cur_y));
+                    sr_max_h = sr_max_h.max(diag.nodes[u].h);
+                    nx += diag.nodes[u].w + inner_gap;
+                }
+            }
+            if sr_max_h > 0.0 {
+                cur_y += sr_max_h + if sr_idx + 1 < num_sr { subrow_v_gap } else { row_v_gap };
+            }
+        }
+    }
+
+    // 落位非泳道子节点（锁定保护）
+    for &u in &non_lane_indices {
+        if let Some((tx, ty)) = target_pos[u] {
+            if !(preserve_pinned && diag.nodes[u].pinned) {
+                diag.nodes[u].x = tx;
+                diag.nodes[u].y = ty;
+            }
+        }
+    }
+
+    // 若存在 pinned 子节点越界，微调对应泳道宽并统一底部高
+    for col in 0..lane_count {
+        let li = lane_indices[col];
+        let mut right_edge = lane_x[col] + lane_w[col];
+        for &u in &non_lane_indices {
+            if col_of[&u] == col {
+                right_edge = right_edge.max(diag.nodes[u].x + diag.nodes[u].w + CONTAINER_PAD_SIDE);
+            }
+        }
+        lane_w[col] = right_edge - lane_x[col];
+        // 若向右扩展会碰撞下一泳道，推开右侧泳道及右侧所有节点
+        if col + 1 < lane_count && lane_x[col] + lane_w[col] + lane_gap > lane_x[col + 1] {
+            let delta = (lane_x[col] + lane_w[col] + lane_gap) - lane_x[col + 1];
+            for shift_col in (col + 1)..lane_count {
+                lane_x[shift_col] += delta;
+                for &u in &non_lane_indices {
+                    if col_of[&u] == shift_col && !(preserve_pinned && diag.nodes[u].pinned) {
+                        diag.nodes[u].x += delta;
+                    }
+                }
+            }
+        }
+        diag.nodes[li].x = lane_x[col];
+        diag.nodes[li].y = CANVAS_MARGIN_Y;
+        diag.nodes[li].w = lane_w[col];
+    }
+
+    let max_bottom = non_lane_indices
+        .iter()
+        .map(|&u| diag.nodes[u].y + diag.nodes[u].h)
+        .fold(CANVAS_MARGIN_Y + 260.0, f64::max);
+    let uniform_h = (max_bottom + CONTAINER_PAD_SIDE - CANVAS_MARGIN_Y).max(360.0);
+    for &li in &lane_indices {
+        diag.nodes[li].h = uniform_h;
+    }
+
+    route_orthogonal_edges(diag, elements);
+}
+
+/// 分支 5：Sugiyama 分层有向图布局（支持自底向上复合父容器与自适应网格折行）。
 fn layout_sugiyama(
     diag: &mut DiagramDocument,
     elements: &BTreeMap<String, SemanticElement>,
@@ -1357,19 +1823,123 @@ fn layout_sugiyama(
         })
         .collect();
 
-    let ordinary_indices: Vec<usize> = (0..n_count).filter(|&i| !is_container[i]).collect();
+    // 1. 自底向上计算带子节点的容器相对布局与包围盒尺寸
+    let mut children_by_parent: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (idx, n) in diag.nodes.iter().enumerate() {
+        if let Some(pid) = n.parent_node_id.as_deref() {
+            if let Some(&p_idx) = id_to_idx.get(pid) {
+                children_by_parent.entry(p_idx).or_default().push(idx);
+            }
+        }
+    }
 
-    if !ordinary_indices.is_empty() {
-        // 1. 建邻接有向图（忽略容器节点与自环；泛化/实现边翻转以让父类位于上方）
+    // 计算节点嵌套深度，自底向上依次定尺寸
+    let depth_of: Vec<usize> = (0..n_count)
+        .map(|idx| {
+            let mut d = 0usize;
+            let mut cur = diag.nodes[idx].parent_node_id.as_deref();
+            let mut guard = 0usize;
+            while let Some(pid) = cur {
+                guard += 1;
+                if guard > n_count {
+                    break;
+                }
+                d += 1;
+                cur = id_to_idx
+                    .get(pid)
+                    .and_then(|&pi| diag.nodes[pi].parent_node_id.as_deref());
+            }
+            d
+        })
+        .collect();
+    let mut containers_bottom_up: Vec<usize> = children_by_parent.keys().copied().collect();
+    containers_bottom_up.sort_by(|&a, &b| depth_of[b].cmp(&depth_of[a]).then_with(|| a.cmp(&b)));
+
+    let mut child_rel_offsets: BTreeMap<usize, (f64, f64)> = BTreeMap::new();
+    for &p_idx in &containers_bottom_up {
+        let Some(children) = children_by_parent.get(&p_idx) else {
+            continue;
+        };
+        let has_pinned_child =
+            preserve_pinned && children.iter().any(|&ci| diag.nodes[ci].pinned);
+        if has_pinned_child {
+            continue;
+        }
+        let p_el = diag.nodes[p_idx]
+            .element_id
+            .as_deref()
+            .and_then(|id| elements.get(id));
+        let pad_top = if is_container_node(p_el, &diag.nodes[p_idx]) {
+            CONTAINER_PAD_TOP
+        } else {
+            54.0
+        };
+        let max_inner_cols = if children.len() <= 2 {
+            children.len()
+        } else {
+            (children.len() as f64).sqrt().ceil().clamp(2.0, 3.0) as usize
+        };
+        let h_gap = 42.0;
+        let v_gap = 42.0;
+        let mut cur_dx = CONTAINER_PAD_SIDE;
+        let mut cur_dy = pad_top;
+        let mut row_h = 0.0f64;
+        let mut max_w = 0.0f64;
+        let mut max_h = 0.0f64;
+
+        for (pos, &ci) in children.iter().enumerate() {
+            if pos > 0 && pos % max_inner_cols == 0 {
+                cur_dx = CONTAINER_PAD_SIDE;
+                cur_dy += row_h + v_gap;
+                row_h = 0.0;
+            }
+            let cw = diag.nodes[ci].w;
+            let ch = diag.nodes[ci].h;
+            child_rel_offsets.insert(ci, (cur_dx, cur_dy));
+            max_w = max_w.max(cur_dx + cw + CONTAINER_PAD_SIDE);
+            max_h = max_h.max(cur_dy + ch + CONTAINER_PAD_SIDE);
+            row_h = row_h.max(ch);
+            cur_dx += cw + h_gap;
+        }
+        diag.nodes[p_idx].w = max_w.max(168.0);
+        diag.nodes[p_idx].h = max_h.max(120.0);
+    }
+
+    // 2. 找出所有顶层节点（包含顶层宏父容器与独立叶子节点）
+    let mut top_of: Vec<usize> = (0..n_count).collect();
+    for i in 0..n_count {
+        let mut cur = i;
+        let mut guard = 0usize;
+        while let Some(pid) = diag.nodes[cur].parent_node_id.as_deref() {
+            guard += 1;
+            if guard > n_count {
+                break;
+            }
+            if let Some(&pi) = id_to_idx.get(pid) {
+                cur = pi;
+            } else {
+                break;
+            }
+        }
+        top_of[i] = cur;
+    }
+
+    let top_indices: Vec<usize> = (0..n_count)
+        .filter(|&i| diag.nodes[i].parent_node_id.is_none())
+        .collect();
+
+    if !top_indices.is_empty() {
         let mut raw_edges: Vec<(usize, usize)> = Vec::new();
         for edge in &diag.edges {
-            let Some(&u) = id_to_idx.get(&edge.source_node_id) else {
+            let (Some(&u0), Some(&v0)) = (
+                id_to_idx.get(&edge.source_node_id),
+                id_to_idx.get(&edge.target_node_id),
+            ) else {
                 continue;
             };
-            let Some(&v) = id_to_idx.get(&edge.target_node_id) else {
-                continue;
-            };
-            if u == v || is_container[u] || is_container[v] {
+            let u = top_of[u0];
+            let v = top_of[v0];
+            if u == v {
                 continue;
             }
             let (from, to) = match edge.kind {
@@ -1383,19 +1953,15 @@ fn layout_sugiyama(
             }
         }
 
-        // 2. DFS 反转回边消除所有有向环
-        let dag_edges = break_cycles_dfs(&ordinary_indices, &raw_edges);
-
-        // 3. 最长路径拓扑排序分配 layer
-        let layer_of = assign_longest_path_layers(&ordinary_indices, &dag_edges);
+        let dag_edges = break_cycles_dfs(&top_indices, &raw_edges);
+        let layer_of = assign_longest_path_layers(&top_indices, &dag_edges);
         let max_layer = layer_of.values().copied().max().unwrap_or(0);
         let mut layers: Vec<Vec<usize>> = vec![Vec::new(); max_layer + 1];
-        for &u in &ordinary_indices {
+        for &u in &top_indices {
             let l = layer_of.get(&u).copied().unwrap_or(0);
             layers[l].push(u);
         }
 
-        // 4. 构建层间邻接表并执行 3 轮重心（Barycenter）启发式排序减少边交叉
         let mut preds: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         let mut succs: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for &(u, v) in &dag_edges {
@@ -1403,35 +1969,35 @@ fn layout_sugiyama(
             preds.entry(v).or_default().push(u);
         }
         for _ in 0..3 {
-            // 自顶向下
             for l in 1..layers.len() {
                 let prev_pos = layer_position_map(&layers[l - 1]);
                 sort_layer_by_barycenter(&mut layers[l], &preds, &prev_pos);
             }
-            // 自底向上
             for l in (0..layers.len().saturating_sub(1)).rev() {
                 let next_pos = layer_position_map(&layers[l + 1]);
                 sort_layer_by_barycenter(&mut layers[l], &succs, &next_pos);
             }
         }
 
-        // 5. 计算网格坐标（水平间距 >= 72，垂直间距 >= 84）
-        let layer_widths: Vec<f64> = layers
+        // 3. 自适应网格折行，防止宽长蛇阵或超大扁担图
+        let max_cols: usize = match diag.kind {
+            DiagramKind::StateMachine | DiagramKind::Flowchart | DiagramKind::Activity => 3,
+            DiagramKind::Requirement | DiagramKind::DataFlow => 4,
+            _ => (top_indices.len() as f64).sqrt().ceil().clamp(3.0, 5.0) as usize,
+        };
+        let sub_rows = wrap_sugiyama_layers(diag, &layers, max_cols, 1880.0);
+
+        let row_widths: Vec<f64> = sub_rows
             .iter()
             .map(|row| {
-                if row.is_empty() {
-                    0.0
-                } else {
-                    row.iter().map(|&u| diag.nodes[u].w).sum::<f64>()
-                        + (row.len().saturating_sub(1) as f64) * SUGIYAMA_H_GAP
-                }
+                row.iter().map(|&u| diag.nodes[u].w).sum::<f64>()
+                    + (row.len().saturating_sub(1) as f64) * SUGIYAMA_H_GAP
             })
             .collect();
-        let max_row_w = layer_widths.iter().copied().fold(0.0, f64::max);
+        let max_row_w = row_widths.iter().copied().fold(0.0, f64::max);
 
-        // 若存在锁定节点，尝试将网格中心对齐锁定节点平均中心，使布局视觉衔接更自然
         let pinned_center_x = if preserve_pinned {
-            let pinned_xs: Vec<f64> = ordinary_indices
+            let pinned_xs: Vec<f64> = top_indices
                 .iter()
                 .filter(|&&i| diag.nodes[i].pinned)
                 .map(|&i| diag.nodes[i].x + diag.nodes[i].w / 2.0)
@@ -1451,12 +2017,12 @@ fn layout_sugiyama(
         let mut target_pos: Vec<Option<(f64, f64)>> = vec![None; n_count];
         let mut cur_y = CANVAS_MARGIN_Y;
 
-        for (l, row) in layers.iter().enumerate() {
+        for (sr_idx, row) in sub_rows.iter().enumerate() {
             if row.is_empty() {
                 continue;
             }
-            let row_w = layer_widths[l];
-            let mut cur_x = (canvas_center_x - row_w / 2.0).max(CANVAS_MARGIN_X);
+            let rw = row_widths[sr_idx];
+            let mut cur_x = (canvas_center_x - rw / 2.0).max(CANVAS_MARGIN_X);
             let mut row_max_bottom = cur_y;
 
             for &u in row {
@@ -1473,15 +2039,67 @@ fn layout_sugiyama(
             cur_y = row_max_bottom + SUGIYAMA_V_GAP;
         }
 
-        // 6. 保护 pinned 坐标并推离重叠的未锁定节点
         apply_positions_with_pinned_protection(diag, &target_pos, preserve_pinned);
     }
 
-    // 7. 若存在容器节点（SystemBoundary/Swimlane 或带子节点的部署节点/复合结构类），按子节点包围盒自适应计算容器坐标与尺寸
+    // 4. 自顶向下展开子节点的相对坐标到全局绝对坐标
+    let mut containers_top_down = containers_bottom_up;
+    containers_top_down.reverse();
+    for &p_idx in &containers_top_down {
+        let (px, py) = (diag.nodes[p_idx].x, diag.nodes[p_idx].y);
+        if let Some(children) = children_by_parent.get(&p_idx) {
+            for &ci in children {
+                if let Some(&(dx, dy)) = child_rel_offsets.get(&ci) {
+                    if !(preserve_pinned && diag.nodes[ci].pinned) {
+                        diag.nodes[ci].x = px + dx;
+                        diag.nodes[ci].y = py + dy;
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. 若某些容器含 pinned 子节点导致未提前计算相对偏移，执行兜底包围盒重算
     update_container_bounds(diag, elements, &is_container, preserve_pinned);
 
-    // 8. 为正交连线生成避让不贴边的折线控制点
+    // 6. 为正交连线生成避让不贴边的折线控制点
     route_orthogonal_edges(diag, elements);
+}
+
+/// 将宽于阈值或节点数多于 `max_cols` 的 Sugiyama 单层平滑折分为紧凑子行。
+fn wrap_sugiyama_layers(
+    diag: &DiagramDocument,
+    layers: &[Vec<usize>],
+    max_cols: usize,
+    max_row_w: f64,
+) -> Vec<Vec<usize>> {
+    let mut out = Vec::new();
+    for row in layers {
+        if row.is_empty() {
+            continue;
+        }
+        let mut cur: Vec<usize> = Vec::new();
+        let mut cur_w = 0.0f64;
+        for &u in row {
+            let nw = diag.nodes[u].w;
+            let next_w = if cur.is_empty() {
+                nw
+            } else {
+                cur_w + SUGIYAMA_H_GAP + nw
+            };
+            if !cur.is_empty() && (cur.len() >= max_cols || next_w > max_row_w) {
+                out.push(std::mem::take(&mut cur));
+                cur_w = nw;
+            } else {
+                cur_w = next_w;
+            }
+            cur.push(u);
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+    }
+    out
 }
 
 /// 使用 DFS 检测并反转回边，返回保证无环的有向边集合。

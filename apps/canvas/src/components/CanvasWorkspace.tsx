@@ -808,6 +808,11 @@ function CanvasInner({
     // 保留已有节点的 measured / width / height 及拖拽中实时位置，防止 React Flow v12 未触发 ResizeObserver 导致整图空白
     setFlowNodes((prev) => {
       const prevMap = new Map(prev.map((n) => [n.id, n]));
+      const dynamicParentIds = new Set(
+        activeDiagram.nodes
+          .map((n) => n.parent_node_id)
+          .filter((pid): pid is string => Boolean(pid))
+      );
       const mappedNodes: ModelingFlowNode[] = activeDiagram.nodes.map((np) => {
         const prevNode = prevMap.get(np.id);
         const element = np.element_id
@@ -817,6 +822,7 @@ function CanvasInner({
           ? getChildDiagramsOfElement(project, np.element_id)
           : [];
         const isContainer = CONTAINER_NODE_TYPES.has(np.node_type.toLowerCase());
+        const isDynamicParent = !isContainer && dynamicParentIds.has(np.id);
         const isLifeline = np.node_type.toLowerCase() === "lifeline";
         return {
           id: np.id,
@@ -827,7 +833,7 @@ function CanvasInner({
           ...(prevNode?.width !== undefined ? { width: prevNode.width } : {}),
           ...(prevNode?.height !== undefined ? { height: prevNode.height } : {}),
           selected: selectedNodeId === np.id,
-          zIndex: isContainer ? 0 : 5,
+          zIndex: isContainer ? 0 : isDynamicParent ? 1 : 5,
           data: {
             presentation: np,
             element,
