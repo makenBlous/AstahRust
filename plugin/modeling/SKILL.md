@@ -52,6 +52,20 @@ description: 当人给出与本工具无关的 Word 需求（.docx）、Markdown
 - **全量 `RelationKind`**：`association`、`aggregation`、`composition`、`generalization`、`realization`、`dependency`、`include`、`extend`、`sync-message`、`async-message`、`return-message`、`transition`、`control-flow`、`data-flow`、`er-identifying`、`er-non-identifying`、`er-link`、`er-many-to-many`、`er-subtype`、`derive`、`satisfy`、`verify`、`trace`、`note-link`。
 - **结构化成员**：类/接口/服务使用 `attributes: AttributeDef[]`（`visibility`, `name`, `data_type`, `multiplicity?`, `default_value?`）与 `operations: OperationDef[]`（`visibility`, `name`, `params`, `return_type`）；ER 物理/逻辑表使用 `columns: ColumnDef[]`（`name`, `logical_name?`, `data_type`, `pk`, `fk`, `not_null`, `unique`, `default_value?`）。
 
+## 全局编码与分层视图准则
+
+### 1. 中英双语物理/逻辑分离规范
+- **`name` 纯正英文物理标识**：类名、方法名、属性名、表名、列名、包名、参与者及流程/加工节点 `name` 始终使用规范英文标识符（如 `CareSubject`、`SafetyEvent`、`submitBooking(scheduleId)`），**严禁写入 `"CareSubject (受照护人)"` 这类中英拼接串**。
+- **`logical_name` 承载简明中文**：所有元素的业务可读名称统一写入 `logical_name`（如 `"受照护人"`、`"安全事件"`）。
+- **关键字原样保留**：所有 UML/DB 关键字与构造型（`alt`、`opt`、`loop`、`«interface»`、`«include»`、`«extend»`、`PK`、`FK` 等）一律保持英文原样。
+
+### 2. 父子图分层与单图认知负荷控制
+严禁将所有用例、所有数据流或所有对象全塞进一张大杂烩图。父图只保留顶层抽象，子图必须通过 `owner_element_id` + `parent_diagram_id` 挂载下钻、聚焦局部展开：
+- **用例图（`use-case`）**：遵循海平面（Sea-level）目标分层——`L0` 仅放 3~6 个顶层宏用例 + `actor`（直线放射连接，非 `include`/`extend` 满天飞）；`L1` 子用例图放 4~7 个海平面用例，整图总节点 `<= 12`。
+- **数据流图（`data-flow`）**：严守 Yourdon/DeMarco 三级平衡划分——`L0` Context DFD 仅 1 个总加工 `P0` + `external_entity`（严禁用人偶 `actor`）+ 0 个 `data_store`；`L1` Level-0 DFD 限 4~7 个一级加工 + 关键 `data_store`；`L2` Level-1 DFD 展开单个复杂加工内部流转；同向边必须聚合为一束逻辑数据流，严禁任意两节点间铺 5~8 条平行线。
+- **流程图（`flowchart`）**：严禁混入 DFD 的 `data_store`；单图控制在 6~12 个判断/动作节点，每步配清晰分支标签与注释。
+- **时序图（`sequence`）**：严禁在消息文本中手写序号（`1:`、`4a:`），统一由引擎动态生成；`alt`/`opt`/`loop` 组合片段须精准覆盖对应消息行。
+
 ## 五阶双环·风险驱动软件工程流
 
 ```text
@@ -87,14 +101,14 @@ description: 当人给出与本工具无关的 Word 需求（.docx）、Markdown
 
 #### 阶段 2 · L0 宏观上下文与目标边界（`level: "L0"`）
 建立多级包命名空间（`upsert_package`），刻画系统级上下文与数据边界：
-- **用例边界（`use-case`）**：融合 C4 Context 与 Alistair Cockburn 目标分级（海平面用户目标作为核心 `use_case`，拒绝把单字段 CRUD 碎裂成伪用例），通过 `actor`、`system_boundary` 及 `association` / `include` / `extend` 锁定交互契约，详见 `plugin/use-case-modeling/SKILL.md`；
-- **上下文数据守恒（`data-flow`）**：按 Tom DeMarco 结构化分析创建 `external_entity`、`process`、`data_store`、`dfd_anchor` 及 `data-flow`，严守输入/输出流平衡（防 `DFD-BAL-01`），详见 `plugin/data-flow-design/SKILL.md`；
+- **用例边界（`use-case`）**：融合 C4 Context 与 Alistair Cockburn 目标分级——`L0` 仅放 3~6 个顶层宏用例与 `actor`（直线放射连接），再通过 `owner_element_id` + `parent_diagram_id` 下钻到 `L1` 子用例图（4~7 个海平面用例，总节点 `<= 12`），拒绝把单字段 CRUD 碎裂成伪用例或把全量用例塞进一张图，详见 `plugin/use-case-modeling/SKILL.md`；
+- **上下文数据守恒（`data-flow`）**：按 Tom DeMarco & Yourdon 三级平衡划分构建 `L0` Context DFD（仅 1 个 `P0` + `external_entity` + 0 个 `data_store`，严禁用人偶 `actor`）及 `L1`/`L2` 下钻分解图，同向边聚合为一束逻辑数据流，严守流平衡（防 `DFD-BAL-01`），详见 `plugin/data-flow-design/SKILL.md`；
 - 所有核心 L0 业务节点均需绑定 `requirement_ids`。
 
 #### 阶段 3 · L1 战术领域结构与交互互证（`level: "L1"`）
 将 `ooad` 要素与功能流程落实为「结构 + 交互」双翼互证：
 - **领域类图（`class`）**：遵循 Ivar Jacobson **BCE 鲁棒性三明治**（Boundary 接入 / Control 用例编排 / Entity 领域实体隔离）与 Craig Larman **GRASP 九大职责分配原则**（信息专家、创建者、低耦合、高内聚、多态、纯虚构、受保护变化），践行 **Tell, Don't Ask**（让数据所有者承担行为而非沦为贫血模型）。将 `ooad` 落地为 `class`、`interface`、`abstract_class`、`enum`、`service`、`value_object`，接口必须有 `realization` 实现类（防 `UML-INT-02`），详见 `plugin/class-diagram-design/SKILL.md`、`plugin/design-principles/SKILL.md` 与 `plugin/design-patterns/SKILL.md`；
-- **时序子图（`sequence`）**：挂载在对应 `UseCase` 下（`owner_element_id` + `parent_diagram_id` 构成面包屑下钻）。**跨图复用同一 `SemanticElement.id`** 创建 `NodePresentation`（`node_type: "lifeline"`），将 `FR` 异常分支与 `AC` 消化为 `combined_fragment`（`alt` / `opt` 配合 `custom_guard` / `custom_else`），详见 `plugin/sequence-diagram-design/SKILL.md`；
+- **时序子图（`sequence`）**：挂载在对应 `UseCase` 下（`owner_element_id` + `parent_diagram_id` 构成面包屑下钻）。**跨图复用同一 `SemanticElement.id`** 创建 `NodePresentation`（`node_type: "lifeline"`），消息文本严禁手写序号（统一由引擎动态生成），将 `FR` 异常分支与 `AC` 消化为精准包裹消息行的 `combined_fragment`（`alt` / `opt` / `loop`），详见 `plugin/sequence-diagram-design/SKILL.md`；
 - **OOAD 成员反哺补齐**：若时序消息揭示了类上尚未声明的方法，或 `query_project(scope="traceability")` 提示 `missing_ooad_members`，调用 `apply_batch` 的 `provision_ooad_member` 自动解析 `member_dsl` 补齐目标成员并绑定 `requirement_id`。
 
 #### 阶段 4 · L2 状态不变式、数据范式与清洁架构（`level: "L2"`）
@@ -147,10 +161,10 @@ description: 当人给出与本工具无关的 Word 需求（.docx）、Markdown
 | :--- | :--- | :--- |
 | **总控编排** | 端到端五阶双环编排、MCP 工具契约、跨图协调与全局红线 | `plugin/modeling/SKILL.md`（本文件） |
 | **阶 1 · 需求** | `.docx` 切片、词性标注、EARS 1:N 拆解、OOAD 提取、术语词典 | `plugin/requirements-engineering/SKILL.md` |
-| **阶 2 · L0** | 用例图（L0 边界、Cockburn 目标分级、`include`/`extend`） | `plugin/use-case-modeling/SKILL.md` |
-| **阶 2 · L0** | 数据流图（外部实体、加工、存储、`dfd_anchor` 与流平衡校验） | `plugin/data-flow-design/SKILL.md` |
+| **阶 2 · L0/L1** | 用例图（L0 宏用例 3~6 个直线连接、L1 海平面子图 `<=12` 节点下钻） | `plugin/use-case-modeling/SKILL.md` |
+| **阶 2 · L0–L2** | 数据流图（Yourdon/DeMarco 三级平衡、严禁用 `actor`、同向流聚合） | `plugin/data-flow-design/SKILL.md` |
 | **阶 3 · L1** | 类图（结构化属性/操作、BCE 分层、接口实现、泛化组合） | `plugin/class-diagram-design/SKILL.md` |
-| **阶 3 · L1** | 时序图（挂载用例、跨图生命线复用、`alt`/`opt` 组合片段） | `plugin/sequence-diagram-design/SKILL.md` |
+| **阶 3 · L1** | 时序图（挂载用例、跨图复用、禁止手写序号、`alt`/`opt` 精准覆盖） | `plugin/sequence-diagram-design/SKILL.md` |
 | **阶 3 · L1** | 活动图（泳道职责、动作流、分支判断、并发分叉与汇合） | `plugin/activity-diagram-design/SKILL.md` |
 | **阶 3 · 审校** | 面向对象六大设计原则（SRP/OCP/LSP/ISP/DIP/LoD）与 GRASP 重构 | `plugin/design-principles/SKILL.md` |
 | **阶 3 · 审校** | 23 种 GoF 设计模式适用性判定与落图（附 `references/gof.md`） | `plugin/design-patterns/SKILL.md` |
@@ -167,6 +181,8 @@ description: 当人给出与本工具无关的 Word 需求（.docx）、Markdown
 ## 绝对红线
 
 - **严禁手改 JSON**：任何修改必须通过 `apply_batch`（或 `sync_code(mode="apply")`）提交，确保通过 `validate_invariants()` 与 `JournalEntry` 日志记录。
+- **严禁中英拼接命名**：`name` 必须保持纯英文物理标识符，中文业务名写入 `logical_name`，严禁 `"CareSubject (受照护人)"` 类拼接；UML/DB 关键字保持英文原样。
+- **严禁大杂烩单图**：必须严格执行父子图分层下钻（`owner_element_id` + `parent_diagram_id`）与单图认知负荷上限，严禁把全量用例、全量加工/存储或几十个流程节点塞入同一张图。
 - **严禁新建同名重复语义节点**：同一语义概念在不同图中必须复用同一个 `SemanticElement.id` 添加 `NodePresentation`。
 - **严禁破坏人类锁定版面**：除非人类明确要求全图重排，否则 `auto_layout` 必须保持 `preserve_pinned: true`。
 - **严禁越界生成构建配置**：`export_code` 只输出纯净代码模块结构，严禁混入 `pom.xml`、`build.gradle`、Spring XML/YAML 等项目构建配置或框架基础设施代码。

@@ -37,25 +37,30 @@ description: "Use when the human asks for a 时序图, or for participants and t
 
 ## 核心规则与消息选型判据
 
-### 1. 挂载下钻与生命线跨图复用
-- **挂载下钻**：时序图通常作为某 L0 `use_case` 的细化子图创建，在 `create_diagram` 中设置 `kind: "sequence"`、`level: "L1"`、`owner_element_id: "<use_case_id>"`、`parent_diagram_id: "<l0_diagram_id>"`。
-- **生命线选型与跨图复用**：
-  - 发起交互的人类角色或外部系统，直接复用 L0 用例图已有的 `actor` `SemanticElement.id`（`node_type: "lifeline"`），实现跨图语义同源；
-  - 参与交互的领域类/服务生命线**必须优先复用 L1 类图已有的 `SemanticElement.id`**；仅当需要额外实例级生命线时使用 `kind: "lifeline"` 创建（命名采用 `"实例名: 类名"` 如 `"挂号服务: BookingService"`）并绑定 `requirement_ids`（防 `DES-ORPHAN-01`）。
+### 1. 挂载下钻、单图认知负荷与双语分离
+- **挂载下钻与认知负荷控制**：时序图通常作为某 L1 海平面 `use_case` 的细化子图创建，在 `create_diagram` 中设置 `kind: "sequence"`、`level: "L1"`、`owner_element_id: "<use_case_id>"`、`parent_diagram_id: "<l1_usecase_diagram_id>"`。严禁把多个用例的几十条消息全塞进同一张超长时序图；复杂交互按子流程继续拆分子图下钻。
+- **生命线选型、跨图复用与双语分离**：
+  - 发起交互的人类角色或外部系统，直接复用用例图已有的 `actor` `SemanticElement.id`（`node_type: "lifeline"`），实现跨图语义同源；
+  - 参与交互的领域类/服务生命线**必须优先复用 L1 类图已有的 `SemanticElement.id`**；仅当需要额外实例级生命线时使用 `kind: "lifeline"` 创建，并严格执行**中英双语物理/逻辑分离**：`name` 保持纯英文实例/类标识（如 `"bookingService: BookingService"`），`logical_name` 承载简明中文业务名（如 `"挂号服务"`），**严禁写成 `"BookingService (挂号服务)"` 或中英混拼串**，同时绑定 `requirement_ids`（防 `DES-ORPHAN-01`）。
 
-### 2. 三种消息类型（`RelationKind`）精确选型判据
+### 2. 三种消息类型（`RelationKind`）精确选型与动态序号铁律
+
+- **严禁手写消息序号**：**严禁在消息 `name` 或 `EdgePresentation.label` 中手写任何序号（如 `"1: submitBooking()"`、`"4a: retry()"`）**！时序消息序号**统一由引擎按调用层级与 `y_offset` 动态生成**；消息 `name` 保持纯英文方法签名，中文业务说明可填在 `logical_name`。
+- **UML 关键字原样保留**：`alt`、`opt`、`loop`、`par`、`break`、`ref` 等操作符关键字保持英文原样。
 
 | `RelationKind` | 语义与一致性特征 | 适用场景与建模约定 |
 | :--- | :--- | :--- |
 | **`sync-message`** | 同步阻塞调用，受 DbC 前置/后置契约约束 | 同一聚合或同一事务边界内的即时业务指令、查询校验与强一致性操作；发送方等待执行结果。 |
-| **`return-message`** | 显式返回值、凭证或失败/异常结果回传 | 需要向调用方明确交待返回载荷（如 `appointmentReceipt`）或异常分支回执时使用；**按 UML 时序序号规则，返回消息可不占主调用递增序号**，避免无意义的纯虚线刷屏。 |
+| **`return-message`** | 显式返回值、凭证或失败/异常结果回传 | 需要向调用方明确交待返回载荷（如 `appointmentReceipt`）或异常分支回执时使用；**按 UML 时序序号规则，返回消息不占主调用递增序号**，避免无意义的纯虚线刷屏。 |
 | **`async-message`** | 异步非阻塞投递、领域事件（Domain Event）或队列消息 | **跨聚合边界的最终一致性协同**（如 `AppointmentConfirmedEvent`）、耗时外部通知（短信/邮件）或削峰解耦；发送方不阻塞等待下游完成。 |
 
 > `apply_batch` 中 `add_edge_presentation` 的顺序即时间先后顺序，`auto_layout` 会自动分配递增的 `y_offset` 并包裹 `combined_fragment` 边界。
 
-### 3. `combined_fragment` 系统化覆盖异常边界与 `AcceptanceCriterion`
+### 3. `combined_fragment` 精准消息行覆盖与异常边界闭环
 
-使用 `SemanticKind::CombinedFragment`（如 `name: "alt"`、`"opt"`、`"loop"`）并在 `add_node_presentation` 设置 `node_type: "combined_fragment"`、`custom_guard` 与 `custom_else`：
+使用 `SemanticKind::CombinedFragment`（`name` 保持英文关键字 `"alt"`、`"opt"`、`"loop"`）并在 `add_node_presentation` 设置 `node_type: "combined_fragment"`、`custom_guard` 与 `custom_else`：
+
+- **精准覆盖消息行**：`combined_fragment` 必须**精准包裹受该条件/循环控制的对应消息行区间**，严禁框选范围错位、把无关前后置消息框入片段或遗留空片段；
 
 - **`alt`（互斥条件分支）**：系统化消化 `FR` 中的正/异常分流（如 `[号源充足]` 主流程 vs `[无号]` 返回候补提示/错误码），严禁只画“阳光路径（Happy Path）”而遗漏异常分支；
 - **`opt`（单条件可选分支）**：表达“仅当条件成立时才执行”的附加动作（如 `[存在关联优惠券]` 才触发核销消息）；
@@ -89,6 +94,7 @@ description: "Use when the human asks for a 时序图, or for participants and t
       "ref_id": "$rel_msg1",
       "kind": "sync-message",
       "name": "submitBooking(scheduleId)",
+      "logical_name": "提交预约挂号",
       "source_id": "<existing_actor_id>",
       "target_id": "<existing_class_id>"
     },
@@ -97,6 +103,7 @@ description: "Use when the human asks for a 时序图, or for participants and t
       "ref_id": "$rel_msg2",
       "kind": "return-message",
       "name": "appointmentReceipt",
+      "logical_name": "返回预约回执",
       "source_id": "<existing_class_id>",
       "target_id": "<existing_actor_id>"
     },
@@ -104,11 +111,12 @@ description: "Use when the human asks for a 时序图, or for participants and t
       "op": "create_diagram",
       "ref_id": "$diag_seq",
       "kind": "sequence",
-      "name": "L1_在线预约挂号时序图",
+      "name": "L1_OnlineBookingSequence",
+      "logical_name": "L1 在线预约挂号时序图",
       "level": "L1",
       "owner_package_id": "<pkg_l1_id>",
       "owner_element_id": "<use_case_id>",
-      "parent_diagram_id": "<l0_diagram_id>"
+      "parent_diagram_id": "<l1_uc_diagram_id>"
     },
     {
       "op": "add_node_presentation",
@@ -165,4 +173,5 @@ description: "Use when the human asks for a 时序图, or for participants and t
 
 - 全部生命线、组合片段和按先后顺序排列的消息提交后，调用一次 `auto_layout(path, diagram_id, preserve_pinned=true)`；
 - 如需插入或重排消息顺序，在 `apply_batch` 中调整或通过 `update_edge_presentation` 更新 `y_offset`；
+- 人工核对消息文本无手写序号（`1:`、`4a:`）、`combined_fragment` 精确覆盖目标消息行、且所有实体保持 `name`（英文）与 `logical_name`（中文）分离；
 - 核对术语符合 `GlossaryTerm`（防 `GLS-DRIFT-01`），调用 `validate_project` 与 `query_project(scope="traceability")` 确认时序图参与者、组合片段与目标类方法补全已计入 `FR` 闭环、`missing_ooad_members` 清零及 `AC` 印证。

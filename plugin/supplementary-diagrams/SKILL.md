@@ -14,13 +14,13 @@ description: Use when the text needs a SysML requirement diagram, flowchart, com
 | 适用场景 | `DiagramKind` | 推荐 `SemanticKind` / `node_type` | 推荐 `RelationKind` |
 | :--- | :--- | :--- | :--- |
 | 构建 SysML 端到端需求派生、架构满足与测试验证治理树 | `requirement` | `requirement`、`test_case`，以及**跨图复用**既有 `class` / `component` / `service` / `table` / `use_case` ID | `derive`、`satisfy`、`verify`、`trace` |
-| 表达 ISO 5807 通用业务流转、算法步骤、I/O 表单与文档归档 | `flowchart` | `initial_node`、`action` / `process`、`decision` / `choice_state`、`external_entity`、`data_store`、`note`、`final_node`、`system_boundary` / `swimlane` | `control-flow`（实线主流程）、`note-link` / `dependency`（虚线文档或辅助关联） |
+| 表达 ISO 5807 通用业务流转、算法步骤与条件分支注释 | `flowchart` | `initial_node`、`action` / `process`、`decision` / `choice_state`、`note`、`final_node`、`system_boundary` / `swimlane`（**严禁混入 DFD `data_store`**） | `control-flow`（实线主流程，分支注明条件）、`note-link` / `dependency`（虚线文档或步骤注释） |
 | 强调对象间的协作空间拓扑而不强调严格垂直时间轴 | `communication` | 复用已有 `actor` / `lifeline` / `class` / `service` ID | `sync-message` / `async-message` / `return-message` / `association`（带层级消息编号前缀 `1: ...`, `1.1: ...`） |
 | 强调实时系统状态随精确时间刻度、超时阈值与截止窗口变化 | `timing` | 顶层轨道复用 `lifeline` / `actor`；轨道内状态使用 `state`（`parent_node_id` 指向轨道） | `transition`（同轨演进，标明 `guard`/超时如 `"paid < 15m"`）、`async-message` / `sync-message`（跨轨事件） |
 | 展示两组要素（需求/用例 × 类/组件/表/测试用例）的双向追溯与 CRUD 映射 | `matrix` | 全局动态矩阵（画布 `nodes` 可留空），自动聚合 `requirement` / `use_case` × `class` / `component` / `table` / `er_entity` / `test_case` | `satisfy`、`verify`、`trace`、`derive`、`data-flow` |
 | 梳理问题域高阶愿景、干系人关切与发散收敛层级树 | `mind-map` | `mind_topic`（或复用 `requirement`） | `association` / `derive` / `trace` |
 
-> **跨图复用铁律**：在 `requirement`、`flowchart`、`communication` 与 `timing` 中引用已有需求对应实体、用例、类、服务、组件或状态时，**必须复用原 `SemanticElement.id`** 创建 `NodePresentation`，严禁为补充图另建同名重复元素。
+> **跨图复用与双语分离铁律**：在 `requirement`、`flowchart`、`communication` 与 `timing` 中引用已有需求对应实体、用例、类、服务、组件或状态时，**必须复用原 `SemanticElement.id`** 创建 `NodePresentation`，严禁为补充图另建同名重复元素。同时遵循中英双语物理/逻辑分离规范：`name` 保持纯英文物理标识符、`logical_name` 承载简明中文业务名（严禁 `"English (中文)"` 拼接），UML/系统关键字保持英文原样。
 
 ## 重点视图建模与导出规范
 
@@ -125,15 +125,17 @@ description: Use when the text needs a SysML requirement diagram, flowchart, com
 ```
 
 ### 2. 业务/算法流程图（`flowchart`）
-- **工程选型判据（`flowchart` vs `activity`）**：遵循 ISO 5807 规范的 `flowchart` 适合展示**直观的通用步骤、算法判断、输入/输出表单（`external_entity`）、存储（`data_store`）与归档文档（`note` + `note-link`）**；若正文强调跨角色 RACI 泳道并发（`fork_join`）、Petri 网 Token 同步与 `object_node` 严格 UML 活动语义，应改选 `activity`（见 `plugin/activity-diagram-design/SKILL.md`）。
+- **工程选型判据（`flowchart` vs `activity`）与边界禁令**：遵循 ISO 5807 规范的 `flowchart` 专注展示**单一局部流程的控制步骤、算法判断与业务规则注释（`note` + `note-link`）**；**严禁在 `flowchart` 中混入 DFD 的 `data_store`（数据存储节点应归入 `data-flow` 或 `entity-relationship` 视图）**。若正文强调跨角色 RACI 泳道并发（`fork_join`）、Petri 网 Token 同步与 `object_node` 严格 UML 活动语义，应改选 `activity`（见 `plugin/activity-diagram-design/SKILL.md`）。
+- **单图认知负荷控制与父子图下钻**：
+  - 单张 `flowchart` 严格控制在 **6~12 个判断/动作节点**（`action` / `decision` / `choice_state`）；
+  - 严禁把整个系统的主干流程与所有异常子流程全塞入同一张长图；复杂子步骤应新建子 `flowchart` 并通过 `owner_element_id` + `parent_diagram_id` 挂载下钻。
 - **节点形状与语义映射**：
   - `initial_node` / `final_node`：流程起点与终点（Mermaid 导出为双圆 `(("..."))`）；
-  - `action` / `process` / `use_case`：业务或算法处理步骤（Mermaid 导出为圆角胶囊 `(["..."])`）；
-  - `decision` / `choice_state`：条件判断菱形（Mermaid 导出为 `{"..."}`）；
-  - `data_store`：存储/数据库节点（Mermaid 导出为圆柱 `[("...")]`）；
-  - `external_entity` / `note`：I/O 交互或生成文档/批注；
+  - `action` / `process`：业务或算法处理步骤（Mermaid 导出为圆角胶囊 `(["..."])`）；
+  - `decision` / `choice_state`：条件判断菱形（Mermaid 导出为 `{"..."}`），每个出口必须标注清晰互斥的分支条件（如 `"是"` / `"否"`）；
+  - `note`：关键算法说明、阈值规则或合规批注，通过 `note-link` 挂载到对应动作或判断节点；
   - `system_boundary` / `swimlane`：可选容器节点（通过子节点 `parent_node_id` 嵌套，Mermaid 自动导出为 `subgraph`）。
-- **连线与导出注意**：主路径使用 `control-flow`（分支边填写 `"是"` / `"否"` 等标签），文档或批注连接使用 `note-link`（导出为虚线 `-.->`）。`auto_layout` 采用 Sugiyama 分层流布局；`export_diagram(format="mermaid")` 输出 `flowchart TD`。
+- **连线与导出注意**：主路径使用 `control-flow`（分支边填写清晰条件标签），步骤注释连接使用 `note-link`（导出为虚线 `-.->`）。`auto_layout` 采用 Sugiyama 分层流布局；`export_diagram(format="mermaid")` 输出 `flowchart TD`。
 
 ### 3. 实时系统时间约束波形图（`timing`）
 - **工程选型判据**：当 `NFR` 或协议交互存在**硬时间窗口、超时阈值、截止期限（Deadline）或跨对象时延耦合**（如 `"paid < 15m"`、`"ack <= 150ms"`）时使用 `timing`；若仅表达调用顺序而不强调精确时间轴刻度，优先用 `sequence`。
@@ -168,14 +170,16 @@ description: Use when the text needs a SysML requirement diagram, flowchart, com
       "op": "upsert_element",
       "ref_id": "$el_fc_start",
       "kind": "initial_node",
-      "name": "开始",
+      "name": "StartPricing",
+      "logical_name": "开始",
       "package_id": "<pkg_l1_id>"
     },
     {
       "op": "upsert_element",
       "ref_id": "$el_fc_calc",
       "kind": "action",
-      "name": "计算优惠与税费",
+      "name": "CalculateDiscountAndTax",
+      "logical_name": "计算优惠与税费",
       "package_id": "<pkg_l1_id>",
       "requirement_ids": ["<req_fr1_id>"]
     },
@@ -183,7 +187,17 @@ description: Use when the text needs a SysML requirement diagram, flowchart, com
       "op": "upsert_element",
       "ref_id": "$el_fc_dec",
       "kind": "decision",
-      "name": "金额有效?",
+      "name": "IsAmountValid",
+      "logical_name": "金额是否有效",
+      "package_id": "<pkg_l1_id>",
+      "requirement_ids": ["<req_fr1_id>"]
+    },
+    {
+      "op": "upsert_element",
+      "ref_id": "$el_fc_fallback",
+      "kind": "action",
+      "name": "ClampToZeroFloor",
+      "logical_name": "按零元兜底并记告警",
       "package_id": "<pkg_l1_id>",
       "requirement_ids": ["<req_fr1_id>"]
     },
@@ -191,7 +205,8 @@ description: Use when the text needs a SysML requirement diagram, flowchart, com
       "op": "upsert_element",
       "ref_id": "$el_fc_end",
       "kind": "final_node",
-      "name": "结束",
+      "name": "EndPricing",
+      "logical_name": "结束",
       "package_id": "<pkg_l1_id>"
     },
     {
@@ -214,25 +229,47 @@ description: Use when the text needs a SysML requirement diagram, flowchart, com
       "op": "upsert_relation",
       "ref_id": "$rel_fc_3",
       "kind": "control-flow",
-      "name": "是",
+      "name": "yes",
+      "logical_name": "是",
       "source_id": "$el_fc_dec",
+      "target_id": "$el_fc_end"
+    },
+    {
+      "op": "upsert_relation",
+      "ref_id": "$rel_fc_4",
+      "kind": "control-flow",
+      "name": "no",
+      "logical_name": "否",
+      "source_id": "$el_fc_dec",
+      "target_id": "$el_fc_fallback"
+    },
+    {
+      "op": "upsert_relation",
+      "ref_id": "$rel_fc_5",
+      "kind": "control-flow",
+      "name": "",
+      "source_id": "$el_fc_fallback",
       "target_id": "$el_fc_end"
     },
     {
       "op": "create_diagram",
       "ref_id": "$diag_fc",
       "kind": "flowchart",
-      "name": "L1_计价业务流程图",
+      "name": "L1_PricingFlowchart",
+      "logical_name": "L1 计价业务流程图",
       "level": "L1",
       "owner_package_id": "<pkg_l1_id>"
     },
     { "op": "add_node_presentation", "ref_id": "$nf_1", "diagram_id": "$diag_fc", "element_id": "$el_fc_start", "node_type": "initial_node", "x": 0.0, "y": 0.0 },
     { "op": "add_node_presentation", "ref_id": "$nf_2", "diagram_id": "$diag_fc", "element_id": "$el_fc_calc", "node_type": "action", "x": 0.0, "y": 0.0 },
     { "op": "add_node_presentation", "ref_id": "$nf_3", "diagram_id": "$diag_fc", "element_id": "$el_fc_dec", "node_type": "decision", "x": 0.0, "y": 0.0 },
+    { "op": "add_node_presentation", "ref_id": "$nf_3b", "diagram_id": "$diag_fc", "element_id": "$el_fc_fallback", "node_type": "action", "x": 0.0, "y": 0.0 },
     { "op": "add_node_presentation", "ref_id": "$nf_4", "diagram_id": "$diag_fc", "element_id": "$el_fc_end", "node_type": "final_node", "x": 0.0, "y": 0.0 },
     { "op": "add_edge_presentation", "diagram_id": "$diag_fc", "relation_id": "$rel_fc_1", "kind": "control-flow", "source_node_id": "$nf_1", "target_node_id": "$nf_2", "label": "" },
     { "op": "add_edge_presentation", "diagram_id": "$diag_fc", "relation_id": "$rel_fc_2", "kind": "control-flow", "source_node_id": "$nf_2", "target_node_id": "$nf_3", "label": "" },
     { "op": "add_edge_presentation", "diagram_id": "$diag_fc", "relation_id": "$rel_fc_3", "kind": "control-flow", "source_node_id": "$nf_3", "target_node_id": "$nf_4", "label": "是" },
+    { "op": "add_edge_presentation", "diagram_id": "$diag_fc", "relation_id": "$rel_fc_4", "kind": "control-flow", "source_node_id": "$nf_3", "target_node_id": "$nf_3b", "label": "否" },
+    { "op": "add_edge_presentation", "diagram_id": "$diag_fc", "relation_id": "$rel_fc_5", "kind": "control-flow", "source_node_id": "$nf_3b", "target_node_id": "$nf_4", "label": "" },
     {
       "op": "upsert_element",
       "ref_id": "$el_tm_ll",
@@ -270,7 +307,8 @@ description: Use when the text needs a SysML requirement diagram, flowchart, com
       "op": "create_diagram",
       "ref_id": "$diag_tm",
       "kind": "timing",
-      "name": "L2_支付超时时间图",
+      "name": "L2_PaymentTimeoutTiming",
+      "logical_name": "L2 支付超时时间图",
       "level": "L2",
       "owner_package_id": "<pkg_l2_id>"
     },
@@ -285,5 +323,6 @@ description: Use when the text needs a SysML requirement diagram, flowchart, com
 ## 布局与自检
 
 - 新建补充视图后调用 `auto_layout(path, diagram_id, preserve_pinned=true)`（`requirement` / `flowchart` 走分层流，`timing` 走多轨道水平轴，`mind-map` 走树形排布，`matrix` 为动态表格可省略节点排布）；
+- 复核 `flowchart` 节点控制（6~12 个判断/动作节点、无 `data_store` 混用、分支条件清晰且配注释）、父子图下钻（`owner_element_id` + `parent_diagram_id`）及双语分离（`name` 纯英文、`logical_name` 中文）；
 - 调用 `export_diagram` 验证 `svg` 与 `mermaid` 输出是否符合预期；
 - 运行 `validate_project` 确保无孤儿节点（`DES-ORPHAN-01`）或未实现接口告警（`UML-INT-02`）。
