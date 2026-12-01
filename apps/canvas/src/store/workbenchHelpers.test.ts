@@ -6,6 +6,8 @@ import {
   buildCreateDiagramOps,
   buildCreatePackageOps,
   buildDiagramBreadcrumbs,
+  buildMatrixRowLinksMap,
+  buildMindMapBezierGeometry,
   buildProjectExistingElementToDiagramOps,
   buildProvisionOoadMemberOp,
   buildQuickEditAddMemberOp,
@@ -14,6 +16,8 @@ import {
   buildDeleteElementOp,
   buildRoundedPolylinePath,
   buildToggleRequirementBindingOp,
+  computeDiagramContentBounds,
+  computeEdgeLabelPlacements,
   computeSequenceMessageNumbers,
   formatInlineBilingualName,
   getDiagramKindMeta,
@@ -21,9 +25,11 @@ import {
   getValidRelationsForConnection,
   normalizeInspectorTab,
   resolveDisplayName,
+  resolveEdgeMainLabel,
   resolveInspectorMode,
   resolveSecondaryName,
   searchCommandPaletteItems,
+  snapOrthogonalWaypoints,
   stripLeadingCode,
 } from "./workbenchHelpers.ts";
 // @ts-expect-error -- 兼容 Node --experimental-strip-types 直接执行 TS 模块
@@ -31,9 +37,11 @@ import { getToolboxGroupsForDiagram } from "./astahMetamodel.ts";
 import type {
   DiagramDocument,
   NodePresentation,
+  ProjectDocument,
   SemanticElement,
   SemanticRelation,
   SessionSnapshot,
+  TraceabilityReport,
 } from "../types/model.ts";
 
 function makeDiagram(
@@ -1286,5 +1294,467 @@ describe("workbenchHelpers", () => {
     assert.equal(s2.labelX, 230);
     assert.equal(s0.labelY, 90);
     assert.equal(s2.labelY, 90);
+
+    // 支持显式 labelRatio 与 labelNormalOffset 微调
+    const custom = buildRoundedPolylinePath(pts, 6, {
+      labelRatio: 0.25,
+      labelNormalOffset: 16,
+    });
+    assert.equal(custom.labelX, 150);
+    assert.equal(custom.labelY, 106);
+  });
+
+  it("buildMindMapBezierGeometry 构造平滑三次贝塞尔树枝曲线与水平切向量", () => {
+    const root = { x: 100, y: 200, w: 120, h: 40 }; // 右侧中点 (220, 220)
+    const childRight = { x: 340, y: 120, w: 100, h: 40 }; // 左侧中点 (340, 140)
+    const geoR = buildMindMapBezierGeometry(root, childRight);
+    assert.equal(geoR.path, "M 220 220 C 280 220, 280 140, 340 140");
+    assert.equal(geoR.labelX, 280);
+    assert.equal(geoR.labelY, 180);
+    assert.deepEqual(geoR.srcTangent, { x: 1, y: 0 });
+    assert.deepEqual(geoR.tgtTangent, { x: 1, y: 0 });
+
+    const childLeft = { x: -80, y: 260, w: 100, h: 40 }; // 右侧中点 (20, 280)，root 左侧中点 (100, 220)
+    const geoL = buildMindMapBezierGeometry(root, childLeft, {
+      labelRatio: 0.5,
+      labelNormalOffset: 16,
+    });
+    assert.equal(geoL.path, "M 100 220 C 60 220, 60 280, 20 280");
+    assert.deepEqual(geoL.srcTangent, { x: -1, y: 0 });
+    assert.deepEqual(geoL.tgtTangent, { x: -1, y: 0 });
+    assert.notEqual(geoL.labelY, 250);
+  });
+
+  it("snapOrthogonalWaypoints 保持多段与双点正交端点吸附不歪斜", () => {
+    // 1. >=3 段折线：DOM 实测高度变化导致首尾端点 y/x 夹紧偏移时，同步对齐相邻拐点
+    const srcRect = { x: 0, y: 0, w: 100, h: 80 };
+    const tgtRect = { x: 260, y: 120, w: 100, h: 80 };
+    const rawPoly = [
+      { x: 102, y: 2 }, // 距离顶边过近，snapWaypointEndpoint 会夹紧到 y=4
+      { x: 180, y: 2 }, // 原首段水平
+      { x: 180, y: 198 },
+      { x: 258, y: 198 }, // 距离底边过近，snapWaypointEndpoint 会夹紧到 y=196
+    ];
+    const snappedPoly = snapOrthogonalWaypoints(rawPoly, srcRect, tgtRect);
+    assert.equal(snappedPoly[0].x, 100);
+    assert.equal(snappedPoly[0].y, 4);
+    assert.equal(snappedPoly[1].y, snappedPoly[0].y); // 首段依然 100% 水平
+    assert.equal(snappedPoly[3].x, 260);
+    assert.equal(snappedPoly[3].y, 196);
+    assert.equal(snappedPoly[2].y, snappedPoly[3].y); // 尾段依然 100% 水平
+
+    // 2. 2 点非直线水平线：一端略微偏移时对齐到均值 Y
+    const hSrc = { x: 0, y: 0, w: 100, h: 60 };
+    const hTgt = { x: 200, y: 10, w: 100, h: 60 };
+    const rawTwoHoriz = [
+      { x: 100, y: 30 },
+      { x: 200, y: 31 },
+    ];
+    const snappedTwoHoriz = snapOrthogonalWaypoints(rawTwoHoriz, hSrc, hTgt, {
+      isStraight: false,
+    });
+    assert.equal(snappedTwoHoriz[0].y, snappedTwoHoriz[1].y);
+    assert.equal(snappedTwoHoriz[0].y, 30.5);
+
+    // 3. 2 点非直线垂直线：对齐到均值 X
+    const vSrc = { x: 0, y: 0, w: 100, h: 60 };
+    const vTgt = { x: 10, y: 140, w: 100, h: 60 };
+    const rawTwoVert = [
+      { x: 50, y: 60 },
+      { x: 51, y: 140 },
+    ];
+    const snappedTwoVert = snapOrthogonalWaypoints(rawTwoVert, vSrc, vTgt, {
+      isStraight: false,
+    });
+    assert.equal(snappedTwoVert[0].x, snappedTwoVert[1].x);
+    assert.equal(snappedTwoVert[0].x, 50.5);
+  });
+
+  it("computeEdgeLabelPlacements 避开非容器节点矩形与已放置标签防重叠", () => {
+    const src = { x: 0, y: 100, w: 100, h: 60 };
+    const tgt = { x: 320, y: 100, w: 100, h: 60 };
+    // 阻挡节点正好挡在连线正中 (160..260, 110..150)
+    const blocker = { x: 165, y: 110, w: 90, h: 40 };
+
+    const makeEdge = (id: string, name: string) => ({
+      edgeId: id,
+      presentation: {
+        id,
+        relation_id: null,
+        kind: "association" as const,
+        source_node_id: "n1",
+        target_node_id: "n2",
+        source_handle: null,
+        target_handle: null,
+        label: name,
+        source_label: null,
+        target_label: null,
+        style: "straight" as const,
+        waypoints: [
+          { x: 100, y: 130 },
+          { x: 320, y: 130 },
+        ],
+        y_offset: null,
+      },
+      relation: null,
+      diagramKind: "class" as const,
+      namingMode: "logical" as const,
+      sourceNodeRect: src,
+      targetNodeRect: tgt,
+      parallelIndex: 0,
+      parallelCount: 2,
+      corridorIndex: 0,
+      corridorCount: 1,
+    });
+
+    const placements = computeEdgeLabelPlacements(
+      [
+        makeEdge("e1", "关联关系甲"),
+        makeEdge("e2", "关联关系乙"),
+        makeEdge("e_empty", ""),
+      ],
+      [src, tgt, blocker]
+    );
+
+    const p1 = placements.get("e1");
+    const p2 = placements.get("e2");
+    assert.ok(p1);
+    assert.ok(p2);
+    // e1 必须避开正中 blocker，不能留在 (0.5, 0)
+    assert.ok(p1.labelRatio !== 0.5 || p1.labelNormalOffset !== 0);
+    // e2 必须与 e1 选出不同位置防叠字
+    assert.ok(
+      p1.labelRatio !== p2.labelRatio ||
+        p1.labelNormalOffset !== p2.labelNormalOffset
+    );
+    // 空标签不分配
+    assert.equal(placements.get("e_empty"), undefined);
+  });
+
+  it("computeDiagramContentBounds 计算可见节点与非时序边 waypoints 联合包围盒并忽略时序图边", () => {
+    const emptyDiag = makeDiagram("diag-empty", "flowchart", "空图", "L1");
+    assert.equal(computeDiagramContentBounds(emptyDiag), null);
+
+    const makeNode = (
+      id: string,
+      x: number,
+      y: number,
+      w: number,
+      h: number
+    ): NodePresentation => ({
+      id,
+      element_id: null,
+      node_type: "action",
+      x,
+      y,
+      w,
+      h,
+      pinned: false,
+      view: {
+        show_attributes: true,
+        show_operations: true,
+        hide_private: false,
+        color_token: "",
+        edge_style: "orthogonal",
+        collapsed: false,
+      },
+    });
+
+    // 1. 仅节点无 waypoints 时等价于节点最小外接矩形
+    const flowDiag = makeDiagram("diag-5854", "flowchart", "五重门禁", "L1");
+    flowDiag.nodes.push(
+      makeNode("n1", 100, 80, 160, 60),
+      makeNode("n2", 120, 260, 140, 60)
+    );
+    assert.deepEqual(computeDiagramContentBounds(flowDiag), {
+      x: 100,
+      y: 80,
+      width: 160,
+      height: 240,
+    });
+
+    // 2. 非时序边包含左右外侧绕行走廊 waypoints 时，联合包围盒完整囊括所有控制点
+    flowDiag.edges.push({
+      id: "e-bypass-left",
+      relation_id: null,
+      kind: "control-flow",
+      source_node_id: "n2",
+      target_node_id: "n1",
+      source_handle: null,
+      target_handle: null,
+      label: "否",
+      source_label: null,
+      target_label: null,
+      style: "orthogonal",
+      waypoints: [
+        { x: 120, y: 290 },
+        { x: -65, y: 290 },
+        { x: -65, y: 110 },
+        { x: 100, y: 110 },
+      ],
+      y_offset: null,
+    });
+    flowDiag.edges.push({
+      id: "e-bypass-right",
+      relation_id: null,
+      kind: "control-flow",
+      source_node_id: "n1",
+      target_node_id: "n2",
+      source_handle: null,
+      target_handle: null,
+      label: "汇总",
+      source_label: null,
+      target_label: null,
+      style: "orthogonal",
+      waypoints: [
+        { x: 260, y: 110 },
+        { x: 420, y: 110 },
+        { x: 420, y: 360 },
+        { x: 190, y: 360 },
+      ],
+      y_offset: null,
+    });
+
+    assert.deepEqual(computeDiagramContentBounds(flowDiag), {
+      x: -65,
+      y: 80,
+      width: 485,
+      height: 280,
+    });
+
+    // 3. liveNodes 实测尺寸/位置更新与隐藏节点过滤生效
+    const boundsWithLive = computeDiagramContentBounds(flowDiag, [
+      {
+        id: "n1",
+        position: { x: 100, y: 80 },
+        measured: { width: 160, height: 60 },
+      },
+      {
+        id: "n2",
+        hidden: true,
+        position: { x: 120, y: 260 },
+        measured: { width: 140, height: 60 },
+      },
+    ]);
+    // n2 隐藏后，连接 n2 的边亦不再拉大包围盒，仅剩 n1
+    assert.deepEqual(boundsWithLive, {
+      x: 100,
+      y: 80,
+      width: 160,
+      height: 60,
+    });
+
+    // 4. 时序图忽略 edge.waypoints
+    const seqDiag = makeDiagram("diag-seq", "sequence", "时序图", "L1");
+    seqDiag.nodes.push(makeNode("l1", 50, 40, 120, 260));
+    seqDiag.nodes.push(makeNode("l2", 260, 40, 120, 260));
+    seqDiag.edges.push({
+      ...flowDiag.edges[0],
+      id: "e-seq",
+      source_node_id: "l1",
+      target_node_id: "l2",
+      waypoints: [{ x: -200, y: 120 }, { x: 600, y: 120 }],
+    });
+    assert.deepEqual(computeDiagramContentBounds(seqDiag), {
+      x: 50,
+      y: 40,
+      width: 330,
+      height: 260,
+    });
+  });
+
+  it("buildMatrixRowLinksMap 聚合需求关联的设计元素、图元所属图表与测试用例", () => {
+    const clsDiag = makeDiagram("d-cls", "class", "领域类图", "L1");
+    clsDiag.nodes.push({
+      id: "n-cls",
+      element_id: "el-order",
+      node_type: "class",
+      x: 0,
+      y: 0,
+      w: 180,
+      h: 100,
+      pinned: false,
+      view: {
+        show_attributes: true,
+        show_operations: true,
+        hide_private: false,
+        color_token: "",
+        edge_style: "orthogonal",
+        collapsed: false,
+      },
+    });
+    const reqDiag = makeDiagram("d-req", "requirement", "需求与测试图", "L2");
+    reqDiag.nodes.push({
+      id: "n-tc",
+      element_id: "el-tc-1",
+      node_type: "test-case",
+      x: 200,
+      y: 0,
+      w: 180,
+      h: 90,
+      pinned: false,
+      view: {
+        show_attributes: true,
+        show_operations: true,
+        hide_private: false,
+        color_token: "",
+        edge_style: "orthogonal",
+        collapsed: false,
+      },
+    });
+
+    const project: ProjectDocument = {
+      schema_version: 2,
+      id: "proj-1",
+      name: "TestProj",
+      logical_name: "测试项目",
+      description: "",
+      next_seq: 10,
+      source_documents: {},
+      glossary: {},
+      requirements: {
+        "req-01": {
+          id: "req-01",
+          code: "REQ-01",
+          category: "functional",
+          priority: "P0",
+          status: "confirmed",
+          title: "订单创建与校验",
+          description: "校验下单参数",
+          source_clause_ids: [],
+          acceptance_criteria: [
+            {
+              id: "ac-1",
+              code: "AC-01",
+              description: "非法金额返回错误",
+              verified_by_element_ids: ["el-tc-1"],
+              verified_by_relation_ids: [],
+            },
+          ],
+          ooad: { objects: [], behaviors: [], attributes: [], metrics: [] },
+        },
+      },
+      packages: [],
+      elements: {
+        "el-order": makeOrderElement(),
+        "el-req-node": {
+          ...makeOrderElement(),
+          id: "el-req-node",
+          kind: "requirement",
+          name: "REQ-01",
+          requirement_ids: ["req-01"],
+        },
+        "el-tc-1": {
+          ...makeOrderElement(),
+          id: "el-tc-1",
+          kind: "test_case",
+          name: "TC_OrderValidation",
+          logical_name: "订单校验用例",
+          requirement_ids: [],
+        },
+      },
+      relations: {
+        "rel-verify": {
+          id: "rel-verify",
+          kind: "verify",
+          name: "«verify»",
+          source_id: "el-tc-1",
+          target_id: "el-req-node",
+          source_end: {},
+          target_end: {},
+        },
+      },
+      diagrams: { "d-cls": clsDiag, "d-req": reqDiag },
+      open_diagram_ids: ["d-cls"],
+      journal: [],
+    };
+
+    const traceability: TraceabilityReport = {
+      metrics: {
+        total_clauses: 0,
+        active_clauses: 0,
+        mapped_clauses: 0,
+        clause_decomposition_rate: 1,
+        total_requirements: 1,
+        confirmed_requirements: 1,
+        assumption_requirements: 0,
+        question_requirements: 0,
+        requirement_confirmation_rate: 1,
+        full_loop_requirements: 1,
+        shallow_requirements: 0,
+        uncovered_requirements: 0,
+        deep_coverage_rate: 1,
+        total_acceptance_criteria: 1,
+        verified_acceptance_criteria: 1,
+        ac_verification_rate: 1,
+      },
+      rows: [
+        {
+          requirement_id: "req-01",
+          code: "REQ-01",
+          category: "functional",
+          priority: "P0",
+          status: "confirmed",
+          title: "订单创建与校验",
+          flow_elements: [],
+          model_db_elements: [
+            {
+              element_id: "el-order",
+              name: "Order",
+              kind: "class",
+              diagram_ids: ["d-cls"],
+            },
+          ],
+          missing_ooad_members: [],
+          ac_total: 1,
+          ac_verified: 1,
+          conclusion: "full_loop",
+        },
+      ],
+    };
+
+    const linksMap = buildMatrixRowLinksMap(project, traceability);
+    assert.equal(linksMap["req-01"].designElements.length, 1);
+    assert.equal(linksMap["req-01"].designElements[0].elementId, "el-order");
+    assert.deepEqual(linksMap["req-01"].designElements[0].diagramIds, ["d-cls"]);
+    assert.equal(linksMap["req-01"].testCases.length, 1);
+    assert.equal(linksMap["req-01"].testCases[0].elementId, "el-tc-1");
+    assert.deepEqual(linksMap["req-01"].testCases[0].diagramIds, ["d-req"]);
+  });
+
+  it("resolveEdgeMainLabel 对已在名称中的 guard 去重，并在 requirement 图补充构造型", () => {
+    const dupLabel = resolveEdgeMainLabel({
+      presentation: { label: "[老人应答无恙]", kind: "control-flow" },
+      relation: {
+        id: "rel-dup",
+        kind: "control-flow",
+        name: "[老人应答无恙]",
+        logical_name: "[老人应答无恙]",
+        guard: "老人应答无恙",
+        source_id: "a",
+        target_id: "b",
+        source_end: {},
+        target_end: {},
+      },
+      diagramKind: "activity",
+      namingMode: "logical",
+    });
+    assert.equal(dupLabel, "[老人应答无恙]");
+
+    const sysmlReqLabel = resolveEdgeMainLabel({
+      presentation: { label: "", kind: "satisfy" },
+      relation: {
+        id: "rel-sat",
+        kind: "satisfy",
+        name: "",
+        source_id: "a",
+        target_id: "b",
+        source_end: {},
+        target_end: {},
+      },
+      diagramKind: "requirement",
+      namingMode: "logical",
+    });
+    assert.equal(sysmlReqLabel, "«satisfy»");
   });
 });

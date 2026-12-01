@@ -15,12 +15,14 @@ import {
   useState,
   type DragEvent,
   type MouseEvent as ReactMouseEvent,
+  type MutableRefObject,
 } from "react";
 import {
   Background,
   BackgroundVariant,
   ConnectionMode,
   MiniMap,
+  Position,
   ReactFlow,
   ReactFlowProvider,
   applyNodeChanges,
@@ -56,11 +58,19 @@ import {
   buildRemoveNodePresentationOp,
   buildToggleRequirementBindingOp,
   buildUpsertElementOp,
+  computeDiagramContentBounds,
+  computeEdgeLabelPlacements,
   computeSequenceMessageNumbers,
+  distanceToRectBorder,
   formatInlineBilingualName,
   getChildDiagramsOfElement,
   resolveDisplayName,
+  resolveFallbackEdgeEndpoints,
+  resolveHandlePoint,
+  type EdgeLabelCollisionInput,
+  type NodeRect,
   type SequenceNumberingMode,
+  type SimpleEdgeSide,
 } from "../store/workbenchHelpers";
 import type {
   BatchOp,
@@ -83,6 +93,7 @@ import { Icon } from "./Icon";
 import { PolymorphicNode, type ModelingFlowNode } from "./nodes/PolymorphicNode";
 import { QuickEditBar } from "./QuickEditBar";
 import { RelationPickerPopup } from "./RelationPickerPopup";
+import { TraceabilityMatrixView } from "./TraceabilityMatrixView";
 
 const nodeTypes: NodeTypes = {
   polymorphic: PolymorphicNode,
@@ -421,6 +432,20 @@ function SequenceOrDefaultConnectionLine({
   );
 }
 
+function sideToRfPosition(side: SimpleEdgeSide): Position {
+  switch (side) {
+    case "right":
+      return Position.Right;
+    case "left":
+      return Position.Left;
+    case "bottom":
+      return Position.Bottom;
+    case "top":
+    default:
+      return Position.Top;
+  }
+}
+
 function defaultEdgeLabelForKind(kind: RelationKind): string {
   switch (kind) {
     case "include":
@@ -476,6 +501,10 @@ function findLongestNonTerminalMidpoint(
   };
 }
 
+interface CanvasInnerProps extends CanvasWorkspaceProps {
+  viewportByDiagramRef: MutableRefObject<Record<string, Viewport>>;
+}
+
 function CanvasInner({
   project,
   traceability,
@@ -497,9 +526,12 @@ function CanvasInner({
   onRunLayout,
   onZoomChange,
   onNotify,
-}: CanvasWorkspaceProps) {
+  viewportByDiagramRef,
+}: CanvasInnerProps) {
   const {
     fitView,
+    fitBounds,
+    getNodes,
     screenToFlowPosition,
     zoomIn,
     zoomOut,
@@ -509,8 +541,6 @@ function CanvasInner({
   } = useReactFlow();
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
-  // 持久化记忆每张图表当前的平移与缩放状态，切换标签后无跳变恢复
-  const viewportByDiagramRef = useRef<Record<string, Viewport>>({});
   // 防止节点数组变化导致同一 focusNodeRequest 重复触发 setCenter
   const handledFocusNonceRef = useRef<number | null>(null);
   // 追踪画布指针最新屏幕坐标用于连线关系选择器浮层定位
@@ -582,6 +612,32 @@ function CanvasInner({
     setEdgeContextMenu(null);
     setDrillMenu(null);
   }, []);
+
+  /**
+   * 依据「所有可见节点矩形 + 非时序边 waypoints 控制点」的联合包围盒自适应视口，
+   * 避免向外绕行的外侧走廊折线在缩放适应后被视口边缘裁切。
+   */
+  const fitDiagramToContent = useCallback(
+    (duration: number) => {
+      const unionBounds = computeDiagramContentBounds(activeDiagram, getNodes());
+      if (unionBounds) {
+        return fitBounds(
+          {
+            x: unionBounds.x - 16,
+            y: unionBounds.y - 44,
+            width: unionBounds.width + 32,
+            height: unionBounds.height + 60,
+          },
+          { padding: 0.08, duration }
+        );
+      }
+      if (activeDiagram.nodes.length > 0) {
+        return fitView({ padding: 0.16, duration });
+      }
+      return setViewport({ x: 0, y: 0, zoom: 1 }, { duration: 0 });
+    },
+    [activeDiagram, fitBounds, fitView, getNodes, setViewport]
+  );
 
   const showBriefNotice = useCallback((msg: string) => {
     setBriefNotice(msg);
@@ -848,22 +904,28 @@ function CanvasInner({
     const selectedNodeId = selection.type === "node" ? selection.nodeId : null;
     const selectedEdgeId = selection.type === "edge" ? selection.edgeId : null;
 
-    const nodeRectById: Record<
-      string,
-      { x: number; y: number; w: number; h: number }
-    > = {};
+    const nodeRectById: Record<string, NodeRect> = {};
+    const nodeTypeById: Record<string, string> = {};
     for (const np of activeDiagram.nodes) {
       nodeRectById[np.id] = { x: np.x, y: np.y, w: np.w, h: np.h };
+      nodeTypeById[np.id] = np.node_type;
     }
+    const dynamicParentIds = new Set(
+      activeDiagram.nodes
+        .map((n) => n.parent_node_id)
+        .filter((pid): pid is string => Boolean(pid))
+    );
+    const nonContainerNodeRects: NodeRect[] = activeDiagram.nodes
+      .filter(
+        (np) =>
+          !CONTAINER_NODE_TYPES.has(np.node_type.toLowerCase()) &&
+          !dynamicParentIds.has(np.id)
+      )
+      .map((np) => ({ x: np.x, y: np.y, w: np.w, h: np.h }));
 
     // 保留已有节点的 measured / width / height 及拖拽中实时位置，防止 React Flow v12 未触发 ResizeObserver 导致整图空白
     setFlowNodes((prev) => {
       const prevMap = new Map(prev.map((n) => [n.id, n]));
-      const dynamicParentIds = new Set(
-        activeDiagram.nodes
-          .map((n) => n.parent_node_id)
-          .filter((pid): pid is string => Boolean(pid))
-      );
       const minSeqLifelineCenterX =
         activeDiagram.kind === "sequence"
           ? activeDiagram.nodes.reduce((minCx, node) => {
@@ -1045,7 +1107,7 @@ function CanvasInner({
       }
     }
 
-    const mappedEdges: ModelingFlowEdge[] = validEdges.map((ep) => {
+    const collisionInputs: EdgeLabelCollisionInput[] = validEdges.map((ep) => {
       const pairKey =
         ep.source_node_id <= ep.target_node_id
           ? `${ep.source_node_id}::${ep.target_node_id}`
@@ -1054,6 +1116,97 @@ function CanvasInner({
       const parallelCount = bucket.length;
       const parallelIndex = Math.max(0, bucket.indexOf(ep.id));
       const corridor = corridorSlots.get(ep.id);
+      const sourceNodeRect = nodeRectById[ep.source_node_id];
+      const targetNodeRect = nodeRectById[ep.target_node_id];
+      const sourceNodeType = nodeTypeById[ep.source_node_id] ?? null;
+      const targetNodeType = nodeTypeById[ep.target_node_id] ?? null;
+      const relation = ep.relation_id
+        ? (project.relations[ep.relation_id] ?? null)
+        : null;
+
+      let smoothStepBaseLabel: Point2D | undefined;
+      if (
+        activeDiagram.kind !== "sequence" &&
+        activeDiagram.kind !== "mind-map" &&
+        ep.source_node_id !== ep.target_node_id &&
+        sourceNodeRect &&
+        targetNodeRect
+      ) {
+        const rawWaypoints = ep.waypoints ?? [];
+        const canUseBackendWaypoints =
+          rawWaypoints.length >= 2 &&
+          distanceToRectBorder(rawWaypoints[0], sourceNodeRect) < 40 &&
+          distanceToRectBorder(
+            rawWaypoints[rawWaypoints.length - 1],
+            targetNodeRect
+          ) < 40;
+        if (!canUseBackendWaypoints) {
+          const resolvedSrc = resolveHandlePoint(sourceNodeRect, ep.source_handle);
+          const resolvedTgt = resolveHandlePoint(targetNodeRect, ep.target_handle);
+          const endpoints = resolveFallbackEdgeEndpoints({
+            sourceX:
+              resolvedSrc?.x ?? sourceNodeRect.x + sourceNodeRect.w / 2,
+            sourceY:
+              resolvedSrc?.y ?? sourceNodeRect.y + sourceNodeRect.h / 2,
+            targetX:
+              resolvedTgt?.x ?? targetNodeRect.x + targetNodeRect.w / 2,
+            targetY:
+              resolvedTgt?.y ?? targetNodeRect.y + targetNodeRect.h / 2,
+            sourcePosition: resolvedSrc?.position ?? "bottom",
+            targetPosition: resolvedTgt?.position ?? "top",
+            hasExplicitSource: Boolean(resolvedSrc),
+            hasExplicitTarget: Boolean(resolvedTgt),
+            sourceNodeRect,
+            targetNodeRect,
+            sourceNodeType,
+            targetNodeType,
+            diagramKind: activeDiagram.kind,
+            parallelIndex,
+            parallelCount,
+            isStraight: ep.style === "straight",
+          });
+          if (!endpoints.routeAsStraight) {
+            const [, lx, ly] = getSmoothStepPath({
+              sourceX: endpoints.effSourceX,
+              sourceY: endpoints.effSourceY,
+              sourcePosition: sideToRfPosition(endpoints.effSourcePos),
+              targetX: endpoints.effTargetX,
+              targetY: endpoints.effTargetY,
+              targetPosition: sideToRfPosition(endpoints.effTargetPos),
+              borderRadius: 6,
+            });
+            smoothStepBaseLabel = { x: lx, y: ly };
+          }
+        }
+      }
+
+      return {
+        edgeId: ep.id,
+        presentation: ep,
+        relation,
+        diagramKind: activeDiagram.kind,
+        namingMode,
+        sequenceNumber: seqNumbers[ep.id],
+        sourceNodeRect,
+        targetNodeRect,
+        sourceNodeType,
+        targetNodeType,
+        parallelIndex,
+        parallelCount,
+        corridorIndex: corridor?.index ?? 0,
+        corridorCount: corridor?.count ?? 1,
+        smoothStepBaseLabel,
+      };
+    });
+
+    const labelPlacements = computeEdgeLabelPlacements(
+      collisionInputs,
+      nonContainerNodeRects
+    );
+
+    const mappedEdges: ModelingFlowEdge[] = collisionInputs.map((input) => {
+      const ep = input.presentation;
+      const placement = labelPlacements.get(ep.id);
       return {
         id: ep.id,
         type: "modeling",
@@ -1065,18 +1218,22 @@ function CanvasInner({
         selected: selectedEdgeId === ep.id,
         data: {
           presentation: ep,
-          relation: ep.relation_id
-            ? (project.relations[ep.relation_id] ?? null)
-            : null,
+          relation: input.relation,
           diagramKind: activeDiagram.kind,
           namingMode,
-          parallelIndex,
-          parallelCount,
-          corridorIndex: corridor?.index ?? 0,
-          corridorCount: corridor?.count ?? 1,
-          sequenceNumber: seqNumbers[ep.id],
-          sourceNodeRect: nodeRectById[ep.source_node_id],
-          targetNodeRect: nodeRectById[ep.target_node_id],
+          parallelIndex: input.parallelIndex,
+          parallelCount: input.parallelCount,
+          corridorIndex: input.corridorIndex,
+          corridorCount: input.corridorCount,
+          sequenceNumber: input.sequenceNumber,
+          ...(placement
+            ? {
+                labelRatio: placement.labelRatio,
+                labelNormalOffset: placement.labelNormalOffset,
+              }
+            : {}),
+          sourceNodeRect: input.sourceNodeRect,
+          targetNodeRect: input.targetNodeRect,
           onDragSequenceMessageY:
             activeDiagram.kind === "sequence"
               ? handleDragSequenceMessageY
@@ -1148,11 +1305,7 @@ function CanvasInner({
     }
 
     const timer = setTimeout(() => {
-      if (activeDiagram.nodes.length > 0) {
-        void fitView({ padding: 0.16, duration: 150 });
-      } else {
-        void setViewport({ x: 0, y: 0, zoom: 1 }, { duration: 0 });
-      }
+      void fitDiagramToContent(150);
       const curZoom = getZoom();
       onZoomChange(
         Math.round((Number.isFinite(curZoom) ? Math.max(0.1, curZoom) : 1) * 100)
@@ -2627,7 +2780,7 @@ function CanvasInner({
           </button>
           <button
             className="float-pill-btn"
-            onClick={() => void fitView({ padding: 0.16, duration: 180 })}
+            onClick={() => void fitDiagramToContent(180)}
             title="适应画布内容"
           >
             适应
@@ -2794,7 +2947,7 @@ function CanvasInner({
             className="qe-btn canvas-menu-item"
             onClick={() => {
               setPaneContextMenu(null);
-              void fitView({ padding: 0.16, duration: 180 });
+              void fitDiagramToContent(180);
             }}
           >
             自适应视口 (Fit View)
@@ -3258,9 +3411,26 @@ export function DiagramTabsBar({
 }
 
 export function CanvasWorkspace(props: CanvasWorkspaceProps) {
+  // 持久化记忆每张图表当前的平移与缩放状态，切至 matrix 视图再切回时不丢失
+  const viewportByDiagramRef = useRef<Record<string, Viewport>>({});
+
+  if (props.activeDiagram.kind === "matrix") {
+    return (
+      <TraceabilityMatrixView
+        project={props.project}
+        traceability={props.traceability}
+        activeDiagram={props.activeDiagram}
+        selection={props.selection}
+        namingMode={props.namingMode}
+        onSelect={props.onSelect}
+        onActivateDiagram={props.onActivateDiagram}
+      />
+    );
+  }
+
   return (
     <ReactFlowProvider>
-      <CanvasInner {...props} />
+      <CanvasInner {...props} viewportByDiagramRef={viewportByDiagramRef} />
     </ReactFlowProvider>
   );
 }

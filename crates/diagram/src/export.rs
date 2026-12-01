@@ -146,8 +146,23 @@ pub fn export_svg(doc: &ProjectDocument, diagram_id: &str) -> Result<String, Str
         }
     }
 
-    // Z-order 4: 关系连线与标签
+    // 收集全图普通实体节点作为边标签防碰撞障碍矩形（跳过容器框与时间图轨道背景）
+    let node_obstacle_rects: Vec<(f64, f64, f64, f64)> = diag
+        .nodes
+        .iter()
+        .filter(|n| {
+            let el = n.element_id.as_deref().and_then(|id| doc.elements.get(id));
+            !is_container_node(el, n)
+                && !matches!(resolve_node_kind(el, n), Some(SemanticKind::CombinedFragment))
+                && !is_timing_track(el, n)
+                && !is_dynamic_parent(el, n)
+        })
+        .map(|n| (n.x, n.y, n.w, n.h))
+        .collect();
+
+    // Z-order 4: 关系连线与标签（维护全局已放置标签矩形，防止标签叠字或遮挡节点）
     let parallel_slots = compute_parallel_edge_slots(diag);
+    let mut placed_label_rects: Vec<(f64, f64, f64, f64)> = Vec::new();
     for (idx, edge) in diag.edges.iter().enumerate() {
         let rel = edge
             .relation_id
@@ -163,6 +178,8 @@ pub fn export_svg(doc: &ProjectDocument, diagram_id: &str) -> Result<String, Str
             &seq_activations,
             &seq_numbers,
             parallel_slots[idx],
+            &node_obstacle_rects,
+            &mut placed_label_rects,
         );
     }
 
@@ -2290,6 +2307,113 @@ fn compute_parallel_edge_slots(diag: &DiagramDocument) -> Vec<(usize, usize)> {
     slots
 }
 
+fn rect_collision_area(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64), pad: f64) -> f64 {
+    let ix0 = a.0.max(b.0 - pad);
+    let iy0 = a.1.max(b.1 - pad);
+    let ix1 = (a.0 + a.2).min(b.0 + b.2 + pad);
+    let iy1 = (a.1 + a.3).min(b.1 + b.3 + pad);
+    if ix1 > ix0 && iy1 > iy0 {
+        (ix1 - ix0) * (iy1 - iy0)
+    } else {
+        0.0
+    }
+}
+
+fn estimate_label_rect(
+    x: f64,
+    y: f64,
+    label: &str,
+    anchor_start: bool,
+) -> (f64, f64, f64, f64) {
+    let w = estimate_text_width(label, 6.8).max(16.0);
+    let h = 15.0;
+    let rx = if anchor_start { x } else { x - w / 2.0 };
+    let ry = y - 11.5;
+    (rx, ry, w, h)
+}
+
+fn mindmap_bezier_point_and_normal(
+    p0: Point2D,
+    p1: Point2D,
+    t: f64,
+) -> (Point2D, (f64, f64)) {
+    let mx = (p0.x + p1.x) / 2.0;
+    let c1 = Point2D { x: mx, y: p0.y };
+    let c2 = Point2D { x: mx, y: p1.y };
+    let mt = 1.0 - t;
+    let pt = Point2D {
+        x: mt.powi(3) * p0.x
+            + 3.0 * mt.powi(2) * t * c1.x
+            + 3.0 * mt * t.powi(2) * c2.x
+            + t.powi(3) * p1.x,
+        y: mt.powi(3) * p0.y
+            + 3.0 * mt.powi(2) * t * c1.y
+            + 3.0 * mt * t.powi(2) * c2.y
+            + t.powi(3) * p1.y,
+    };
+    let dx = 3.0 * mt.powi(2) * (c1.x - p0.x)
+        + 6.0 * mt * t * (c2.x - c1.x)
+        + 3.0 * t.powi(2) * (p1.x - c2.x);
+    let dy = 3.0 * mt.powi(2) * (c1.y - p0.y)
+        + 6.0 * mt * t * (c2.y - c1.y)
+        + 3.0 * t.powi(2) * (p1.y - c2.y);
+    let len = (dx * dx + dy * dy).sqrt();
+    let normal = if len > 1e-6 {
+        (-dy / len, dx / len)
+    } else {
+        (0.0, 1.0)
+    };
+    (pt, normal)
+}
+
+fn polyline_point_and_normal_at_ratio(pts: &[Point2D], ratio: f64) -> (Point2D, (f64, f64)) {
+    if pts.len() < 2 {
+        let p = pts.first().copied().unwrap_or(Point2D { x: 0.0, y: 0.0 });
+        return (p, (0.0, 1.0));
+    }
+    let mut seg_lens = Vec::with_capacity(pts.len() - 1);
+    let mut total_len = 0.0;
+    for w in pts.windows(2) {
+        let len = ((w[1].x - w[0].x).powi(2) + (w[1].y - w[0].y).powi(2)).sqrt();
+        seg_lens.push(len);
+        total_len += len;
+    }
+    if total_len < 1e-6 {
+        return (polyline_midpoint(pts), (0.0, 1.0));
+    }
+    let target = total_len * ratio.clamp(0.0, 1.0);
+    let mut acc = 0.0;
+    for (idx, &len) in seg_lens.iter().enumerate() {
+        if acc + len >= target || idx + 1 == seg_lens.len() {
+            let t = if len > 1e-6 {
+                ((target - acc) / len).clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            let a = pts[idx];
+            let b = pts[idx + 1];
+            let pt = Point2D {
+                x: a.x + (b.x - a.x) * t,
+                y: a.y + (b.y - a.y) * t,
+            };
+            let dx = b.x - a.x;
+            let dy = b.y - a.y;
+            let normal = if len > 1e-6 {
+                if dx.abs() >= dy.abs() {
+                    (0.0, 1.0)
+                } else {
+                    (1.0, 0.0)
+                }
+            } else {
+                (0.0, 1.0)
+            };
+            return (pt, normal);
+        }
+        acc += len;
+    }
+    (polyline_midpoint(pts), (0.0, 1.0))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_edge_svg(
     svg: &mut String,
@@ -2301,6 +2425,8 @@ fn render_edge_svg(
     seq_activations: &BTreeMap<&str, Vec<(f64, f64)>>,
     seq_numbers: &BTreeMap<&str, String>,
     parallel_slot: (usize, usize),
+    node_obstacle_rects: &[(f64, f64, f64, f64)],
+    placed_label_rects: &mut Vec<(f64, f64, f64, f64)>,
 ) {
     let (Some(src), Some(tgt)) = (
         node_map.get(edge.source_node_id.as_str()),
@@ -2470,8 +2596,22 @@ fn render_edge_svg(
         .unwrap_or_default();
 
     let _ = writeln!(svg, r#"  <g data-edge-id="{}">"#, escape_xml(&edge.id));
+    let is_mindmap_bezier =
+        diag.kind == DiagramKind::MindMap && !is_self_loop && points.len() == 2;
     if is_self_loop {
         let d_attr = build_rounded_polyline_path(&points, 8.0);
+        let _ = writeln!(
+            svg,
+            r##"    <path d="{d_attr}" fill="none" stroke="#334155" stroke-width="1.5"{dash_attr}{ms_attr}{me_attr}/>"##
+        );
+    } else if is_mindmap_bezier {
+        let p0 = points[0];
+        let p1 = points[1];
+        let mx = (p0.x + p1.x) / 2.0;
+        let d_attr = format!(
+            "M {:.1} {:.1} C {:.1} {:.1}, {:.1} {:.1}, {:.1} {:.1}",
+            p0.x, p0.y, mx, p0.y, mx, p1.y, p1.x, p1.y
+        );
         let _ = writeln!(
             svg,
             r##"    <path d="{d_attr}" fill="none" stroke="#334155" stroke-width="1.5"{dash_attr}{ms_attr}{me_attr}/>"##
@@ -2500,7 +2640,34 @@ fn render_edge_svg(
         }
     }
 
-    let raw_label = compose_edge_label(edge, rel);
+    let raw_label = if diag.kind == DiagramKind::MindMap && edge.kind == RelationKind::Derive {
+        let mut lbl = rel
+            .and_then(|r| {
+                r.logical_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        let nm = r.name.trim();
+                        if !nm.is_empty() { Some(nm) } else { None }
+                    })
+            })
+            .unwrap_or(edge.label.trim())
+            .to_string();
+        if let Some(guard) = rel.and_then(|r| r.guard.as_deref()) {
+            let clean_g = guard.trim().trim_matches(&['[', ']'][..]).trim();
+            if !clean_g.is_empty() && !lbl.contains(clean_g) {
+                if lbl.is_empty() {
+                    lbl = format!("[{clean_g}]");
+                } else {
+                    lbl = format!("{lbl} [{clean_g}]");
+                }
+            }
+        }
+        lbl
+    } else {
+        compose_edge_label(edge, rel)
+    };
     let full_label = if diag.kind == DiagramKind::Sequence && !raw_label.is_empty() {
         if let Some(seq) = seq_numbers.get(edge.id.as_str()) {
             let cleaned = strip_seq_number_prefix(&raw_label);
@@ -2517,7 +2684,7 @@ fn render_edge_svg(
     };
     if !full_label.is_empty() {
         const LABEL_TS: [f64; 3] = [0.32, 0.5, 0.68];
-        let (label_x, label_y) = if let Some(lp) = custom_label_pt {
+        let (default_x, default_y) = if let Some(lp) = custom_label_pt {
             (lp.x, lp.y)
         } else if edge.style == EdgeRouteStyle::Orthogonal && points.len() >= 3 {
             // 正交多段折线取最长线段，并根据平行/同走廊轨道号在 [0.32, 0.5, 0.68] 错开 t
@@ -2563,6 +2730,81 @@ fn render_edge_svg(
             };
             (mid.x, ly)
         };
+
+        let mut candidates: Vec<(f64, f64)> = vec![(default_x, default_y)];
+        if is_self_loop {
+            for dy in [-16.0, 16.0, -28.0, 28.0] {
+                candidates.push((default_x, default_y + dy));
+            }
+        } else {
+            for ratio in [0.5, 0.36, 0.64, 0.25, 0.75, 0.15, 0.85] {
+                let (pt, (nx, ny)) = if is_mindmap_bezier {
+                    mindmap_bezier_point_and_normal(points[0], points[1], ratio)
+                } else {
+                    polyline_point_and_normal_at_ratio(&points, ratio)
+                };
+                for off in [0.0, -16.0, 16.0, -28.0, 28.0] {
+                    if off == 0.0 {
+                        candidates.push((pt.x, pt.y - 6.0));
+                    } else {
+                        candidates.push((pt.x + nx * off, pt.y + ny * off + 4.0));
+                    }
+                }
+            }
+            for ratio in [0.5, 0.36, 0.64, 0.25, 0.75] {
+                let (pt, (nx, ny)) = if is_mindmap_bezier {
+                    mindmap_bezier_point_and_normal(points[0], points[1], ratio)
+                } else {
+                    polyline_point_and_normal_at_ratio(&points, ratio)
+                };
+                for off in [-42.0, 42.0] {
+                    candidates.push((pt.x + nx * off, pt.y + ny * off + 4.0));
+                }
+            }
+        }
+
+        let eval_label_collisions = |rect: (f64, f64, f64, f64)| -> (usize, f64) {
+            let mut count = 0usize;
+            let mut area = 0.0f64;
+            for &placed in placed_label_rects.iter() {
+                let a = rect_collision_area(rect, placed, 2.0);
+                if a > 0.0 {
+                    count += 1;
+                    area += a;
+                }
+            }
+            if diag.kind != DiagramKind::Sequence {
+                for &obs in node_obstacle_rects {
+                    let a = rect_collision_area(rect, obs, 3.0);
+                    if a > 0.0 {
+                        count += 1;
+                        area += a;
+                    }
+                }
+            }
+            (count, area)
+        };
+
+        let mut best_pos = (default_x, default_y);
+        let mut best_rect = estimate_label_rect(default_x, default_y, &full_label, label_anchor_start);
+        let mut best_score = (usize::MAX, f64::INFINITY);
+        for (cx, cy) in candidates {
+            let rect = estimate_label_rect(cx, cy, &full_label, label_anchor_start);
+            let (cnt, area) = eval_label_collisions(rect);
+            if cnt == 0 {
+                best_pos = (cx, cy);
+                best_rect = rect;
+                break;
+            }
+            if cnt < best_score.0 || (cnt == best_score.0 && area < best_score.1) {
+                best_score = (cnt, area);
+                best_pos = (cx, cy);
+                best_rect = rect;
+            }
+        }
+        placed_label_rects.push(best_rect);
+
+        let (label_x, label_y) = best_pos;
         let anchor = if label_anchor_start { "start" } else { "middle" };
         let _ = writeln!(
             svg,
@@ -2574,11 +2816,14 @@ fn render_edge_svg(
     if let Some(sl) = &edge.source_label {
         if !sl.trim().is_empty() && points.len() >= 2 {
             let p = points[0];
+            let sx = p.x + 8.0;
+            let sy = p.y - 6.0;
+            placed_label_rects.push(estimate_label_rect(sx, sy, sl, true));
             let _ = writeln!(
                 svg,
                 r##"    <text x="{:.1}" y="{:.1}" font-size="10.5" fill="#475569">{}</text>"##,
-                p.x + 8.0,
-                p.y - 6.0,
+                sx,
+                sy,
                 escape_xml(sl)
             );
         }
@@ -2586,11 +2831,14 @@ fn render_edge_svg(
     if let Some(tl) = &edge.target_label {
         if !tl.trim().is_empty() && points.len() >= 2 {
             let p = points[points.len() - 1];
+            let tx = p.x + 8.0;
+            let ty = p.y - 6.0;
+            placed_label_rects.push(estimate_label_rect(tx, ty, tl, true));
             let _ = writeln!(
                 svg,
                 r##"    <text x="{:.1}" y="{:.1}" font-size="10.5" fill="#475569">{}</text>"##,
-                p.x + 8.0,
-                p.y - 6.0,
+                tx,
+                ty,
                 escape_xml(tl)
             );
         }
@@ -2856,8 +3104,14 @@ fn compose_edge_label(edge: &EdgePresentation, rel: Option<&SemanticRelation>) -
         parts.push(main_text.to_string());
     }
     if let Some(guard) = rel.and_then(|r| r.guard.as_deref()) {
-        if !guard.trim().is_empty() {
-            parts.push(format!("[{guard}]"));
+        let clean_guard = guard.trim().trim_matches(&['[', ']'][..]).trim();
+        let norm_main = main_text.trim().trim_matches(&['[', ']'][..]).trim();
+        if !clean_guard.is_empty()
+            && !norm_main
+                .to_ascii_lowercase()
+                .contains(&clean_guard.to_ascii_lowercase())
+        {
+            parts.push(format!("[{clean_guard}]"));
         }
     }
     if let Some(eff) = rel.and_then(|r| r.effect.as_deref()) {
@@ -3930,4 +4184,126 @@ fn export_mermaid_matrix(doc: &ProjectDocument, diag: &DiagramDocument) -> Strin
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::auto_layout_diagram;
+    use astahrust_model::DiagramLevel;
+
+    #[test]
+    fn mindmap_svg_renders_cubic_bezier() {
+        let mut doc = ProjectDocument::new("p_mm_svg", "MindMapSvg", "");
+        doc.elements
+            .insert("r".into(), SemanticElement::minimal("r", SemanticKind::MindTopic, "Root"));
+        doc.elements
+            .insert("c".into(), SemanticElement::minimal("c", SemanticKind::MindTopic, "Branch"));
+
+        let mut diag = DiagramDocument::empty("dm", DiagramKind::MindMap, "MM", DiagramLevel::L0);
+        diag.nodes = vec![
+            NodePresentation::for_element("nr", "r", "mind_topic", 0.0, 0.0),
+            NodePresentation::for_element("nc", "c", "mind_topic", 0.0, 0.0),
+        ];
+        diag.edges = vec![EdgePresentation {
+            id: "e1".into(),
+            relation_id: None,
+            kind: RelationKind::Association,
+            source_node_id: "nr".into(),
+            target_node_id: "nc".into(),
+            label: "".into(),
+            style: EdgeRouteStyle::Orthogonal,
+            waypoints: Vec::new(),
+            y_offset: None,
+            source_label: None,
+            target_label: None,
+            source_handle: None,
+            target_handle: None,
+        }];
+        doc.diagrams.insert("dm".into(), diag);
+        auto_layout_diagram(&mut doc, "dm", false).unwrap();
+
+        let svg = export_svg(&doc, "dm").unwrap();
+        assert!(svg.contains("<path d=\"M "), "脑图连线应导出平滑三次贝塞尔路径:\n{svg}");
+        assert!(svg.contains(" C "), "脑图贝塞尔应包含 C 控制指令:\n{svg}");
+        assert!(!svg.contains("<polyline "), "脑图 2 锚点树枝不应回退为 polyline");
+    }
+
+    #[test]
+    fn svg_edge_labels_avoid_node_and_label_collisions() {
+        let mut doc = ProjectDocument::new("p_lbl", "LabelAvoid", "");
+        for i in 1..=3 {
+            doc.elements.insert(
+                format!("c{i}"),
+                SemanticElement::minimal(format!("c{i}"), SemanticKind::Class, format!("Cls{i}")),
+            );
+        }
+        let mut diag = DiagramDocument::empty("dl", DiagramKind::Class, "Labels", DiagramLevel::L1);
+        let mk_n = |id: &str, eid: &str, x: f64, y: f64| {
+            let mut n = NodePresentation::for_element(id, eid, "class", x, y);
+            n.w = 140.0;
+            n.h = 68.0;
+            n
+        };
+        // 将 n3 故意放置于 n1 与 n2 连线中点附近，同时添加多条平行/同中点边
+        diag.nodes = vec![
+            mk_n("n1", "c1", 60.0, 120.0),
+            mk_n("n2", "c2", 460.0, 120.0),
+            mk_n("n3", "c3", 260.0, 110.0),
+        ];
+        let mk_e = |id: &str, lbl: &str| EdgePresentation {
+            id: id.into(),
+            relation_id: None,
+            kind: RelationKind::Association,
+            source_node_id: "n1".into(),
+            target_node_id: "n2".into(),
+            label: lbl.into(),
+            style: EdgeRouteStyle::Straight,
+            waypoints: vec![
+                Point2D { x: 200.0, y: 154.0 },
+                Point2D { x: 460.0, y: 154.0 },
+            ],
+            y_offset: None,
+            source_label: None,
+            target_label: None,
+            source_handle: None,
+            target_handle: None,
+        };
+        diag.edges = vec![
+            mk_e("e1", "第一条标签"),
+            mk_e("e2", "第二条标签"),
+            mk_e("e3", "第三条标签"),
+        ];
+        doc.diagrams.insert("dl".into(), diag);
+
+        let svg = export_svg(&doc, "dl").unwrap();
+        let node_obs = (260.0_f64, 110.0_f64, 140.0_f64, 68.0_f64);
+        let mut label_rects = Vec::new();
+        for lbl in ["第一条标签", "第二条标签", "第三条标签"] {
+            let line = svg
+                .lines()
+                .find(|l| l.contains(lbl))
+                .unwrap_or_else(|| panic!("SVG 中缺少标签 {lbl}"));
+            let xs = line.find("x=\"").unwrap() + 3;
+            let xe = line[xs..].find('"').unwrap() + xs;
+            let ys = line.find("y=\"").unwrap() + 3;
+            let ye = line[ys..].find('"').unwrap() + ys;
+            let x: f64 = line[xs..xe].parse().unwrap();
+            let y: f64 = line[ys..ye].parse().unwrap();
+            let r = estimate_label_rect(x, y, lbl, false);
+            assert_eq!(
+                rect_collision_area(r, node_obs, 0.0),
+                0.0,
+                "标签 `{lbl}` ({r:?}) 不应与节点 n3 ({node_obs:?}) 碰撞"
+            );
+            for &prev in &label_rects {
+                assert_eq!(
+                    rect_collision_area(r, prev, 0.0),
+                    0.0,
+                    "标签 `{lbl}` ({r:?}) 不应与已有标签 ({prev:?}) 叠字"
+                );
+            }
+            label_rects.push(r);
+        }
+    }
 }

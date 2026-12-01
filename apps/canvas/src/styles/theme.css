@@ -1815,7 +1815,116 @@ html[data-theme="dark"] .pos-mark.pos-con { background: rgba(6, 182, 212, 0.18);
 .trace-matrix-table td { padding: 9px 10px; border-bottom: 1px solid var(--border-subtle); vertical-align: top; }
 .trace-matrix-table tr:last-child td { border-bottom: none; }
 .trace-matrix-table tr:hover td { background: var(--bg-hover); }
+.trace-matrix-table tr.matrix-row-selected td {
+  background: var(--bg-active);
+}
+.trace-matrix-table tr.matrix-row-selected td:first-child {
+  box-shadow: inset 3px 0 0 var(--accent);
+}
 .matrix-cell-chips { display: flex; flex-wrap: wrap; gap: 4px; align-items: flex-start; }
+
+/* 独立 matrix 图表视图（双向需求与架构设计追溯矩阵） */
+.matrix-view-shell {
+  flex: 1; min-height: 0; display: flex; flex-direction: column;
+  background: var(--bg-canvas); color: var(--text-primary); overflow: hidden;
+}
+.matrix-view-header {
+  padding: 10px 14px; background: var(--bg-panel);
+  border-bottom: 1px solid var(--border-subtle); flex-shrink: 0;
+}
+.matrix-view-title-group { display: flex; flex-direction: column; gap: 6px; }
+.matrix-title-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.matrix-level-badge {
+  font-family: var(--font-mono); font-size: 10px; font-weight: 700;
+  padding: 1px 6px; border-radius: 4px;
+  background: var(--accent-soft); color: var(--accent-text); flex-shrink: 0;
+}
+.matrix-view-title { margin: 0; font-size: 13.5px; font-weight: 700; color: var(--text-primary); }
+.matrix-view-subtitle { font-size: 11px; color: var(--text-secondary); }
+
+.matrix-overview-strip {
+  display: grid; grid-template-columns: repeat(4, minmax(140px, 1fr)); gap: 10px;
+  padding: 10px 14px; background: var(--bg-panel);
+  border-bottom: 1px solid var(--border-subtle); flex-shrink: 0;
+}
+.matrix-metric-card {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 2px;
+  padding: 8px 11px; border-radius: 6px; text-align: left;
+  background: var(--bg-panel-alt); border: 1px solid var(--border-subtle);
+  cursor: pointer; transition: border-color 0.14s, background 0.14s;
+}
+div.matrix-metric-card { cursor: default; }
+button.matrix-metric-card:hover { border-color: var(--border-strong); background: var(--bg-hover); }
+.matrix-metric-card.active { border-color: var(--accent); background: var(--accent-soft); }
+.matrix-metric-label { font-size: 10.5px; font-weight: 600; color: var(--text-secondary); }
+.matrix-metric-value { font-family: var(--font-mono); font-size: 18px; font-weight: 700; color: var(--text-primary); line-height: 1.2; }
+.matrix-metric-card.ok .matrix-metric-value { color: var(--status-ok); }
+.matrix-metric-card.accent .matrix-metric-value { color: var(--accent-text); }
+.matrix-metric-card.danger .matrix-metric-value { color: var(--status-danger); }
+.matrix-metric-sub { font-size: 10.5px; color: var(--text-muted); }
+
+.matrix-toolbar-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.matrix-search-wrap {
+  display: inline-flex; align-items: center; gap: 6px;
+  height: 26px; padding: 0 8px; border-radius: 5px;
+  background: var(--bg-input); border: 1px solid var(--border-default);
+  color: var(--text-muted); min-width: 240px;
+}
+.matrix-search-wrap:focus-within { border-color: var(--accent); color: var(--text-primary); }
+.matrix-search-input {
+  flex: 1; min-width: 0; border: none; outline: none; background: transparent;
+  font-size: 11px; color: var(--text-primary);
+}
+.matrix-search-input::placeholder { color: var(--text-muted); }
+.matrix-search-clear {
+  display: inline-flex; align-items: center; justify-content: center;
+  border: none; background: transparent; color: var(--text-muted); cursor: pointer; padding: 0;
+}
+.matrix-search-clear:hover { color: var(--text-primary); }
+
+.matrix-req-head { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; margin-bottom: 4px; }
+.matrix-cat-pill, .matrix-prio-pill {
+  font-size: 10px; font-weight: 600; padding: 1px 5px; border-radius: 4px;
+  background: var(--bg-panel-alt); border: 1px solid var(--border-subtle); color: var(--text-secondary);
+}
+.matrix-prio-pill { font-family: var(--font-mono); }
+.matrix-req-title { font-weight: 600; font-size: 12px; color: var(--text-primary); line-height: 1.4; }
+.matrix-req-desc {
+  margin-top: 3px; font-size: 11px; color: var(--text-secondary); line-height: 1.45;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.matrix-req-gap { margin-top: 4px; font-size: 11px; color: var(--status-warn); }
+.matrix-empty-cell { font-size: 11px; color: var(--text-muted); font-style: italic; }
+
+.matrix-element-chip-group {
+  display: inline-flex; align-items: center; gap: 3px; flex-wrap: wrap;
+}
+.matrix-diag-tag {
+  height: 20px; padding: 0 6px; border-radius: 4px;
+  border: 1px dashed var(--border-default); background: var(--bg-panel);
+  color: var(--accent-text); font-size: 10px;
+  display: inline-flex; align-items: center; gap: 3px; cursor: pointer; white-space: nowrap;
+}
+.matrix-diag-tag:hover { border-style: solid; border-color: var(--accent); background: var(--accent-soft); }
+.matrix-unprojected-tag {
+  font-size: 10px; color: var(--text-muted); padding: 0 4px;
+}
+
+.matrix-tc-ac-col { display: flex; flex-direction: column; gap: 6px; }
+.matrix-tc-chip { border-color: rgba(16, 185, 129, 0.35); background: var(--tint-emerald-bg); }
+.matrix-tc-diag { color: var(--text-muted); font-size: 10px; }
+.matrix-ac-list { display: flex; flex-direction: column; gap: 4px; }
+.matrix-ac-item {
+  display: flex; flex-direction: column; gap: 3px;
+  padding: 5px 7px; border-radius: 4px;
+  background: var(--bg-panel-alt); border: 1px solid var(--border-subtle);
+}
+.matrix-ac-main { display: flex; align-items: flex-start; gap: 6px; font-size: 11px; line-height: 1.4; }
+.matrix-ac-code { font-family: var(--font-mono); font-size: 10px; font-weight: 700; color: var(--accent-text); flex-shrink: 0; padding-top: 1px; }
+.matrix-ac-desc { flex: 1; min-width: 0; color: var(--text-secondary); }
+.matrix-ac-verifiers { display: flex; flex-wrap: wrap; gap: 4px; padding-left: 2px; }
+.matrix-status-cell { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+.matrix-ac-progress { font-family: var(--font-mono); font-size: 10px; color: var(--text-muted); }
 
 .funnel-bar-track { height: 4px; border-radius: 999px; background: var(--border-subtle); overflow: hidden; }
 .funnel-bar-fill { height: 100%; border-radius: 999px; background: var(--accent); transition: width 0.2s ease; }

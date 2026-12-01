@@ -11,6 +11,7 @@ import type {
   DiagramDocument,
   DiagramKind,
   DiagramLevel,
+  EdgePresentation,
   NamingMode,
   NodePresentation,
   NodeViewOptions,
@@ -20,8 +21,10 @@ import type {
   RelationKind,
   RequirementSpec,
   SemanticElement,
+  SemanticKind,
   SemanticRelation,
   SessionSnapshot,
+  TraceabilityReport,
   WorkbenchSelection,
   OoadMemberKind,
 } from "../types/model";
@@ -141,6 +144,15 @@ export function stripLeadingCode(
   return stripped || title;
 }
 
+export interface NodeRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export type SimpleEdgeSide = "top" | "right" | "bottom" | "left";
+
 export interface RoundedPolylineGeometry {
   path: string;
   labelX: number;
@@ -151,6 +163,425 @@ export interface RoundedPolylineGeometry {
   tgtTagY: number;
   srcTangent: Point2D;
   tgtTangent: Point2D;
+}
+
+export interface MindMapBezierGeometry {
+  path: string;
+  labelX: number;
+  labelY: number;
+  srcTagX: number;
+  srcTagY: number;
+  tgtTagX: number;
+  tgtTagY: number;
+  srcTangent: Point2D;
+  tgtTangent: Point2D;
+}
+
+export function clampNum(v: number, min: number, max: number): number {
+  return min > max ? (min + max) / 2 : Math.max(min, Math.min(max, v));
+}
+
+export function getNodeShapeKind(
+  nodeType?: string | null
+): "ellipse" | "diamond" | "rect" {
+  const nt = (nodeType ?? "").toLowerCase();
+  if (
+    nt === "use-case" ||
+    nt === "use_case" ||
+    nt === "usecase" ||
+    nt === "er-attribute" ||
+    nt === "er_attribute" ||
+    nt === "mind-topic" ||
+    nt === "mind_topic" ||
+    nt === "topic"
+  ) {
+    return "ellipse";
+  }
+  if (
+    nt === "decision" ||
+    nt === "choice" ||
+    nt === "choice-state" ||
+    nt === "choice_state" ||
+    nt === "er-relationship" ||
+    nt === "er_relationship"
+  ) {
+    return "diamond";
+  }
+  return "rect";
+}
+
+function getShapeSemiAxes(
+  rect: NodeRect,
+  nodeType?: string | null
+): { rx: number; ry: number } {
+  const nt = (nodeType ?? "").toLowerCase();
+  if (
+    nt === "er-attribute" ||
+    nt === "er_attribute" ||
+    nt === "er-relationship" ||
+    nt === "er_relationship"
+  ) {
+    return {
+      rx: Math.max(8, rect.w / 2 - 2),
+      ry: Math.max(6, rect.h / 2 - 2),
+    };
+  }
+  if (
+    nt === "decision" ||
+    nt === "choice" ||
+    nt === "choice-state" ||
+    nt === "choice_state"
+  ) {
+    return {
+      rx: Math.max(6, rect.w * 0.45),
+      ry: Math.max(6, rect.h * 0.45),
+    };
+  }
+  return {
+    rx: Math.max(8, rect.w / 2),
+    ry: Math.max(6, rect.h / 2),
+  };
+}
+
+/**
+ * 将靠近椭圆或菱形图元的直线端点精准裁剪到其解析轮廓边界上，防止斜线或平行通道在矩形角部悬空。
+ */
+export function clipPointToNonRectShape(
+  otherX: number,
+  otherY: number,
+  curX: number,
+  curY: number,
+  rect: NodeRect,
+  shape: "ellipse" | "diamond",
+  nodeType?: string | null
+): Point2D {
+  const cx = rect.x + rect.w / 2;
+  const cy = rect.y + rect.h / 2;
+  const { rx, ry } = getShapeSemiAxes(rect, nodeType);
+
+  if (Math.abs(otherX - curX) < 0.75 && Math.abs(curX - cx) < rx - 0.5) {
+    const dxNorm = (curX - cx) / rx;
+    const ySpan =
+      shape === "ellipse"
+        ? ry * Math.sqrt(Math.max(0, 1 - dxNorm * dxNorm))
+        : ry * Math.max(0, 1 - Math.abs(dxNorm));
+    const signY = otherY >= cy ? 1 : -1;
+    return { x: curX, y: cy + signY * ySpan };
+  }
+
+  if (Math.abs(otherY - curY) < 0.75 && Math.abs(curY - cy) < ry - 0.5) {
+    const dyNorm = (curY - cy) / ry;
+    const xSpan =
+      shape === "ellipse"
+        ? rx * Math.sqrt(Math.max(0, 1 - dyNorm * dyNorm))
+        : rx * Math.max(0, 1 - Math.abs(dyNorm));
+    const signX = otherX >= cx ? 1 : -1;
+    return { x: cx + signX * xSpan, y: curY };
+  }
+
+  const dx = otherX - cx;
+  const dy = otherY - cy;
+  if (Math.hypot(dx, dy) < 1e-3) {
+    return { x: curX, y: curY };
+  }
+  const t =
+    shape === "ellipse"
+      ? 1 / Math.sqrt((dx * dx) / (rx * rx) + (dy * dy) / (ry * ry))
+      : 1 / (Math.abs(dx) / rx + Math.abs(dy) / ry);
+
+  if (!Number.isFinite(t) || t >= 1) {
+    return { x: otherX, y: otherY };
+  }
+  return { x: cx + t * dx, y: cy + t * dy };
+}
+
+/** 计算二维点到节点矩形边界的最短欧氏距离（内部点也计算到最近边的距离） */
+export function distanceToRectBorder(pt: Point2D, rect: NodeRect): number {
+  const x0 = rect.x;
+  const x1 = rect.x + rect.w;
+  const y0 = rect.y;
+  const y1 = rect.y + rect.h;
+  if (pt.x >= x0 && pt.x <= x1 && pt.y >= y0 && pt.y <= y1) {
+    return Math.min(pt.x - x0, x1 - pt.x, pt.y - y0, y1 - pt.y);
+  }
+  const dx = Math.max(x0 - pt.x, 0, pt.x - x1);
+  const dy = Math.max(y0 - pt.y, 0, pt.y - y1);
+  return Math.hypot(dx, dy);
+}
+
+/** 将直线或射线裁剪到矩形外框边界上 */
+export function clipRayToRectBorder(
+  cx: number,
+  cy: number,
+  targetX: number,
+  targetY: number,
+  rect: NodeRect
+): Point2D {
+  const dx = targetX - cx;
+  const dy = targetY - cy;
+  if (Math.hypot(dx, dy) < 1e-3) {
+    return { x: cx, y: cy };
+  }
+  const hw = Math.max(1, rect.w / 2);
+  const hh = Math.max(1, rect.h / 2);
+  const sx = Math.abs(dx) > 1e-6 ? hw / Math.abs(dx) : Number.POSITIVE_INFINITY;
+  const sy = Math.abs(dy) > 1e-6 ? hh / Math.abs(dy) : Number.POSITIVE_INFINITY;
+  const t = Math.min(sx, sy);
+  return { x: cx + dx * t, y: cy + dy * t };
+}
+
+/** 微调后端 waypoints 的首尾点，使其严丝合缝贴合前端实时节点矩形或椭圆/菱形轮廓 */
+export function snapWaypointEndpoint(
+  pt: Point2D,
+  neighbor: Point2D,
+  rect: NodeRect,
+  nodeType?: string | null
+): Point2D {
+  const shape = getNodeShapeKind(nodeType);
+  if (shape !== "rect") {
+    return clipPointToNonRectShape(
+      neighbor.x,
+      neighbor.y,
+      pt.x,
+      pt.y,
+      rect,
+      shape,
+      nodeType
+    );
+  }
+
+  const cx = rect.x + rect.w / 2;
+  const cy = rect.y + rect.h / 2;
+  if (Math.abs(pt.y - neighbor.y) < 1.5) {
+    const snapX = pt.x <= cx ? rect.x : rect.x + rect.w;
+    const snapY = clampNum(pt.y, rect.y + 4, rect.y + rect.h - 4);
+    return { x: snapX, y: snapY };
+  }
+  if (Math.abs(pt.x - neighbor.x) < 1.5) {
+    const snapY = pt.y <= cy ? rect.y : rect.y + rect.h;
+    const snapX = clampNum(pt.x, rect.x + 4, rect.x + rect.w - 4);
+    return { x: snapX, y: snapY };
+  }
+  return clipRayToRectBorder(cx, cy, neighbor.x, neighbor.y, rect);
+}
+
+/**
+ * 对后端正交 waypoints 进行贴边吸附并保真同步相邻拐点坐标，
+ * 彻底杜绝因 DOM 实测尺寸微差把正交水平/垂直段拉斜。
+ */
+export function snapOrthogonalWaypoints(
+  rawWaypoints: ReadonlyArray<Point2D>,
+  sourceNodeRect: NodeRect,
+  targetNodeRect: NodeRect,
+  options?: {
+    sourceNodeType?: string | null;
+    targetNodeType?: string | null;
+    isStraight?: boolean;
+  }
+): Point2D[] {
+  if (rawWaypoints.length < 2) {
+    return rawWaypoints.map((p) => ({ x: p.x, y: p.y }));
+  }
+
+  const rawLastIdx = rawWaypoints.length - 1;
+  const firstHoriz = Math.abs(rawWaypoints[1].y - rawWaypoints[0].y) < 1.5;
+  const firstVert =
+    !firstHoriz && Math.abs(rawWaypoints[1].x - rawWaypoints[0].x) < 1.5;
+  const lastHoriz =
+    Math.abs(rawWaypoints[rawLastIdx].y - rawWaypoints[rawLastIdx - 1].y) < 1.5;
+  const lastVert =
+    !lastHoriz &&
+    Math.abs(rawWaypoints[rawLastIdx].x - rawWaypoints[rawLastIdx - 1].x) < 1.5;
+
+  const snappedPts = rawWaypoints.map((p) => ({ x: p.x, y: p.y }));
+  snappedPts[0] = snapWaypointEndpoint(
+    snappedPts[0],
+    snappedPts[1],
+    sourceNodeRect,
+    options?.sourceNodeType
+  );
+  const lastIdx = snappedPts.length - 1;
+  snappedPts[lastIdx] = snapWaypointEndpoint(
+    snappedPts[lastIdx],
+    snappedPts[lastIdx - 1],
+    targetNodeRect,
+    options?.targetNodeType
+  );
+
+  if (snappedPts.length >= 3) {
+    if (
+      snappedPts.length === 3 &&
+      ((firstHoriz && lastHoriz) || (firstVert && lastVert))
+    ) {
+      if (firstHoriz) {
+        const overlapTop = Math.max(sourceNodeRect.y + 4, targetNodeRect.y + 4);
+        const overlapBottom = Math.min(
+          sourceNodeRect.y + sourceNodeRect.h - 4,
+          targetNodeRect.y + targetNodeRect.h - 4
+        );
+        if (
+          overlapTop <= overlapBottom &&
+          snappedPts[0].y >= overlapTop &&
+          snappedPts[0].y <= overlapBottom &&
+          snappedPts[2].y >= overlapTop &&
+          snappedPts[2].y <= overlapBottom
+        ) {
+          const alignedY = (snappedPts[0].y + snappedPts[2].y) / 2;
+          snappedPts[0].y = alignedY;
+          snappedPts[1].y = alignedY;
+          snappedPts[2].y = alignedY;
+        } else {
+          snappedPts[1].y = snappedPts[0].y;
+        }
+      } else if (firstVert) {
+        const overlapLeft = Math.max(sourceNodeRect.x + 4, targetNodeRect.x + 4);
+        const overlapRight = Math.min(
+          sourceNodeRect.x + sourceNodeRect.w - 4,
+          targetNodeRect.x + targetNodeRect.w - 4
+        );
+        if (
+          overlapLeft <= overlapRight &&
+          snappedPts[0].x >= overlapLeft &&
+          snappedPts[0].x <= overlapRight &&
+          snappedPts[2].x >= overlapLeft &&
+          snappedPts[2].x <= overlapRight
+        ) {
+          const alignedX = (snappedPts[0].x + snappedPts[2].x) / 2;
+          snappedPts[0].x = alignedX;
+          snappedPts[1].x = alignedX;
+          snappedPts[2].x = alignedX;
+        } else {
+          snappedPts[1].x = snappedPts[0].x;
+        }
+      }
+    } else {
+      if (firstHoriz) {
+        snappedPts[1].y = snappedPts[0].y;
+      } else if (firstVert) {
+        snappedPts[1].x = snappedPts[0].x;
+      }
+      if (lastHoriz) {
+        snappedPts[lastIdx - 1].y = snappedPts[lastIdx].y;
+      } else if (lastVert) {
+        snappedPts[lastIdx - 1].x = snappedPts[lastIdx].x;
+      }
+    }
+  } else if (snappedPts.length === 2 && !options?.isStraight) {
+    if (firstHoriz) {
+      const overlapTop = Math.max(sourceNodeRect.y + 4, targetNodeRect.y + 4);
+      const overlapBottom = Math.min(
+        sourceNodeRect.y + sourceNodeRect.h - 4,
+        targetNodeRect.y + targetNodeRect.h - 4
+      );
+      if (
+        overlapTop <= overlapBottom &&
+        snappedPts[0].y >= overlapTop &&
+        snappedPts[0].y <= overlapBottom &&
+        snappedPts[1].y >= overlapTop &&
+        snappedPts[1].y <= overlapBottom
+      ) {
+        const alignedY = (snappedPts[0].y + snappedPts[1].y) / 2;
+        snappedPts[0].y = alignedY;
+        snappedPts[1].y = alignedY;
+      }
+    } else if (firstVert) {
+      const overlapLeft = Math.max(sourceNodeRect.x + 4, targetNodeRect.x + 4);
+      const overlapRight = Math.min(
+        sourceNodeRect.x + sourceNodeRect.w - 4,
+        targetNodeRect.x + targetNodeRect.w - 4
+      );
+      if (
+        overlapLeft <= overlapRight &&
+        snappedPts[0].x >= overlapLeft &&
+        snappedPts[0].x <= overlapRight &&
+        snappedPts[1].x >= overlapLeft &&
+        snappedPts[1].x <= overlapRight
+      ) {
+        const alignedX = (snappedPts[0].x + snappedPts[1].x) / 2;
+        snappedPts[0].x = alignedX;
+        snappedPts[1].x = alignedX;
+      }
+    }
+  }
+
+  return snappedPts;
+}
+
+/**
+ * 构造脑图平滑三次贝塞尔树枝曲线与标签锚点。
+ */
+export function buildMindMapBezierGeometry(
+  sourceRect: NodeRect,
+  targetRect: NodeRect,
+  options?: {
+    labelRatio?: number;
+    labelNormalOffset?: number;
+  }
+): MindMapBezierGeometry {
+  const srcCx = sourceRect.x + sourceRect.w / 2;
+  const srcCy = sourceRect.y + sourceRect.h / 2;
+  const tgtCx = targetRect.x + targetRect.w / 2;
+  const tgtCy = targetRect.y + targetRect.h / 2;
+  const goingRight = tgtCx >= srcCx;
+
+  const sx = goingRight ? sourceRect.x + sourceRect.w : sourceRect.x;
+  const sy = srcCy;
+  const tx = goingRight ? targetRect.x : targetRect.x + targetRect.w;
+  const ty = tgtCy;
+  const mx = (sx + tx) / 2;
+
+  const path = `M ${sx} ${sy} C ${mx} ${sy}, ${mx} ${ty}, ${tx} ${ty}`;
+  const dirX = goingRight ? 1 : -1;
+  const srcTangent: Point2D = { x: dirX, y: 0 };
+  const tgtTangent: Point2D = { x: dirX, y: 0 };
+
+  const span = Math.abs(tx - sx);
+  const tagDist = Math.min(26, Math.max(14, span * 0.18));
+  const srcTagX = sx + srcTangent.x * tagDist;
+  const srcTagY = sy;
+  const tgtTagX = tx - tgtTangent.x * tagDist;
+  const tgtTagY = ty;
+
+  const t =
+    options?.labelRatio !== undefined && Number.isFinite(options.labelRatio)
+      ? clampNum(options.labelRatio, 0.08, 0.92)
+      : 0.5;
+  const u = 1 - t;
+  const bx =
+    u * u * u * sx +
+    3 * u * u * t * mx +
+    3 * u * t * t * mx +
+    t * t * t * tx;
+  const by =
+    u * u * u * sy +
+    3 * u * u * t * sy +
+    3 * u * t * t * ty +
+    t * t * t * ty;
+
+  const dxdt = 3 * u * u * (mx - sx) + 3 * t * t * (tx - mx);
+  const dydt = 6 * u * t * (ty - sy);
+  const dLen = Math.hypot(dxdt, dydt);
+  const ux = dLen > 1e-6 ? dxdt / dLen : dirX;
+  const uy = dLen > 1e-6 ? dydt / dLen : 0;
+  const nx = -uy;
+  const ny = ux;
+  const normalOffset =
+    options?.labelNormalOffset !== undefined &&
+    Number.isFinite(options.labelNormalOffset)
+      ? options.labelNormalOffset
+      : 0;
+
+  return {
+    path,
+    labelX: bx + nx * normalOffset,
+    labelY: by + ny * normalOffset,
+    srcTagX,
+    srcTagY,
+    tgtTagX,
+    tgtTagY,
+    srcTangent,
+    tgtTangent,
+  };
 }
 
 function stableHashIndex(key: string): number {
@@ -167,7 +598,8 @@ function stableHashIndex(key: string): number {
  *
  * 标签排布策略：
  * - 在 `>= 3` 段折线中优先选择最长的中间非端头贴边线段作为标签主承载体；
- * - 若同节点对或同走廊存在多条边（`slotCount > 1`），沿该线段在 `[0.35, 0.5, 0.65]` 区间错开落点。
+ * - 若显式传入 `labelRatio` / `labelNormalOffset`，优先按指定比例与法向偏移定位；
+ * - 否则若同节点对或同走廊存在多条边（`slotCount > 1`），沿该线段在 `[0.35, 0.5, 0.65]` 区间错开落点。
  */
 export function buildRoundedPolylinePath(
   rawPts: ReadonlyArray<Point2D>,
@@ -176,6 +608,8 @@ export function buildRoundedPolylinePath(
     slotIndex?: number;
     slotCount?: number;
     edgeId?: string;
+    labelRatio?: number;
+    labelNormalOffset?: number;
   }
 ): RoundedPolylineGeometry {
   if (rawPts.length === 0) {
@@ -290,7 +724,12 @@ export function buildRoundedPolylinePath(
   const slotIndex = Math.max(0, options?.slotIndex ?? 0);
   const STAGGER_TS = [0.35, 0.5, 0.65] as const;
   let labelT = 0.5;
-  if (slotCount > 1) {
+  if (
+    options?.labelRatio !== undefined &&
+    Number.isFinite(options.labelRatio)
+  ) {
+    labelT = clampNum(options.labelRatio, 0.08, 0.92);
+  } else if (slotCount > 1) {
     if (slotCount === 2) {
       labelT = slotIndex % 2 === 0 ? 0.35 : 0.65;
     } else if (slotCount === 3) {
@@ -306,8 +745,18 @@ export function buildRoundedPolylinePath(
 
   const segA = pts[bestSegIdx];
   const segB = pts[bestSegIdx + 1];
-  const labelX = segA.x + (segB.x - segA.x) * labelT;
-  const labelY = segA.y + (segB.y - segA.y) * labelT;
+  const segDx = segB.x - segA.x;
+  const segDy = segB.y - segA.y;
+  const segLen = Math.hypot(segDx, segDy);
+  const segUx = segLen > 1e-6 ? segDx / segLen : 1;
+  const segUy = segLen > 1e-6 ? segDy / segLen : 0;
+  const normalOffset =
+    options?.labelNormalOffset !== undefined &&
+    Number.isFinite(options.labelNormalOffset)
+      ? options.labelNormalOffset
+      : 0;
+  const labelX = segA.x + segDx * labelT + -segUy * normalOffset;
+  const labelY = segA.y + segDy * labelT + segUx * normalOffset;
 
   const firstDx = pts[1].x - pts[0].x;
   const firstDy = pts[1].y - pts[0].y;
@@ -334,6 +783,801 @@ export function buildRoundedPolylinePath(
     srcTangent,
     tgtTangent,
   };
+}
+
+const EXPLICIT_HANDLE_PATTERN = /^(top|right|bottom|left)-([123])$/;
+
+/** 根据矩形与标准 12 锚点名称解析绝对端口坐标与朝向 */
+export function resolveHandlePoint(
+  rect: NodeRect,
+  handleId?: string | null
+): { x: number; y: number; position: SimpleEdgeSide } | null {
+  const m = (handleId ?? "").trim().match(EXPLICIT_HANDLE_PATTERN);
+  if (!m) return null;
+  const side = m[1] as SimpleEdgeSide;
+  const idx = Number(m[2]) - 1;
+  const ratio = [0.25, 0.5, 0.75][idx] ?? 0.5;
+  switch (side) {
+    case "top":
+      return { x: rect.x + rect.w * ratio, y: rect.y, position: "top" };
+    case "bottom":
+      return {
+        x: rect.x + rect.w * ratio,
+        y: rect.y + rect.h,
+        position: "bottom",
+      };
+    case "left":
+      return { x: rect.x, y: rect.y + rect.h * ratio, position: "left" };
+    case "right":
+      return {
+        x: rect.x + rect.w,
+        y: rect.y + rect.h * ratio,
+        position: "right",
+      };
+  }
+}
+
+export interface FallbackEdgeEndpointResult {
+  effSourceX: number;
+  effSourceY: number;
+  effTargetX: number;
+  effTargetY: number;
+  effSourcePos: SimpleEdgeSide;
+  effTargetPos: SimpleEdgeSide;
+  routeAsStraight: boolean;
+}
+
+/**
+ * 解析无后端 waypoints 时的前端兜底连线端点、端口朝向与直线/正交判断。
+ * 供 `ModelingEdge` 与画布标签防碰撞共同调用，确保几何 100% 对齐。
+ */
+export function resolveFallbackEdgeEndpoints(params: {
+  sourceX: number;
+  sourceY: number;
+  targetX: number;
+  targetY: number;
+  sourcePosition: SimpleEdgeSide;
+  targetPosition: SimpleEdgeSide;
+  hasExplicitSource: boolean;
+  hasExplicitTarget: boolean;
+  sourceNodeRect?: NodeRect;
+  targetNodeRect?: NodeRect;
+  sourceNodeType?: string | null;
+  targetNodeType?: string | null;
+  diagramKind?: DiagramKind;
+  parallelIndex: number;
+  parallelCount: number;
+  isStraight: boolean;
+}): FallbackEdgeEndpointResult {
+  const {
+    sourceX,
+    sourceY,
+    targetX,
+    targetY,
+    sourcePosition,
+    targetPosition,
+    hasExplicitSource,
+    hasExplicitTarget,
+    sourceNodeRect,
+    targetNodeRect,
+    sourceNodeType,
+    targetNodeType,
+    diagramKind,
+    parallelIndex,
+    parallelCount,
+    isStraight,
+  } = params;
+
+  let effSourceX = sourceX;
+  let effSourceY = sourceY;
+  let effTargetX = targetX;
+  let effTargetY = targetY;
+  let effSourcePos = sourcePosition;
+  let effTargetPos = targetPosition;
+  let routeAsStraight = isStraight;
+
+  if (
+    diagramKind !== "sequence" &&
+    parallelCount > 1 &&
+    !hasExplicitSource &&
+    !hasExplicitTarget &&
+    sourceNodeRect &&
+    targetNodeRect
+  ) {
+    const src = sourceNodeRect;
+    const tgt = targetNodeRect;
+    const scx = src.x + src.w / 2;
+    const scy = src.y + src.h / 2;
+    const tcx = tgt.x + tgt.w / 2;
+    const tcy = tgt.y + tgt.h / 2;
+    const idxOffset = parallelIndex - (parallelCount - 1) / 2;
+
+    if (Math.abs(tcy - scy) >= Math.abs(tcx - scx)) {
+      const srcAbove = scy <= tcy;
+      effSourceY = srcAbove ? src.y + src.h : src.y;
+      effTargetY = srcAbove ? tgt.y : tgt.y + tgt.h;
+      effSourcePos = srcAbove ? "bottom" : "top";
+      effTargetPos = srcAbove ? "top" : "bottom";
+
+      const overlapL = Math.max(src.x + 16, tgt.x + 16);
+      const overlapR = Math.min(src.x + src.w - 16, tgt.x + tgt.w - 16);
+      if (overlapR - overlapL >= 20) {
+        const midX = (overlapL + overlapR) / 2;
+        const step = Math.min(26, (overlapR - overlapL) / parallelCount);
+        const laneX = clampNum(midX + idxOffset * step, overlapL, overlapR);
+        effSourceX = laneX;
+        effTargetX = laneX;
+        routeAsStraight = true;
+      } else {
+        const srcMin = Math.min(src.x + 14, scx);
+        const srcMax = Math.max(src.x + src.w - 14, scx);
+        const srcStep = Math.min(
+          22,
+          Math.max(0, srcMax - srcMin) / parallelCount
+        );
+        effSourceX = clampNum(scx + idxOffset * srcStep, srcMin, srcMax);
+
+        const tgtMin = Math.min(tgt.x + 14, tcx);
+        const tgtMax = Math.max(tgt.x + tgt.w - 14, tcx);
+        const tgtStep = Math.min(
+          22,
+          Math.max(0, tgtMax - tgtMin) / parallelCount
+        );
+        effTargetX = clampNum(tcx + idxOffset * tgtStep, tgtMin, tgtMax);
+        routeAsStraight = false;
+      }
+    } else {
+      const srcLeft = scx <= tcx;
+      effSourceX = srcLeft ? src.x + src.w : src.x;
+      effTargetX = srcLeft ? tgt.x : tgt.x + tgt.w;
+      effSourcePos = srcLeft ? "right" : "left";
+      effTargetPos = srcLeft ? "left" : "right";
+
+      const overlapT = Math.max(src.y + 12, tgt.y + 12);
+      const overlapB = Math.min(src.y + src.h - 12, tgt.y + tgt.h - 12);
+      if (overlapB - overlapT >= 20) {
+        const midY = (overlapT + overlapB) / 2;
+        const step = Math.min(26, (overlapB - overlapT) / parallelCount);
+        const laneY = clampNum(midY + idxOffset * step, overlapT, overlapB);
+        effSourceY = laneY;
+        effTargetY = laneY;
+        routeAsStraight = true;
+      } else {
+        const srcMin = Math.min(src.y + 12, scy);
+        const srcMax = Math.max(src.y + src.h - 12, scy);
+        const srcStep = Math.min(
+          22,
+          Math.max(0, srcMax - srcMin) / parallelCount
+        );
+        effSourceY = clampNum(scy + idxOffset * srcStep, srcMin, srcMax);
+
+        const tgtMin = Math.min(tgt.y + 12, tcy);
+        const tgtMax = Math.max(tgt.y + tgt.h - 12, tcy);
+        const tgtStep = Math.min(
+          22,
+          Math.max(0, tgtMax - tgtMin) / parallelCount
+        );
+        effTargetY = clampNum(tcy + idxOffset * tgtStep, tgtMin, tgtMax);
+        routeAsStraight = false;
+      }
+    }
+  } else if (sourceNodeRect && targetNodeRect) {
+    const src = sourceNodeRect;
+    const tgt = targetNodeRect;
+    const scx = src.x + src.w / 2;
+    const scy = src.y + src.h / 2;
+    const tcx = tgt.x + tgt.w / 2;
+    const tcy = tgt.y + tgt.h / 2;
+
+    if (!hasExplicitSource && !hasExplicitTarget) {
+      if (Math.abs(tcy - scy) >= Math.abs(tcx - scx)) {
+        const srcAbove = scy <= tcy;
+        effSourceX = scx;
+        effSourceY = srcAbove ? src.y + src.h : src.y;
+        effSourcePos = srcAbove ? "bottom" : "top";
+        effTargetX = tcx;
+        effTargetY = srcAbove ? tgt.y : tgt.y + tgt.h;
+        effTargetPos = srcAbove ? "top" : "bottom";
+      } else {
+        const srcLeft = scx <= tcx;
+        effSourceX = srcLeft ? src.x + src.w : src.x;
+        effSourceY = scy;
+        effSourcePos = srcLeft ? "right" : "left";
+        effTargetX = srcLeft ? tgt.x : tgt.x + tgt.w;
+        effTargetY = tcy;
+        effTargetPos = srcLeft ? "left" : "right";
+      }
+    } else if (!hasExplicitSource && hasExplicitTarget) {
+      const dx = effTargetX - scx;
+      const dy = effTargetY - scy;
+      if (Math.abs(dy) >= Math.abs(dx)) {
+        effSourceX = scx;
+        effSourceY = dy >= 0 ? src.y + src.h : src.y;
+        effSourcePos = dy >= 0 ? "bottom" : "top";
+      } else {
+        effSourceX = dx >= 0 ? src.x + src.w : src.x;
+        effSourceY = scy;
+        effSourcePos = dx >= 0 ? "right" : "left";
+      }
+    } else if (hasExplicitSource && !hasExplicitTarget) {
+      const dx = tcx - effSourceX;
+      const dy = tcy - effSourceY;
+      if (Math.abs(dy) >= Math.abs(dx)) {
+        effTargetX = tcx;
+        effTargetY = dy >= 0 ? tgt.y : tgt.y + tgt.h;
+        effTargetPos = dy >= 0 ? "top" : "bottom";
+      } else {
+        effTargetX = dx >= 0 ? tgt.x : tgt.x + tgt.w;
+        effTargetY = tcy;
+        effTargetPos = dx >= 0 ? "left" : "right";
+      }
+    }
+
+    if (routeAsStraight) {
+      if (
+        Math.abs(effSourceX - effTargetX) <= 26 &&
+        Math.abs(tcy - scy) >= Math.abs(tcx - scx) * 0.5
+      ) {
+        if (!hasExplicitSource && !hasExplicitTarget) {
+          const midX = (effSourceX + effTargetX) / 2;
+          if (
+            midX >= src.x + 8 &&
+            midX <= src.x + src.w - 8 &&
+            midX >= tgt.x + 8 &&
+            midX <= tgt.x + tgt.w - 8
+          ) {
+            effSourceX = midX;
+            effTargetX = midX;
+          }
+        } else if (
+          hasExplicitSource &&
+          !hasExplicitTarget &&
+          effSourceX >= tgt.x + 8 &&
+          effSourceX <= tgt.x + tgt.w - 8
+        ) {
+          effTargetX = effSourceX;
+        } else if (
+          !hasExplicitSource &&
+          hasExplicitTarget &&
+          effTargetX >= src.x + 8 &&
+          effTargetX <= src.x + src.w - 8
+        ) {
+          effSourceX = effTargetX;
+        }
+      } else if (
+        Math.abs(effSourceY - effTargetY) <= 20 &&
+        Math.abs(tcx - scx) >= Math.abs(tcy - scy) * 0.5
+      ) {
+        if (!hasExplicitSource && !hasExplicitTarget) {
+          const midY = (effSourceY + effTargetY) / 2;
+          if (
+            midY >= src.y + 6 &&
+            midY <= src.y + src.h - 6 &&
+            midY >= tgt.y + 6 &&
+            midY <= tgt.y + tgt.h - 6
+          ) {
+            effSourceY = midY;
+            effTargetY = midY;
+          }
+        } else if (
+          hasExplicitSource &&
+          !hasExplicitTarget &&
+          effSourceY >= tgt.y + 6 &&
+          effSourceY <= tgt.y + tgt.h - 6
+        ) {
+          effTargetY = effSourceY;
+        } else if (
+          !hasExplicitSource &&
+          hasExplicitTarget &&
+          effTargetY >= src.y + 6 &&
+          effTargetY <= src.y + src.h - 6
+        ) {
+          effSourceY = effTargetY;
+        }
+      }
+    }
+  }
+
+  if (routeAsStraight && sourceNodeRect && targetNodeRect) {
+    const srcShape = getNodeShapeKind(sourceNodeType);
+    const tgtShape = getNodeShapeKind(targetNodeType);
+    const prevSrcX = effSourceX;
+    const prevSrcY = effSourceY;
+    const prevTgtX = effTargetX;
+    const prevTgtY = effTargetY;
+
+    if (srcShape !== "rect" && !hasExplicitSource) {
+      const clippedSrc = clipPointToNonRectShape(
+        prevTgtX,
+        prevTgtY,
+        prevSrcX,
+        prevSrcY,
+        sourceNodeRect,
+        srcShape,
+        sourceNodeType
+      );
+      effSourceX = clippedSrc.x;
+      effSourceY = clippedSrc.y;
+    }
+    if (tgtShape !== "rect" && !hasExplicitTarget) {
+      const clippedTgt = clipPointToNonRectShape(
+        effSourceX,
+        effSourceY,
+        prevTgtX,
+        prevTgtY,
+        targetNodeRect,
+        tgtShape,
+        targetNodeType
+      );
+      effTargetX = clippedTgt.x;
+      effTargetY = clippedTgt.y;
+    }
+  }
+
+  return {
+    effSourceX,
+    effSourceY,
+    effTargetX,
+    effTargetY,
+    effSourcePos,
+    effTargetPos,
+    routeAsStraight,
+  };
+}
+
+/** 统一计算连线主显示标签文本（含构造型、双语名称、卫语句及时序编号） */
+export function resolveEdgeMainLabel(params: {
+  presentation?: Pick<EdgePresentation, "label"> & { kind?: RelationKind } | null;
+  relation?: SemanticRelation | null;
+  diagramKind?: DiagramKind;
+  namingMode: NamingMode;
+  sequenceNumber?: string | null;
+}): string {
+  const { presentation, relation, diagramKind, namingMode, sequenceNumber } =
+    params;
+  const baseRelTitle = relation
+    ? relation.name || presentation?.label || ""
+    : presentation?.label || "";
+  const relLabel = relation
+    ? baseRelTitle || relation.logical_name?.trim()
+      ? formatInlineBilingualName(baseRelTitle, relation.logical_name, namingMode)
+      : ""
+    : baseRelTitle;
+  const reqDefaultStereo = (() => {
+    if (diagramKind !== "requirement") return "";
+    switch (presentation?.kind) {
+      case "derive":
+        return "«deriveReqt»";
+      case "satisfy":
+        return "«satisfy»";
+      case "verify":
+        return "«verify»";
+      case "trace":
+        return "«trace»";
+      default:
+        return "";
+    }
+  })();
+  const stereo = relation?.stereotype?.trim() || reqDefaultStereo;
+  const normStereo = stereo.replace(/[«»<>]/g, "").toLowerCase();
+  const normRel = relLabel.replace(/[«»<>]/g, "").toLowerCase();
+  const skipStereo =
+    diagramKind === "mind-map" ||
+    !stereo ||
+    stereo === relLabel ||
+    (normStereo.length > 0 && normRel.includes(normStereo));
+  const cleanGuard = (relation?.guard ?? "")
+    .trim()
+    .replace(/^\[+|\]+$/g, "")
+    .trim();
+  const normRelPlain = relLabel.replace(/[\[\]]/g, "").trim().toLowerCase();
+  const skipGuard =
+    !cleanGuard ||
+    (normRelPlain.length > 0 && normRelPlain.includes(cleanGuard.toLowerCase()));
+  const rawMainLabel = [
+    !skipStereo ? stereo : "",
+    relLabel,
+    !skipGuard ? `[${cleanGuard}]` : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  const seqNumber = sequenceNumber?.trim();
+  const cleanMainLabel = rawMainLabel.replace(/^\d+(?:\.\d+)*[a-z]?:\s*/i, "");
+  return diagramKind === "sequence" && seqNumber
+    ? cleanMainLabel
+      ? `${seqNumber}: ${cleanMainLabel}`
+      : `${seqNumber}:`
+    : rawMainLabel;
+}
+
+/** 估算画布连线主标签胶囊 `.edge-label-pill` 的像素宽高 */
+export function estimateEdgeLabelSize(text: string): { w: number; h: number } {
+  let width = 18;
+  for (let i = 0; i < text.length; i += 1) {
+    width += text.charCodeAt(i) > 255 ? 11 : 6.4;
+  }
+  return {
+    w: Math.max(28, Math.ceil(width)),
+    h: 22,
+  };
+}
+
+/** 根据切向量与跨度对任意基准标签坐标应用 `labelRatio` 与 `labelNormalOffset` 微调 */
+export function adjustEdgeLabelByTangent(
+  baseX: number,
+  baseY: number,
+  tangent: Point2D,
+  span: number,
+  labelRatio?: number,
+  labelNormalOffset?: number
+): Point2D {
+  const len = Math.hypot(tangent.x, tangent.y);
+  const ux = len > 1e-6 ? tangent.x / len : 1;
+  const uy = len > 1e-6 ? tangent.y / len : 0;
+  const nx = -uy;
+  const ny = ux;
+  const ratioShift =
+    labelRatio !== undefined && Number.isFinite(labelRatio)
+      ? (clampNum(labelRatio, 0.08, 0.92) - 0.5) * Math.max(24, span)
+      : 0;
+  const normalShift =
+    labelNormalOffset !== undefined && Number.isFinite(labelNormalOffset)
+      ? labelNormalOffset
+      : 0;
+  return {
+    x: baseX + ux * ratioShift + nx * normalShift,
+    y: baseY + uy * ratioShift + ny * normalShift,
+  };
+}
+
+/** 为 SmoothStep 正交路由推算中间走廊段切向量与有效滑动跨度 */
+export function resolveSmoothStepLabelAxis(
+  effSourceX: number,
+  effSourceY: number,
+  effTargetX: number,
+  effTargetY: number,
+  effSourcePos: SimpleEdgeSide,
+  effTargetPos: SimpleEdgeSide
+): { tangent: Point2D; span: number } {
+  const dx = effTargetX - effSourceX;
+  const dy = effTargetY - effSourceY;
+  const srcHoriz = effSourcePos === "left" || effSourcePos === "right";
+  const tgtHoriz = effTargetPos === "left" || effTargetPos === "right";
+
+  if (srcHoriz && tgtHoriz) {
+    if (Math.abs(dy) >= 24) {
+      return { tangent: { x: 0, y: dy >= 0 ? 1 : -1 }, span: Math.abs(dy) };
+    }
+    return { tangent: { x: dx >= 0 ? 1 : -1, y: 0 }, span: Math.abs(dx) };
+  }
+  if (!srcHoriz && !tgtHoriz) {
+    if (Math.abs(dx) >= 24) {
+      return { tangent: { x: dx >= 0 ? 1 : -1, y: 0 }, span: Math.abs(dx) };
+    }
+    return { tangent: { x: 0, y: dy >= 0 ? 1 : -1 }, span: Math.abs(dy) };
+  }
+  const dist = Math.hypot(dx, dy);
+  if (dist < 1e-6) {
+    return { tangent: { x: 1, y: 0 }, span: 40 };
+  }
+  return { tangent: { x: dx / dist, y: dy / dist }, span: dist * 0.65 };
+}
+
+function rectOverlapArea(a: NodeRect, b: NodeRect, margin = 0): number {
+  const ax0 = a.x - margin;
+  const ay0 = a.y - margin;
+  const ax1 = a.x + a.w + margin;
+  const ay1 = a.y + a.h + margin;
+  const ox = Math.max(0, Math.min(ax1, b.x + b.w) - Math.max(ax0, b.x));
+  if (ox <= 0) return 0;
+  const oy = Math.max(0, Math.min(ay1, b.y + b.h) - Math.max(ay0, b.y));
+  return ox * oy;
+}
+
+export interface EdgeLabelCollisionInput {
+  edgeId: string;
+  presentation: EdgePresentation;
+  relation: SemanticRelation | null;
+  diagramKind: DiagramKind;
+  namingMode: NamingMode;
+  sequenceNumber?: string;
+  sourceNodeRect?: NodeRect;
+  targetNodeRect?: NodeRect;
+  sourceNodeType?: string | null;
+  targetNodeType?: string | null;
+  parallelIndex: number;
+  parallelCount: number;
+  corridorIndex: number;
+  corridorCount: number;
+  smoothStepBaseLabel?: Point2D;
+}
+
+export interface EdgeLabelPlacement {
+  labelRatio: number;
+  labelNormalOffset: number;
+}
+
+const LABEL_COLLISION_CANDIDATES: ReadonlyArray<EdgeLabelPlacement> = [
+  { labelRatio: 0.5, labelNormalOffset: 0 },
+  { labelRatio: 0.36, labelNormalOffset: 0 },
+  { labelRatio: 0.64, labelNormalOffset: 0 },
+  { labelRatio: 0.24, labelNormalOffset: 0 },
+  { labelRatio: 0.76, labelNormalOffset: 0 },
+  { labelRatio: 0.5, labelNormalOffset: 16 },
+  { labelRatio: 0.5, labelNormalOffset: -16 },
+  { labelRatio: 0.36, labelNormalOffset: 16 },
+  { labelRatio: 0.64, labelNormalOffset: -16 },
+  { labelRatio: 0.36, labelNormalOffset: -16 },
+  { labelRatio: 0.64, labelNormalOffset: 16 },
+  { labelRatio: 0.5, labelNormalOffset: 28 },
+  { labelRatio: 0.5, labelNormalOffset: -28 },
+  { labelRatio: 0.24, labelNormalOffset: 16 },
+  { labelRatio: 0.76, labelNormalOffset: -16 },
+  { labelRatio: 0.24, labelNormalOffset: -16 },
+  { labelRatio: 0.76, labelNormalOffset: 16 },
+  { labelRatio: 0.36, labelNormalOffset: 28 },
+  { labelRatio: 0.64, labelNormalOffset: -28 },
+  { labelRatio: 0.36, labelNormalOffset: -28 },
+  { labelRatio: 0.64, labelNormalOffset: 28 },
+  { labelRatio: 0.24, labelNormalOffset: 28 },
+  { labelRatio: 0.76, labelNormalOffset: -28 },
+  { labelRatio: 0.24, labelNormalOffset: -28 },
+  { labelRatio: 0.76, labelNormalOffset: 28 },
+];
+
+function evaluateEdgeLabelCenter(
+  item: EdgeLabelCollisionInput,
+  candidate: EdgeLabelPlacement
+): Point2D | null {
+  const {
+    edgeId,
+    presentation,
+    relation,
+    diagramKind,
+    sourceNodeRect,
+    targetNodeRect,
+    sourceNodeType,
+    targetNodeType,
+    parallelIndex,
+    parallelCount,
+    corridorIndex,
+    corridorCount,
+    smoothStepBaseLabel,
+  } = item;
+
+  if (!sourceNodeRect || !targetNodeRect) return null;
+  const isSelfLoop =
+    presentation.source_node_id === presentation.target_node_id;
+  const isStraight = presentation.style === "straight";
+
+  if (diagramKind === "sequence") {
+    const srcCenterX = sourceNodeRect.x + sourceNodeRect.w / 2;
+    const tgtCenterX = targetNodeRect.x + targetNodeRect.w / 2;
+    const seqMinY = Math.max(sourceNodeRect.y, targetNodeRect.y) + 46;
+    const msgY = Math.max(
+      presentation.y_offset ?? sourceNodeRect.y + 136,
+      seqMinY
+    );
+    if (isSelfLoop) {
+      return adjustEdgeLabelByTangent(
+        srcCenterX + 74,
+        msgY + 13,
+        { x: 0, y: 1 },
+        26,
+        candidate.labelRatio,
+        candidate.labelNormalOffset
+      );
+    }
+    const isCreateMsg =
+      (relation?.stereotype ?? "").toLowerCase().includes("create") ||
+      (presentation.label ?? "").toLowerCase().includes("«create»");
+    const goingRight = tgtCenterX >= srcCenterX;
+    const startX = srcCenterX + (goingRight ? 5 : -5);
+    const endX = isCreateMsg
+      ? goingRight
+        ? targetNodeRect.x
+        : targetNodeRect.x + targetNodeRect.w
+      : tgtCenterX + (goingRight ? -5 : 5);
+    const y = isCreateMsg ? targetNodeRect.y + 20 : msgY;
+    return adjustEdgeLabelByTangent(
+      (startX + endX) / 2,
+      y - 12,
+      { x: goingRight ? 1 : -1, y: 0 },
+      Math.abs(endX - startX),
+      candidate.labelRatio,
+      candidate.labelNormalOffset
+    );
+  }
+
+  if (isSelfLoop) {
+    const baseX = sourceNodeRect.x + sourceNodeRect.w + 56;
+    const baseY = sourceNodeRect.y + sourceNodeRect.h * 0.5;
+    return adjustEdgeLabelByTangent(
+      baseX,
+      baseY,
+      { x: 0, y: 1 },
+      42,
+      candidate.labelRatio,
+      candidate.labelNormalOffset
+    );
+  }
+
+  if (diagramKind === "mind-map") {
+    const geo = buildMindMapBezierGeometry(sourceNodeRect, targetNodeRect, {
+      labelRatio: candidate.labelRatio,
+      labelNormalOffset: candidate.labelNormalOffset,
+    });
+    return { x: geo.labelX, y: geo.labelY };
+  }
+
+  const labelSlotCount = parallelCount > 1 ? parallelCount : corridorCount;
+  const labelSlotIndex = parallelCount > 1 ? parallelIndex : corridorIndex;
+  const rawWaypoints = presentation.waypoints ?? [];
+  const canUseBackendWaypoints =
+    rawWaypoints.length >= 2 &&
+    distanceToRectBorder(rawWaypoints[0], sourceNodeRect) < 40 &&
+    distanceToRectBorder(
+      rawWaypoints[rawWaypoints.length - 1],
+      targetNodeRect
+    ) < 40;
+
+  if (canUseBackendWaypoints) {
+    const snappedPts = snapOrthogonalWaypoints(
+      rawWaypoints,
+      sourceNodeRect,
+      targetNodeRect,
+      { sourceNodeType, targetNodeType, isStraight }
+    );
+    const poly = buildRoundedPolylinePath(snappedPts, 6, {
+      slotIndex: labelSlotIndex,
+      slotCount: labelSlotCount,
+      edgeId,
+      labelRatio: candidate.labelRatio,
+      labelNormalOffset: candidate.labelNormalOffset,
+    });
+    return { x: poly.labelX, y: poly.labelY };
+  }
+
+  const resolvedSrcHandle = resolveHandlePoint(
+    sourceNodeRect,
+    presentation.source_handle
+  );
+  const resolvedTgtHandle = resolveHandlePoint(
+    targetNodeRect,
+    presentation.target_handle
+  );
+  const endpoints = resolveFallbackEdgeEndpoints({
+    sourceX:
+      resolvedSrcHandle?.x ?? sourceNodeRect.x + sourceNodeRect.w / 2,
+    sourceY:
+      resolvedSrcHandle?.y ?? sourceNodeRect.y + sourceNodeRect.h / 2,
+    targetX:
+      resolvedTgtHandle?.x ?? targetNodeRect.x + targetNodeRect.w / 2,
+    targetY:
+      resolvedTgtHandle?.y ?? targetNodeRect.y + targetNodeRect.h / 2,
+    sourcePosition: resolvedSrcHandle?.position ?? "bottom",
+    targetPosition: resolvedTgtHandle?.position ?? "top",
+    hasExplicitSource: Boolean(resolvedSrcHandle),
+    hasExplicitTarget: Boolean(resolvedTgtHandle),
+    sourceNodeRect,
+    targetNodeRect,
+    sourceNodeType,
+    targetNodeType,
+    diagramKind,
+    parallelIndex,
+    parallelCount,
+    isStraight,
+  });
+
+  if (endpoints.routeAsStraight) {
+    const poly = buildRoundedPolylinePath(
+      [
+        { x: endpoints.effSourceX, y: endpoints.effSourceY },
+        { x: endpoints.effTargetX, y: endpoints.effTargetY },
+      ],
+      6,
+      {
+        slotIndex: labelSlotIndex,
+        slotCount: labelSlotCount,
+        edgeId,
+        labelRatio: candidate.labelRatio,
+        labelNormalOffset: candidate.labelNormalOffset,
+      }
+    );
+    return { x: poly.labelX, y: poly.labelY };
+  }
+
+  const baseCenter = smoothStepBaseLabel ?? {
+    x: (endpoints.effSourceX + endpoints.effTargetX) / 2,
+    y: (endpoints.effSourceY + endpoints.effTargetY) / 2,
+  };
+  const axis = resolveSmoothStepLabelAxis(
+    endpoints.effSourceX,
+    endpoints.effSourceY,
+    endpoints.effTargetX,
+    endpoints.effTargetY,
+    endpoints.effSourcePos,
+    endpoints.effTargetPos
+  );
+  return adjustEdgeLabelByTangent(
+    baseCenter.x,
+    baseCenter.y,
+    axis.tangent,
+    axis.span,
+    candidate.labelRatio,
+    candidate.labelNormalOffset
+  );
+}
+
+/**
+ * 画布全局连线标签防碰撞分配器：
+ * 以所有非容器节点矩形为禁用碰撞盒，依次为每条带文字连线尝试 `(labelRatio, labelNormalOffset)` 候选，
+ * 优先选择无碰撞或总重叠面积最小的位置，并将已放置标签盒写入 `placedLabelBoxes` 避免叠字。
+ */
+export function computeEdgeLabelPlacements(
+  edges: ReadonlyArray<EdgeLabelCollisionInput>,
+  obstacleNodeRects: ReadonlyArray<NodeRect>
+): Map<string, EdgeLabelPlacement> {
+  const result = new Map<string, EdgeLabelPlacement>();
+  const placedLabelBoxes: NodeRect[] = [];
+
+  for (const item of edges) {
+    const mainLabel = resolveEdgeMainLabel({
+      presentation: item.presentation,
+      relation: item.relation,
+      diagramKind: item.diagramKind,
+      namingMode: item.namingMode,
+      sequenceNumber: item.sequenceNumber,
+    });
+    if (!mainLabel.trim()) continue;
+
+    const size = estimateEdgeLabelSize(mainLabel);
+    let bestPlacement: EdgeLabelPlacement = LABEL_COLLISION_CANDIDATES[0];
+    let bestBox: NodeRect | null = null;
+    let bestPenalty = Number.POSITIVE_INFINITY;
+
+    for (const candidate of LABEL_COLLISION_CANDIDATES) {
+      const center = evaluateEdgeLabelCenter(item, candidate);
+      if (!center) break;
+
+      const box: NodeRect = {
+        x: center.x - size.w / 2,
+        y: center.y - size.h / 2,
+        w: size.w,
+        h: size.h,
+      };
+
+      let nodeOverlap = 0;
+      for (const nodeRect of obstacleNodeRects) {
+        nodeOverlap += rectOverlapArea(box, nodeRect, 1);
+      }
+      let labelOverlap = 0;
+      for (const placed of placedLabelBoxes) {
+        labelOverlap += rectOverlapArea(box, placed, 2);
+      }
+
+      const penalty = nodeOverlap * 2 + labelOverlap;
+      if (penalty === 0) {
+        bestPlacement = candidate;
+        bestBox = box;
+        bestPenalty = 0;
+        break;
+      }
+      if (penalty < bestPenalty) {
+        bestPenalty = penalty;
+        bestPlacement = candidate;
+        bestBox = box;
+      }
+    }
+
+    result.set(item.edgeId, bestPlacement);
+    if (bestBox) {
+      placedLabelBoxes.push(bestBox);
+    }
+  }
+
+  return result;
 }
 
 /**
@@ -1134,6 +2378,275 @@ export function computeSequenceMessageNumbers(
         endY,
       });
     }
+  }
+
+  return result;
+}
+
+export interface DiagramBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface LiveNodeBoundsInput {
+  id: string;
+  hidden?: boolean;
+  position: Point2D;
+  width?: number;
+  height?: number;
+  measured?: {
+    width?: number;
+    height?: number;
+  };
+}
+
+/**
+ * 计算当前画布所有可见节点矩形与非时序边 `waypoints` 控制点的联合包围盒。
+ * - 若不存在任何可见节点（且无有效几何），返回 `null`；
+ * - 若无任何 waypoints（或当前为时序图 `sequence`），结果等价于纯可见节点的最小外接矩形。
+ */
+export function computeDiagramContentBounds(
+  diagram: Pick<DiagramDocument, "kind" | "nodes" | "edges">,
+  liveNodes?: ReadonlyArray<LiveNodeBoundsInput>
+): DiagramBounds | null {
+  const liveById = new Map<string, LiveNodeBoundsInput>();
+  if (liveNodes) {
+    for (const ln of liveNodes) {
+      liveById.set(ln.id, ln);
+    }
+  }
+
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  const visibleNodeIds = new Set<string>();
+
+  for (const np of diagram.nodes) {
+    const live = liveById.get(np.id);
+    if (live?.hidden) continue;
+
+    const x =
+      live && Number.isFinite(live.position.x) ? live.position.x : np.x;
+    const y =
+      live && Number.isFinite(live.position.y) ? live.position.y : np.y;
+    const rawW = live?.measured?.width ?? live?.width ?? np.w;
+    const rawH = live?.measured?.height ?? live?.height ?? np.h;
+    if (
+      !Number.isFinite(x) ||
+      !Number.isFinite(y) ||
+      !Number.isFinite(rawW) ||
+      !Number.isFinite(rawH)
+    ) {
+      continue;
+    }
+
+    const w = Math.max(1, rawW);
+    const h = Math.max(1, rawH);
+    visibleNodeIds.add(np.id);
+    if (x < minX) minX = x;
+    if (y < minY) minY = y;
+    if (x + w > maxX) maxX = x + w;
+    if (y + h > maxY) maxY = y + h;
+  }
+
+  if (visibleNodeIds.size === 0) {
+    return null;
+  }
+
+  // 非时序图中存在向外绕行的走廊折线控制点，必须纳入联合包围盒避免自适应视口裁切外侧折线
+  if (diagram.kind !== "sequence") {
+    for (const edge of diagram.edges) {
+      if (
+        !visibleNodeIds.has(edge.source_node_id) ||
+        !visibleNodeIds.has(edge.target_node_id)
+      ) {
+        continue;
+      }
+      if (!edge.waypoints || edge.waypoints.length === 0) continue;
+      for (const pt of edge.waypoints) {
+        if (!Number.isFinite(pt.x) || !Number.isFinite(pt.y)) continue;
+        if (pt.x < minX) minX = pt.x;
+        if (pt.y < minY) minY = pt.y;
+        if (pt.x > maxX) maxX = pt.x;
+        if (pt.y > maxY) maxY = pt.y;
+      }
+    }
+  }
+
+  if (
+    !Number.isFinite(minX) ||
+    !Number.isFinite(minY) ||
+    !Number.isFinite(maxX) ||
+    !Number.isFinite(maxY)
+  ) {
+    return null;
+  }
+
+  return {
+    x: minX,
+    y: minY,
+    width: Math.max(1, maxX - minX),
+    height: Math.max(1, maxY - minY),
+  };
+}
+
+export interface MatrixLinkedElementRef {
+  elementId: string;
+  name: string;
+  logicalName?: string | null;
+  kind: SemanticKind;
+  diagramIds: string[];
+  role: "flow" | "model" | "other" | "test_case";
+}
+
+export interface MatrixRowLinks {
+  designElements: MatrixLinkedElementRef[];
+  testCases: MatrixLinkedElementRef[];
+}
+
+/**
+ * 为双向追溯矩阵汇总每条需求关联的「设计元素」与「测试用例」列表（含所属图表索引）。
+ */
+export function buildMatrixRowLinksMap(
+  project: ProjectDocument,
+  traceability: TraceabilityReport
+): Record<string, MatrixRowLinks> {
+  const diagramIndex = buildElementDiagramIndex(project);
+  const result: Record<string, MatrixRowLinks> = {};
+
+  // 先建立 verify 关系索引：被验证需求元素 ID -> 发起验证的测试用例元素集合
+  const reqElementToTestCaseIds = new Map<string, Set<string>>();
+  for (const rel of Object.values(project.relations)) {
+    if (rel.kind !== "verify") continue;
+    const src = project.elements[rel.source_id];
+    const tgt = project.elements[rel.target_id];
+    if (src?.kind === "test_case" && tgt) {
+      const set = reqElementToTestCaseIds.get(tgt.id) ?? new Set<string>();
+      set.add(src.id);
+      reqElementToTestCaseIds.set(tgt.id, set);
+    } else if (tgt?.kind === "test_case" && src) {
+      const set = reqElementToTestCaseIds.get(src.id) ?? new Set<string>();
+      set.add(tgt.id);
+      reqElementToTestCaseIds.set(src.id, set);
+    }
+  }
+
+  const allElements = Object.values(project.elements);
+
+  const buildRef = (
+    elementId: string,
+    fallbackName: string,
+    fallbackKind: SemanticKind,
+    fallbackDiagramIds: string[],
+    role: MatrixLinkedElementRef["role"]
+  ): MatrixLinkedElementRef => {
+    const el = project.elements[elementId];
+    return {
+      elementId,
+      name: el?.name ?? fallbackName,
+      logicalName: el?.logical_name ?? null,
+      kind: el?.kind ?? fallbackKind,
+      diagramIds: diagramIndex[elementId] ?? fallbackDiagramIds,
+      role,
+    };
+  };
+
+  for (const row of traceability.rows) {
+    const designMap = new Map<string, MatrixLinkedElementRef>();
+    const testCaseMap = new Map<string, MatrixLinkedElementRef>();
+
+    for (const ref of row.flow_elements) {
+      if (ref.kind === "test_case") {
+        testCaseMap.set(
+          ref.element_id,
+          buildRef(ref.element_id, ref.name, ref.kind, ref.diagram_ids, "test_case")
+        );
+      } else {
+        designMap.set(
+          ref.element_id,
+          buildRef(ref.element_id, ref.name, ref.kind, ref.diagram_ids, "flow")
+        );
+      }
+    }
+
+    for (const ref of row.model_db_elements) {
+      if (ref.kind === "test_case") {
+        testCaseMap.set(
+          ref.element_id,
+          buildRef(ref.element_id, ref.name, ref.kind, ref.diagram_ids, "test_case")
+        );
+      } else if (!designMap.has(ref.element_id)) {
+        designMap.set(
+          ref.element_id,
+          buildRef(ref.element_id, ref.name, ref.kind, ref.diagram_ids, "model")
+        );
+      }
+    }
+
+    // 补充直接绑定了 requirement_id 的其余设计元素与测试用例
+    const boundReqNodeElementIds: string[] = [];
+    for (const el of allElements) {
+      if (!el.requirement_ids.includes(row.requirement_id)) continue;
+      if (el.kind === "test_case") {
+        if (!testCaseMap.has(el.id)) {
+          testCaseMap.set(
+            el.id,
+            buildRef(el.id, el.name, el.kind, [], "test_case")
+          );
+        }
+      } else if (el.kind === "requirement") {
+        boundReqNodeElementIds.push(el.id);
+      } else if (!designMap.has(el.id)) {
+        designMap.set(el.id, buildRef(el.id, el.name, el.kind, [], "other"));
+      }
+    }
+
+    // 通过 verify 关系查找关联至此需求元素的 test_case
+    for (const reqElId of boundReqNodeElementIds) {
+      const tcIds = reqElementToTestCaseIds.get(reqElId);
+      if (!tcIds) continue;
+      for (const tcId of tcIds) {
+        const tc = project.elements[tcId];
+        if (tc && !testCaseMap.has(tc.id)) {
+          testCaseMap.set(
+            tc.id,
+            buildRef(tc.id, tc.name, tc.kind, [], "test_case")
+          );
+        }
+      }
+    }
+
+    // 通过 AC verified_by_element_ids 补充验证类元素 / 测试用例
+    const reqSpec = project.requirements[row.requirement_id];
+    if (reqSpec) {
+      for (const ac of reqSpec.acceptance_criteria) {
+        for (const elId of ac.verified_by_element_ids) {
+          const el = project.elements[elId];
+          if (!el) continue;
+          if (el.kind === "test_case") {
+            if (!testCaseMap.has(el.id)) {
+              testCaseMap.set(
+                el.id,
+                buildRef(el.id, el.name, el.kind, [], "test_case")
+              );
+            }
+          } else if (el.kind !== "requirement" && !designMap.has(el.id)) {
+            designMap.set(
+              el.id,
+              buildRef(el.id, el.name, el.kind, [], "other")
+            );
+          }
+        }
+      }
+    }
+
+    result[row.requirement_id] = {
+      designElements: Array.from(designMap.values()),
+      testCases: Array.from(testCaseMap.values()),
+    };
   }
 
   return result;

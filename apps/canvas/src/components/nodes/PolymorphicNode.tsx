@@ -892,10 +892,18 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
         (element?.name && element.name !== "判断" && element.name !== "分支"
           ? formatInlineBilingualName(element.name, element.logical_name, namingMode)
           : "");
+      const isLargeDecision = nodeW >= 96 && nodeH >= 48;
       return (
         <>
           <svg
-            style={{ width: "100%", height: "100%", overflow: "visible" }}
+            style={{
+              ...(isLargeDecision
+                ? { position: "absolute", inset: 0, pointerEvents: "none" }
+                : {}),
+              width: "100%",
+              height: "100%",
+              overflow: "visible",
+            }}
             viewBox="0 0 40 40"
             preserveAspectRatio="none"
           >
@@ -907,23 +915,48 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
               vectorEffect="non-scaling-stroke"
             />
           </svg>
-          {label && (
-            <div
-              style={{
-                position: "absolute",
-                top: "100%",
-                left: "50%",
-                transform: "translateX(-50%)",
-                marginTop: 3,
-                fontSize: 10.5,
-                color: "var(--text-secondary)",
-                whiteSpace: "nowrap",
-                pointerEvents: "none",
-              }}
-            >
-              {label}
-            </div>
-          )}
+          {label &&
+            (isLargeDecision ? (
+              <div
+                style={{
+                  position: "relative",
+                  zIndex: 1,
+                  padding: "8px 28px",
+                  fontSize: 11,
+                  fontWeight: 600,
+                  lineHeight: 1.25,
+                  color: "var(--text-primary)",
+                  textAlign: "center",
+                  whiteSpace: "normal",
+                  wordBreak: "break-word",
+                  overflowWrap: "anywhere",
+                  maxWidth: "100%",
+                  pointerEvents: "none",
+                }}
+              >
+                {label}
+              </div>
+            ) : (
+              <div
+                style={{
+                  position: "absolute",
+                  top: "100%",
+                  left: "50%",
+                  transform: "translateX(-50%)",
+                  marginTop: 3,
+                  maxWidth: Math.max(96, nodeW + 44),
+                  fontSize: 10,
+                  lineHeight: 1.2,
+                  color: "var(--text-secondary)",
+                  textAlign: "center",
+                  whiteSpace: "normal",
+                  wordBreak: "break-word",
+                  pointerEvents: "none",
+                }}
+              >
+                {label}
+              </div>
+            ))}
         </>
       );
     }
