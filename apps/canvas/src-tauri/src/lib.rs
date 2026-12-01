@@ -257,6 +257,9 @@ pub fn run() {
 
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_title("AstahRust — 软件工程建模工作台");
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
             }
 
             watcher::spawn_project_watcher(app.handle().clone());

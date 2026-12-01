@@ -5,6 +5,10 @@ edition = "2021"
 description = "AstahRust desktop"
 license = "MIT"
 
+[features]
+default = []
+custom-protocol = ["tauri/custom-protocol"]
+
 [lib]
 name = "astahrust_app"
 crate-type = ["rlib"]
