@@ -45,31 +45,37 @@ fn build_multi_package_sample_project() -> ProjectDocument {
     let pkg_domain = PackageNode {
         id: "pkg-domain".into(),
         name: "03_domain".into(),
+        logical_name: None,
         parent_id: None,
     };
     let pkg_order = PackageNode {
         id: "pkg-order".into(),
         name: "订单".into(),
+        logical_name: None,
         parent_id: Some("pkg-domain".into()),
     };
     let pkg_app = PackageNode {
         id: "pkg-app".into(),
         name: "04_application".into(),
+        logical_name: None,
         parent_id: None,
     };
     let pkg_port = PackageNode {
         id: "pkg-port".into(),
         name: "接口".into(),
+        logical_name: None,
         parent_id: Some("pkg-app".into()),
     };
     let pkg_wms = PackageNode {
         id: "pkg-wms".into(),
         name: "仓储".into(),
+        logical_name: None,
         parent_id: None,
     };
     let pkg_custom_zh = PackageNode {
         id: "pkg-custom-zh".into(),
         name: "温控告警策略".into(),
+        logical_name: None,
         parent_id: None,
     };
     doc.packages.extend([
@@ -115,6 +121,7 @@ fn build_multi_package_sample_project() -> ProjectDocument {
         AttributeDef {
             visibility: Visibility::Private,
             name: "amount".into(),
+            logical_name: None,
             data_type: "Decimal".into(),
             multiplicity: None,
             default_value: None,
@@ -122,6 +129,7 @@ fn build_multi_package_sample_project() -> ProjectDocument {
         AttributeDef {
             visibility: Visibility::Private,
             name: "currency".into(),
+            logical_name: None,
             data_type: "String".into(),
             multiplicity: None,
             default_value: None,
@@ -137,6 +145,7 @@ fn build_multi_package_sample_project() -> ProjectDocument {
         OperationDef {
             visibility: Visibility::Public,
             name: "evaluate".into(),
+            logical_name: None,
             params: vec![
                 ParameterDef {
                     name: "orderId".into(),
@@ -152,6 +161,7 @@ fn build_multi_package_sample_project() -> ProjectDocument {
         OperationDef {
             visibility: Visibility::Public,
             name: "policyName".into(),
+            logical_name: None,
             params: Vec::new(),
             return_type: "String".into(),
         },
@@ -165,6 +175,7 @@ fn build_multi_package_sample_project() -> ProjectDocument {
         AttributeDef {
             visibility: Visibility::Private,
             name: "skuCode".into(),
+            logical_name: None,
             data_type: "String".into(),
             multiplicity: None,
             default_value: None,
@@ -172,6 +183,7 @@ fn build_multi_package_sample_project() -> ProjectDocument {
         AttributeDef {
             visibility: Visibility::Private,
             name: "unitPrice".into(),
+            logical_name: None,
             data_type: "Money".into(), // 跨包引用 domain.Money
             multiplicity: None,
             default_value: None,
@@ -192,6 +204,7 @@ fn build_multi_package_sample_project() -> ProjectDocument {
         AttributeDef {
             visibility: Visibility::Private,
             name: "orderId".into(),
+            logical_name: None,
             data_type: "UUID".into(),
             multiplicity: None,
             default_value: None,
@@ -199,6 +212,7 @@ fn build_multi_package_sample_project() -> ProjectDocument {
         AttributeDef {
             visibility: Visibility::Private,
             name: "status".into(),
+            logical_name: None,
             data_type: "OrderStatus".into(),
             multiplicity: None,
             default_value: None,
@@ -206,6 +220,7 @@ fn build_multi_package_sample_project() -> ProjectDocument {
         AttributeDef {
             visibility: Visibility::Private,
             name: "createdAt".into(),
+            logical_name: None,
             data_type: "DateTime".into(),
             multiplicity: None,
             default_value: None,
@@ -213,6 +228,7 @@ fn build_multi_package_sample_project() -> ProjectDocument {
         AttributeDef {
             visibility: Visibility::Private,
             name: "deliveryDate".into(),
+            logical_name: None,
             data_type: "Date".into(),
             multiplicity: Some("0..1".into()),
             default_value: None,
@@ -221,6 +237,7 @@ fn build_multi_package_sample_project() -> ProjectDocument {
     el_order.operations = vec![OperationDef {
         visibility: Visibility::Public,
         name: "calculateTotal".into(),
+        logical_name: None,
         params: vec![ParameterDef {
             name: "discount".into(),
             data_type: "Decimal".into(),
@@ -236,6 +253,7 @@ fn build_multi_package_sample_project() -> ProjectDocument {
     el_abs.operations = vec![OperationDef {
         visibility: Visibility::Public,
         name: "policyName".into(),
+        logical_name: None,
         params: Vec::new(),
         return_type: "String".into(),
     }];
@@ -256,12 +274,14 @@ fn build_multi_package_sample_project() -> ProjectDocument {
         OperationDef {
             visibility: Visibility::Public,
             name: "policyName".into(),
+            logical_name: None,
             params: Vec::new(),
             return_type: "String".into(),
         },
         OperationDef {
             visibility: Visibility::Public,
             name: "placeOrder".into(),
+            logical_name: None,
             params: vec![ParameterDef {
                 name: "order".into(),
                 data_type: "Order".into(),
@@ -299,6 +319,7 @@ fn build_multi_package_sample_project() -> ProjectDocument {
             id: "rel-1".into(),
             kind: RelationKind::Composition,
             name: "items".into(),
+            logical_name: None,
             source_id: "el-order".into(),
             target_id: "el-item".into(),
             stereotype: None,
@@ -321,6 +342,7 @@ fn build_multi_package_sample_project() -> ProjectDocument {
             id: "rel-2".into(),
             kind: RelationKind::Realization,
             name: String::new(),
+            logical_name: None,
             source_id: "el-svc".into(),
             target_id: "el-port".into(),
             stereotype: None,
@@ -338,6 +360,7 @@ fn build_multi_package_sample_project() -> ProjectDocument {
             id: "rel-3".into(),
             kind: RelationKind::Realization,
             name: String::new(),
+            logical_name: None,
             source_id: "el-abs".into(),
             target_id: "el-port".into(),
             stereotype: None,
@@ -353,6 +376,7 @@ fn build_multi_package_sample_project() -> ProjectDocument {
             id: "rel-4".into(),
             kind: RelationKind::Generalization,
             name: String::new(),
+            logical_name: None,
             source_id: "el-conc".into(),
             target_id: "el-abs".into(),
             stereotype: None,
@@ -370,6 +394,7 @@ fn build_multi_package_sample_project() -> ProjectDocument {
             id: "rel-5".into(),
             kind: RelationKind::Association,
             name: String::new(),
+            logical_name: None,
             source_id: "el-svc".into(),
             target_id: "el-order".into(),
             stereotype: None,

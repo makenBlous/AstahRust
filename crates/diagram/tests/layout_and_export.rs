@@ -65,6 +65,7 @@ fn sugiyama_class_layout_no_overlap_and_preserves_pinned() {
     base.attributes.push(AttributeDef {
         visibility: Visibility::Protected,
         name: "id".into(),
+        logical_name: None,
         data_type: "UUID".into(),
         multiplicity: None,
         default_value: None,
@@ -73,6 +74,7 @@ fn sugiyama_class_layout_no_overlap_and_preserves_pinned() {
     child.attributes.push(AttributeDef {
         visibility: Visibility::Private,
         name: "totalAmount".into(),
+        logical_name: None,
         data_type: "Decimal".into(),
         multiplicity: None,
         default_value: None,
@@ -80,6 +82,7 @@ fn sugiyama_class_layout_no_overlap_and_preserves_pinned() {
     child.operations.push(OperationDef {
         visibility: Visibility::Public,
         name: "submitOrder".into(),
+        logical_name: None,
         params: vec![ParameterDef {
             name: "operatorId".into(),
             data_type: "String".into(),
@@ -347,6 +350,7 @@ fn er_and_state_machine_size_layout_and_exports() {
             id: "r_er".into(),
             kind: RelationKind::ErNonIdentifying,
             name: "places".into(),
+            logical_name: None,
             source_id: "t_users".into(),
             target_id: "t_orders".into(),
             stereotype: None,
@@ -581,6 +585,7 @@ fn conceptual_er_chen_layout_and_svg_export() {
         id: "rel_total".into(),
         kind: RelationKind::ErLink,
         name: "N".into(),
+        logical_name: None,
         source_id: "el_r_dep".into(),
         target_id: "el_grd".into(),
         stereotype: Some("total".into()),
@@ -697,6 +702,11 @@ fn sequence_activation_bars_horizontal_edges_and_self_loop_svg() {
     let ll2 = &d.nodes[1];
     let cf = &d.nodes[2];
     assert!(cf.x < ll1.x && cf.x + cf.w > ll2.x + ll2.w);
+    assert!(
+        ll1.x - cf.x >= 80.0,
+        "CombinedFragment 应向最左生命线左侧外扩充足留白避免文字被激活条遮挡，实际左留白={:.1}",
+        ll1.x - cf.x
+    );
 
     let svg = export_svg(&doc, "d_seq_a").unwrap();
     // 验证标准 10px 宽 Activation 矩形框
@@ -860,6 +870,12 @@ fn sequence_message_hierarchical_numbering_and_fragment_transparent_svg() {
     let cf_svg = &svg[cf_section_start..cf_section_end];
     assert!(cf_svg.contains(r#"<rect "#) && cf_svg.contains(r#"fill="none""#));
     assert!(cf_svg.contains(r#"<polygon "#) && cf_svg.contains(r##"fill="#E2E8F0""##));
+    // CombinedFragment 应绘制在激活条之后，防止分割线/守卫文字被激活条遮挡
+    let act_pos = svg.find(r#"class="seq-activation""#).unwrap();
+    assert!(
+        cf_section_start > act_pos,
+        "CombinedFragment SVG 层叠顺序应高于激活条"
+    );
 }
 
 #[test]
@@ -1119,4 +1135,187 @@ fn swimlane_columns_never_overlap_and_usecase_stays_compact_aspect_ratio() {
     assert_no_node_overlap(&d_cls.nodes);
     let cls_w = d_cls.nodes.iter().map(|n| n.x + n.w).fold(0.0, f64::max);
     assert!(cls_w < 2200.0, "25 类自适应折行后宽度仍过高: {cls_w}");
+}
+
+#[test]
+fn orthogonal_routing_avoids_multi_obstacles_and_separates_corridor_tracks() {
+    let mut doc = ProjectDocument::new("p_ortho", "OrthoCorridor", "");
+    for (id, name, logic) in [
+        ("ea", "TopAnchor", Some("顶层入口")),
+        ("eb", "TopPeer", Some("顶层协作者")),
+        ("em1", "MidBlockerOne", Some("中层障碍一")),
+        ("em2", "MidBlockerTwo", Some("中层障碍二")),
+        ("ec", "BottomTargetOne", Some("底层目标一")),
+        ("ed", "BottomTargetTwo", Some("底层目标二")),
+    ] {
+        let mut el = SemanticElement::minimal(id, SemanticKind::Class, name);
+        el.logical_name = logic.map(str::to_string);
+        doc.elements.insert(id.into(), el);
+    }
+
+    let mut diag = DiagramDocument::empty(
+        "d_ortho",
+        DiagramKind::Class,
+        "CorridorAvoidance",
+        DiagramLevel::L1,
+    );
+    let make_pinned = |id: &str, eid: &str, x: f64, y: f64| {
+        let mut n = NodePresentation::for_element(id, eid, "class", x, y);
+        n.w = 180.0;
+        n.h = 80.0;
+        n.pinned = true;
+        n
+    };
+    diag.nodes = vec![
+        make_pinned("na", "ea", 120.0, 60.0),
+        make_pinned("nb", "eb", 400.0, 60.0),
+        // 两个中层障碍横亘在顶层和底层之间，阻断直达廊道
+        make_pinned("nm1", "em1", 100.0, 230.0),
+        make_pinned("nm2", "em2", 340.0, 230.0),
+        make_pinned("nc", "ec", 120.0, 410.0),
+        make_pinned("nd", "ed", 400.0, 410.0),
+    ];
+    diag.edges = vec![
+        // 从同一顶层或不同顶层跨障碍连到底层，以及共享同层/跨层走廊的多条边
+        make_edge("e_ac", RelationKind::Association, "na", "nc", "路径AC"),
+        make_edge("e_ad", RelationKind::Association, "na", "nd", "路径AD"),
+        make_edge("e_bc", RelationKind::Dependency, "nb", "nc", "路径BC"),
+        make_edge("e_bd", RelationKind::Dependency, "nb", "nd", "路径BD"),
+    ];
+    doc.diagrams.insert("d_ortho".into(), diag);
+
+    auto_layout_diagram(&mut doc, "d_ortho", true).unwrap();
+    let d = &doc.diagrams["d_ortho"];
+
+    // 1. 端口分散校验：从 na 出发的两条边 (e_ac, e_ad) 出口 X 不得重叠
+    let sx_ac = d.edges[0].waypoints.first().unwrap().x;
+    let sx_ad = d.edges[1].waypoints.first().unwrap().x;
+    assert!(
+        (sx_ac - sx_ad).abs() > 12.0,
+        "同节点多条出边必须均匀分散端口，实际 sx_ac={sx_ac}, sx_ad={sx_ad}"
+    );
+
+    // 2. 多障碍物零穿模校验：任何正交折线段绝不穿越任何非源非目标实体矩形
+    for edge in &d.edges {
+        assert!(edge.waypoints.len() >= 2);
+        for seg in edge.waypoints.windows(2) {
+            let (p0, p1) = (seg[0], seg[1]);
+            for node in &d.nodes {
+                if node.id == edge.source_node_id || node.id == edge.target_node_id {
+                    continue;
+                }
+                let rx0 = node.x;
+                let ry0 = node.y;
+                let rx1 = node.x + node.w;
+                let ry1 = node.y + node.h;
+                let hits = if (p0.x - p1.x).abs() < 1e-3 {
+                    let y_lo = p0.y.min(p1.y);
+                    let y_hi = p0.y.max(p1.y);
+                    p0.x > rx0 && p0.x < rx1 && y_hi > ry0 && y_lo < ry1
+                } else if (p0.y - p1.y).abs() < 1e-3 {
+                    let x_lo = p0.x.min(p1.x);
+                    let x_hi = p0.x.max(p1.x);
+                    p0.y > ry0 && p0.y < ry1 && x_hi > rx0 && x_lo < rx1
+                } else {
+                    false
+                };
+                assert!(
+                    !hits,
+                    "边 `{}` 线段 ({:.1},{:.1})->({:.1},{:.1}) 穿透了障碍节点 `{}` ({:.1},{:.1},{:.1},{:.1})",
+                    edge.id, p0.x, p0.y, p1.x, p1.y, node.id, node.x, node.y, node.w, node.h
+                );
+            }
+        }
+    }
+
+    // 3. 走廊轨道分离校验：再构造一组在无障碍水平走廊内投影重叠的跨层边，验证 mid_y 互不重合
+    let mut doc2 = ProjectDocument::new("p_corr", "CorridorTracks", "");
+    for i in 1..=6 {
+        doc2.elements.insert(
+            format!("c{i}"),
+            SemanticElement::minimal(format!("c{i}"), SemanticKind::Class, format!("Cls{i}")),
+        );
+    }
+    let mut d2 = DiagramDocument::empty("d_corr", DiagramKind::Class, "Tracks", DiagramLevel::L1);
+    let mk_p = |id: &str, eid: &str, x: f64, y: f64| {
+        let mut n = NodePresentation::for_element(id, eid, "class", x, y);
+        n.w = 140.0;
+        n.h = 60.0;
+        n.pinned = true;
+        n
+    };
+    d2.nodes = vec![
+        mk_p("t1", "c1", 60.0, 60.0),
+        mk_p("t2", "c2", 280.0, 60.0),
+        mk_p("t3", "c3", 500.0, 60.0),
+        mk_p("b1", "c4", 60.0, 220.0),
+        mk_p("b2", "c5", 280.0, 220.0),
+        mk_p("b3", "c6", 500.0, 220.0),
+    ];
+    d2.edges = vec![
+        make_edge("e1", RelationKind::Association, "t1", "b3", "L1"),
+        make_edge("e2", RelationKind::Association, "t3", "b1", "L2"),
+        make_edge("e3", RelationKind::Association, "t2", "b3", "L3"),
+    ];
+    doc2.diagrams.insert("d_corr".into(), d2);
+    auto_layout_diagram(&mut doc2, "d_corr", true).unwrap();
+    let d_corr = &doc2.diagrams["d_corr"];
+    let mid_ys: Vec<f64> = d_corr
+        .edges
+        .iter()
+        .map(|e| e.waypoints[1].y)
+        .collect();
+    for i in 0..mid_ys.len() {
+        for j in (i + 1)..mid_ys.len() {
+            assert!(
+                (mid_ys[i] - mid_ys[j]).abs() >= 17.5,
+                "同走廊重叠边的水平轨道 mid_y 不应重合，实际 {:?} ",
+                mid_ys
+            );
+        }
+    }
+
+    // 4. 验证 DFD 前缀去重、时序图双重编号清理、Note 正文回退与双语标题渲染
+    let mut doc3 = ProjectDocument::new("p_exp", "ExportDetails", "");
+    let mut ds = SemanticElement::minimal("ds", SemanticKind::DataStore, "D1 日志库");
+    ds.code = Some("D1".into());
+    ds.logical_name = Some("D1 安全与起夜事件日志库".into());
+    let mut note = SemanticElement::minimal("nt", SemanticKind::Note, "FallbackName");
+    note.description = "批注正文内容".into();
+    doc3.elements.insert("ds".into(), ds);
+    doc3.elements.insert("nt".into(), note);
+    let mut d_dfd = DiagramDocument::empty("d_dfd", DiagramKind::DataFlow, "DFD", DiagramLevel::L1);
+    let mut n_nt = NodePresentation::for_element("n_nt", "nt", "note", 300.0, 60.0);
+    n_nt.custom_title = Some("   ".into()); // 空白 custom_title 应回退到 description
+    d_dfd.nodes = vec![
+        NodePresentation::for_element("n_ds", "ds", "data_store", 40.0, 60.0),
+        n_nt,
+    ];
+    doc3.diagrams.insert("d_dfd".into(), d_dfd);
+    let dfd_svg = export_svg(&doc3, "d_dfd").unwrap();
+    assert!(dfd_svg.contains(">D1<"));
+    assert!(dfd_svg.contains(">安全与起夜事件日志库<"));
+    assert!(!dfd_svg.contains(">D1 安全与起夜事件日志库<"));
+    assert!(dfd_svg.contains(">批注正文内容<"));
+
+    // 时序图手写编号 4a: 剥离验证
+    doc3.elements
+        .insert("l1".into(), SemanticElement::minimal("l1", SemanticKind::Lifeline, "A"));
+    doc3.elements
+        .insert("l2".into(), SemanticElement::minimal("l2", SemanticKind::Lifeline, "B"));
+    let mut d_sq = DiagramDocument::empty("d_sq", DiagramKind::Sequence, "Seq", DiagramLevel::L2);
+    d_sq.nodes = vec![
+        NodePresentation::for_element("nl1", "l1", "lifeline", 40.0, 48.0),
+        NodePresentation::for_element("nl2", "l2", "lifeline", 260.0, 48.0),
+    ];
+    let mut m1 = make_edge("m1", RelationKind::SyncMessage, "nl1", "nl2", "1.1a: auth()");
+    m1.y_offset = Some(120.0);
+    let mut m2 = make_edge("m2", RelationKind::SyncMessage, "nl1", "nl2", "4a: notify()");
+    m2.y_offset = Some(180.0);
+    d_sq.edges = vec![m1, m2];
+    doc3.diagrams.insert("d_sq".into(), d_sq);
+    let sq_svg = export_svg(&doc3, "d_sq").unwrap();
+    assert!(sq_svg.contains("1: auth()"));
+    assert!(sq_svg.contains("2: notify()"));
+    assert!(!sq_svg.contains("4a:"));
 }

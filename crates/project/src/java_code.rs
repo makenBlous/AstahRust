@@ -3271,6 +3271,7 @@ fn build_sync_ops(
                     ref_id: Some(ref_id.clone()),
                     id: None,
                     name: seg.to_string(),
+                    logical_name: None,
                     parent_id: parent_ref.clone(),
                 });
                 pkg_ref_by_java_pkg.insert(acc_path.clone(), ref_id.clone());
@@ -3486,6 +3487,7 @@ fn build_sync_ops(
                         id: None,
                         kind: RelationKind::Generalization,
                         name: String::new(),
+                        logical_name: None,
                         source_id: src_ref.clone(),
                         target_id: tgt_ref.clone(),
                         stereotype: None,
@@ -3521,6 +3523,7 @@ fn build_sync_ops(
                         id: None,
                         kind: RelationKind::Realization,
                         name: String::new(),
+                        logical_name: None,
                         source_id: src_ref.clone(),
                         target_id: tgt_ref.clone(),
                         stereotype: None,
@@ -3572,6 +3575,7 @@ fn build_sync_ops(
                         id: None,
                         kind: RelationKind::Association,
                         name: cf.name.clone(),
+                        logical_name: None,
                         source_id: src_ref.clone(),
                         target_id: tgt_ref.clone(),
                         stereotype: None,
@@ -3648,6 +3652,7 @@ fn build_sync_ops(
                 id: None,
                 kind: DiagramKind::Class,
                 name: "L1 代码架构现状类图".to_string(),
+                logical_name: None,
                 level: DiagramLevel::L1,
                 owner_package_id: None,
                 owner_element_id: None,
@@ -3783,6 +3788,7 @@ fn parsed_field_to_attr(f: &ParsedField) -> AttributeDef {
     AttributeDef {
         visibility: f.visibility,
         name: f.name.clone(),
+        logical_name: None,
         data_type,
         multiplicity: mult,
         default_value: None,
@@ -3793,6 +3799,7 @@ fn parsed_method_to_op(m: &ParsedMethod) -> OperationDef {
     OperationDef {
         visibility: m.visibility,
         name: m.name.clone(),
+        logical_name: None,
         params: m
             .params
             .iter()

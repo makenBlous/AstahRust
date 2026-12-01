@@ -180,8 +180,8 @@ fn print_usage() {
           astahrust layout <project.json> <diagram_id> [--no-preserve-pinned]\n  \
           astahrust export <project.json> <diagram_id> [--format svg|mermaid]\n  \
           astahrust docx <file.docx>\n  \
-          astahrust export-code <project.json> --out <dir> [--base-package <pkg>] [--include-er]\n  \
-          astahrust sync-code <project.json> --src <dir> [--base-package <pkg>] [--target-diagram <id>] [--apply]"
+          astahrust export-code <project.json> --out <dir> [--base-package <pkg>] [--package <ids>] [--include-er]\n  \
+          astahrust sync-code <project.json> --src <dir> [--base-package <pkg>] [--package <ids>] [--target-diagram <id>] [--apply]"
     );
 }
 
@@ -308,16 +308,34 @@ fn execute_docx(path: &Path) -> Result<String, String> {
     serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())
 }
 
+fn push_package_ids(val: &str, out: &mut Vec<String>) -> Result<(), String> {
+    let mut count = 0usize;
+    for part in val.split(',') {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() {
+            if !out.iter().any(|existing| existing == trimmed) {
+                out.push(trimmed.to_string());
+            }
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return Err("`--package` 至少需要提供一个非空包 ID".to_string());
+    }
+    Ok(())
+}
+
 fn parse_export_code_args(rest: &[String]) -> Result<(String, String, JavaCodeOptions), String> {
     if rest.is_empty() {
         return Err(
-            "用法: astahrust export-code <project.json> --out <dir> [--base-package <pkg>] [--include-er]"
+            "用法: astahrust export-code <project.json> --out <dir> [--base-package <pkg>] [--package <ids>] [--include-er]"
                 .to_string(),
         );
     }
     let path = rest[0].clone();
     let mut out_dir: Option<String> = None;
     let mut base_package: Option<String> = None;
+    let mut package_ids: Vec<String> = Vec::new();
     let mut include_er_entities = false;
     let mut idx = 1;
 
@@ -341,6 +359,18 @@ fn parse_export_code_args(rest: &[String]) -> Result<(String, String, JavaCodeOp
         } else if let Some(val) = arg.strip_prefix("--base-package=") {
             base_package = Some(val.to_string());
             idx += 1;
+        } else if arg == "--package" || arg == "--package-id" {
+            let Some(val) = rest.get(idx + 1) else {
+                return Err("`--package` 缺少包 ID 参数".to_string());
+            };
+            push_package_ids(val, &mut package_ids)?;
+            idx += 2;
+        } else if let Some(val) = arg
+            .strip_prefix("--package=")
+            .or_else(|| arg.strip_prefix("--package-id="))
+        {
+            push_package_ids(val, &mut package_ids)?;
+            idx += 1;
         } else if arg == "--include-er" {
             include_er_entities = true;
             idx += 1;
@@ -354,7 +384,7 @@ fn parse_export_code_args(rest: &[String]) -> Result<(String, String, JavaCodeOp
     };
     let opts = JavaCodeOptions {
         base_package: base_package.filter(|s| !s.trim().is_empty()),
-        package_ids: Vec::new(),
+        package_ids,
         include_er_entities,
         target_diagram_id: None,
     };
@@ -364,13 +394,14 @@ fn parse_export_code_args(rest: &[String]) -> Result<(String, String, JavaCodeOp
 fn parse_sync_code_args(rest: &[String]) -> Result<(String, String, JavaCodeOptions, bool), String> {
     if rest.is_empty() {
         return Err(
-            "用法: astahrust sync-code <project.json> --src <dir> [--base-package <pkg>] [--target-diagram <id>] [--apply]"
+            "用法: astahrust sync-code <project.json> --src <dir> [--base-package <pkg>] [--package <ids>] [--target-diagram <id>] [--apply]"
                 .to_string(),
         );
     }
     let path = rest[0].clone();
     let mut src_dir: Option<String> = None;
     let mut base_package: Option<String> = None;
+    let mut package_ids: Vec<String> = Vec::new();
     let mut target_diagram_id: Option<String> = None;
     let mut apply = false;
     let mut idx = 1;
@@ -395,6 +426,18 @@ fn parse_sync_code_args(rest: &[String]) -> Result<(String, String, JavaCodeOpti
         } else if let Some(val) = arg.strip_prefix("--base-package=") {
             base_package = Some(val.to_string());
             idx += 1;
+        } else if arg == "--package" || arg == "--package-id" {
+            let Some(val) = rest.get(idx + 1) else {
+                return Err("`--package` 缺少包 ID 参数".to_string());
+            };
+            push_package_ids(val, &mut package_ids)?;
+            idx += 2;
+        } else if let Some(val) = arg
+            .strip_prefix("--package=")
+            .or_else(|| arg.strip_prefix("--package-id="))
+        {
+            push_package_ids(val, &mut package_ids)?;
+            idx += 1;
         } else if arg == "--target-diagram" {
             let Some(val) = rest.get(idx + 1) else {
                 return Err("`--target-diagram` 缺少图表 ID 参数".to_string());
@@ -417,7 +460,7 @@ fn parse_sync_code_args(rest: &[String]) -> Result<(String, String, JavaCodeOpti
     };
     let opts = JavaCodeOptions {
         base_package: base_package.filter(|s| !s.trim().is_empty()),
-        package_ids: Vec::new(),
+        package_ids,
         include_er_entities: false,
         target_diagram_id: target_diagram_id.filter(|s| !s.trim().is_empty()),
     };
@@ -544,6 +587,7 @@ mod tests {
                     id: None,
                     kind: DiagramKind::Class,
                     name: "Domain".into(),
+                    logical_name: None,
                     level: DiagramLevel::L1,
                     owner_package_id: None,
                     owner_element_id: None,
@@ -658,6 +702,7 @@ mod tests {
                     ref_id: Some("$pkg".into()),
                     id: None,
                     name: "domain".into(),
+                    logical_name: None,
                     parent_id: None,
                 },
                 BatchOp::UpsertElement {
@@ -683,6 +728,7 @@ mod tests {
                     id: None,
                     kind: DiagramKind::Class,
                     name: "Domain".into(),
+                    logical_name: None,
                     level: DiagramLevel::L1,
                     owner_package_id: Some("$pkg".into()),
                     owner_element_id: None,
@@ -756,5 +802,101 @@ mod tests {
             .elements
             .values()
             .any(|e| e.name == "AccountLockedException" && e.agent_added));
+    }
+
+    #[test]
+    fn cli_sync_code_supports_package_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("pkg_filter.json");
+        create_project(&proj, "PkgFilter", "").unwrap();
+
+        let res = apply_batch(
+            &proj,
+            JournalActor::Agent,
+            "准备双包类模型",
+            vec![
+                BatchOp::UpsertPackage {
+                    ref_id: Some("$p1".into()),
+                    id: None,
+                    name: "domain".into(),
+                    logical_name: Some("领域模型".into()),
+                    parent_id: None,
+                },
+                BatchOp::UpsertPackage {
+                    ref_id: Some("$p2".into()),
+                    id: None,
+                    name: "system".into(),
+                    logical_name: Some("系统架构".into()),
+                    parent_id: None,
+                },
+                BatchOp::UpsertElement {
+                    ref_id: Some("$c1".into()),
+                    id: None,
+                    kind: SemanticKind::Class,
+                    name: "CareSubject".into(),
+                    logical_name: Some("受照护人".into()),
+                    package_id: Some("$p1".into()),
+                    code: None,
+                    stereotypes: Vec::new(),
+                    description: String::new(),
+                    attributes: Vec::new(),
+                    operations: Vec::new(),
+                    columns: Vec::new(),
+                    enum_literals: Vec::new(),
+                    state_behaviors: None,
+                    requirement_ids: Vec::new(),
+                    agent_added: false,
+                },
+                BatchOp::UpsertElement {
+                    ref_id: Some("$c2".into()),
+                    id: None,
+                    kind: SemanticKind::Component,
+                    name: "CloudGateway".into(),
+                    logical_name: Some("云端网关".into()),
+                    package_id: Some("$p2".into()),
+                    code: None,
+                    stereotypes: Vec::new(),
+                    description: String::new(),
+                    attributes: Vec::new(),
+                    operations: Vec::new(),
+                    columns: Vec::new(),
+                    enum_literals: Vec::new(),
+                    state_behaviors: None,
+                    requirement_ids: Vec::new(),
+                    agent_added: false,
+                },
+            ],
+        )
+        .unwrap();
+        let p1 = res.created_ids["$p1"].clone();
+
+        let args = vec![
+            proj.to_string_lossy().into_owned(),
+            "--src".into(),
+            dir.path().join("java_out").to_string_lossy().into_owned(),
+            "--base-package".into(),
+            "com.pkgtest".into(),
+            "--package".into(),
+            format!("{p1}, pkg-extra"),
+            "--package=pkg-extra".into(),
+        ];
+        let (_p, out_str, export_opts) = parse_export_code_args(&[
+            proj.to_string_lossy().into_owned(),
+            "--out".into(),
+            dir.path().join("java_out").to_string_lossy().into_owned(),
+            "--base-package=com.pkgtest".into(),
+            format!("--package={p1}"),
+        ])
+        .unwrap();
+        assert_eq!(export_opts.package_ids, vec![p1.clone()]);
+        execute_export_code(&proj, Path::new(&out_str), &export_opts).unwrap();
+
+        let (_p2, src_str, sync_opts, apply) = parse_sync_code_args(&args).unwrap();
+        assert!(!apply);
+        assert_eq!(sync_opts.package_ids, vec![p1.clone(), "pkg-extra".to_string()]);
+        let report_json = execute_sync_code(&proj, Path::new(&src_str), &sync_opts, false).unwrap();
+        let report: Value = serde_json::from_str(&report_json).unwrap();
+        assert_eq!(report["in_sync"], true);
+        assert_eq!(report["missing_in_code"].as_array().unwrap().len(), 0);
     }
 }

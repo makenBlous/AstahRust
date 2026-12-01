@@ -30,6 +30,9 @@ pub struct ProjectDocument {
     pub schema_version: u32,
     pub id: String,
     pub name: String,
+    /// 中文逻辑命名（默认展示层优先使用，关键词保留英文）。
+    #[serde(default)]
+    pub logical_name: Option<String>,
     #[serde(default)]
     pub description: String,
     /// 单调递增 ID 计数器，永不因删除回退。
@@ -75,6 +78,7 @@ impl ProjectDocument {
             schema_version: SCHEMA_VERSION,
             id: id.into(),
             name: name.into(),
+            logical_name: None,
             description: description.into(),
             next_seq: 1,
             source_documents: BTreeMap::new(),
@@ -96,6 +100,9 @@ impl ProjectDocument {
 pub struct PackageNode {
     pub id: String,
     pub name: String,
+    /// 中文逻辑命名（默认展示层优先使用，关键词保留英文）。
+    #[serde(default)]
+    pub logical_name: Option<String>,
     #[serde(default)]
     pub parent_id: Option<String>,
 }
@@ -373,6 +380,9 @@ pub enum Visibility {
 pub struct AttributeDef {
     pub visibility: Visibility,
     pub name: String,
+    /// 中文逻辑命名（默认展示层优先使用，关键词保留英文）。
+    #[serde(default)]
+    pub logical_name: Option<String>,
     pub data_type: String,
     #[serde(default)]
     pub multiplicity: Option<String>,
@@ -392,6 +402,9 @@ pub struct ParameterDef {
 pub struct OperationDef {
     pub visibility: Visibility,
     pub name: String,
+    /// 中文逻辑命名（默认展示层优先使用，关键词保留英文）。
+    #[serde(default)]
+    pub logical_name: Option<String>,
     #[serde(default)]
     pub params: Vec<ParameterDef>,
     pub return_type: String,
@@ -552,6 +565,9 @@ pub struct SemanticRelation {
     pub kind: RelationKind,
     #[serde(default)]
     pub name: String,
+    /// 中文逻辑命名（默认展示层优先使用，关键词保留英文）。
+    #[serde(default)]
+    pub logical_name: Option<String>,
     pub source_id: String,
     pub target_id: String,
     #[serde(default)]
@@ -708,6 +724,9 @@ pub struct DiagramDocument {
     pub id: String,
     pub kind: DiagramKind,
     pub name: String,
+    /// 中文逻辑命名（默认展示层优先使用，关键词保留英文）。
+    #[serde(default)]
+    pub logical_name: Option<String>,
     #[serde(default)]
     pub level: DiagramLevel,
     #[serde(default)]
@@ -746,6 +765,7 @@ impl DiagramDocument {
             id: id.into(),
             kind,
             name: name.into(),
+            logical_name: None,
             level,
             owner_package_id: None,
             owner_element_id: None,

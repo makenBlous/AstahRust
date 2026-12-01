@@ -127,11 +127,13 @@ fn validation_rejects_package_cycles_and_diagram_cycles() {
     doc.packages.push(PackageNode {
         id: "pkg-a".into(),
         name: "A".into(),
+        logical_name: None,
         parent_id: Some("pkg-b".into()),
     });
     doc.packages.push(PackageNode {
         id: "pkg-b".into(),
         name: "B".into(),
+        logical_name: None,
         parent_id: Some("pkg-a".into()),
     });
 
@@ -201,6 +203,7 @@ fn parse_member_dsl_handles_attributes_operations_and_errors() {
         ParsedMember::Attribute(AttributeDef {
             visibility: Visibility::Private,
             name: "status".into(),
+            logical_name: None,
             data_type: "OrderStatus".into(),
             multiplicity: Some("1".into()),
             default_value: Some("Pending".into()),
@@ -212,6 +215,7 @@ fn parse_member_dsl_handles_attributes_operations_and_errors() {
         ParsedMember::Attribute(AttributeDef {
             visibility: Visibility::Protected,
             name: "items".into(),
+            logical_name: None,
             data_type: "List<Item>".into(),
             multiplicity: Some("0..*".into()),
             default_value: None,
@@ -223,6 +227,7 @@ fn parse_member_dsl_handles_attributes_operations_and_errors() {
         ParsedMember::Attribute(AttributeDef {
             visibility: Visibility::Package,
             name: "title".into(),
+            logical_name: None,
             data_type: "String".into(),
             multiplicity: None,
             default_value: None,
@@ -234,6 +239,7 @@ fn parse_member_dsl_handles_attributes_operations_and_errors() {
         ParsedMember::Operation(OperationDef {
             visibility: Visibility::Public,
             name: "placeOrder".into(),
+            logical_name: None,
             params: vec![
                 ParameterDef {
                     name: "userId".into(),
@@ -253,6 +259,7 @@ fn parse_member_dsl_handles_attributes_operations_and_errors() {
         ParsedMember::Operation(OperationDef {
             visibility: Visibility::Public,
             name: "reset".into(),
+            logical_name: None,
             params: vec![],
             return_type: "void".into(),
         })
@@ -314,6 +321,7 @@ fn validation_allows_self_loop_relations_and_edges() {
                 id: rid.clone(),
                 kind: *kind,
                 name: format!("self_{idx}"),
+                logical_name: None,
                 source_id: target_el.into(),
                 target_id: target_el.into(),
                 stereotype: None,
@@ -381,6 +389,7 @@ fn er_conceptual_kinds_and_self_loop_validation_rules() {
                 id: rid.into(),
                 kind,
                 name: rid.into(),
+                logical_name: None,
                 source_id: src.into(),
                 target_id: tgt.into(),
                 stereotype: None,
@@ -446,6 +455,7 @@ fn er_conceptual_kinds_and_self_loop_validation_rules() {
             id: "r_bad_sub".into(),
             kind: RelationKind::ErSubtype,
             name: "bad".into(),
+            logical_name: None,
             source_id: "ent1".into(),
             target_id: "ent1".into(),
             stereotype: None,
@@ -461,6 +471,7 @@ fn er_conceptual_kinds_and_self_loop_validation_rules() {
             id: "r_bad_link".into(),
             kind: RelationKind::ErLink,
             name: "bad_link".into(),
+            logical_name: None,
             source_id: "ent1".into(),
             target_id: "ent1".into(),
             stereotype: None,
@@ -480,6 +491,7 @@ fn build_sample_project() -> ProjectDocument {
     doc.packages.push(PackageNode {
         id: "pkg-domain".into(),
         name: "domain".into(),
+        logical_name: None,
         parent_id: None,
     });
     doc.source_documents.insert(
@@ -562,6 +574,7 @@ fn build_sample_project() -> ProjectDocument {
             id: "rel1".into(),
             kind: RelationKind::Composition,
             name: "items".into(),
+            logical_name: None,
             source_id: "el1".into(),
             target_id: "el2".into(),
             stereotype: None,

@@ -49,6 +49,8 @@ pub enum BatchOp {
         id: Option<String>,
         name: String,
         #[serde(default)]
+        logical_name: Option<String>,
+        #[serde(default)]
         parent_id: Option<String>,
     },
     DeletePackage {
@@ -195,6 +197,8 @@ pub enum BatchOp {
         kind: RelationKind,
         #[serde(default)]
         name: String,
+        #[serde(default)]
+        logical_name: Option<String>,
         source_id: String,
         target_id: String,
         #[serde(default)]
@@ -223,6 +227,8 @@ pub enum BatchOp {
         kind: DiagramKind,
         name: String,
         #[serde(default)]
+        logical_name: Option<String>,
+        #[serde(default)]
         level: DiagramLevel,
         #[serde(default)]
         owner_package_id: Option<String>,
@@ -237,6 +243,8 @@ pub enum BatchOp {
         id: String,
         #[serde(default)]
         name: Option<String>,
+        #[serde(default, deserialize_with = "deserialize_some")]
+        logical_name: Option<Option<String>>,
         #[serde(default)]
         level: Option<DiagramLevel>,
         #[serde(default)]
@@ -528,17 +536,22 @@ fn execute_single_op(
             ref_id,
             id,
             name,
+            logical_name,
             parent_id,
         } => {
             let pid = resolve_opt(parent_id, ref_map)?;
             let target_id = resolve_or_alloc_id(doc, id, "pkg", ref_id, ref_map, created_ids)?;
             if let Some(pkg) = doc.packages.iter_mut().find(|p| p.id == target_id) {
                 pkg.name = name;
+                if logical_name.is_some() {
+                    pkg.logical_name = logical_name;
+                }
                 pkg.parent_id = pid;
             } else {
                 doc.packages.push(PackageNode {
                     id: target_id,
                     name,
+                    logical_name,
                     parent_id: pid,
                 });
             }
@@ -886,6 +899,7 @@ fn execute_single_op(
             id,
             kind,
             name,
+            logical_name,
             source_id,
             target_id,
             stereotype,
@@ -897,12 +911,18 @@ fn execute_single_op(
             let rel_id = resolve_or_alloc_id(doc, id, "rel", ref_id, ref_map, created_ids)?;
             let src = resolve_str(&source_id, ref_map)?;
             let tgt = resolve_str(&target_id, ref_map)?;
+            let resolved_logical_name = logical_name.or_else(|| {
+                doc.relations
+                    .get(&rel_id)
+                    .and_then(|existing| existing.logical_name.clone())
+            });
             doc.relations.insert(
                 rel_id.clone(),
                 SemanticRelation {
                     id: rel_id,
                     kind,
                     name,
+                    logical_name: resolved_logical_name,
                     source_id: src,
                     target_id: tgt,
                     stereotype,
@@ -939,6 +959,7 @@ fn execute_single_op(
             id,
             kind,
             name,
+            logical_name,
             level,
             owner_package_id,
             owner_element_id,
@@ -947,6 +968,7 @@ fn execute_single_op(
         } => {
             let diag_id = resolve_or_alloc_id(doc, id, "diag", ref_id, ref_map, created_ids)?;
             let mut diag = DiagramDocument::empty(diag_id.clone(), kind, name, level);
+            diag.logical_name = logical_name;
             diag.owner_package_id = resolve_opt(owner_package_id, ref_map)?;
             diag.owner_element_id = resolve_opt(owner_element_id, ref_map)?;
             diag.parent_diagram_id = resolve_opt(parent_diagram_id, ref_map)?;
@@ -963,6 +985,7 @@ fn execute_single_op(
         BatchOp::UpdateDiagram {
             id,
             name,
+            logical_name,
             level,
             owner_package_id,
             owner_element_id,
@@ -990,6 +1013,9 @@ fn execute_single_op(
             })?;
             if let Some(v) = name {
                 diag.name = v;
+            }
+            if let Some(v) = logical_name {
+                diag.logical_name = v;
             }
             if let Some(v) = level {
                 diag.level = v;

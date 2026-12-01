@@ -59,6 +59,7 @@ fn add_rel(
             id: id.to_string(),
             kind,
             name: name.to_string(),
+            logical_name: None,
             source_id: src.to_string(),
             target_id: tgt.to_string(),
             stereotype: stereotype.map(str::to_string),
@@ -125,11 +126,13 @@ fn build_full_sixteen_project() -> ProjectDocument {
     doc.packages.push(PackageNode {
         id: "pkg_core".into(),
         name: "order-domain".into(),
+        logical_name: None,
         parent_id: None,
     });
     doc.packages.push(PackageNode {
         id: "pkg_infra".into(),
         name: "order-infra".into(),
+        logical_name: None,
         parent_id: Some("pkg_core".into()),
     });
 
@@ -184,6 +187,7 @@ fn build_full_sixteen_project() -> ProjectDocument {
     el_base.attributes.push(AttributeDef {
         visibility: Visibility::Protected,
         name: "id".into(),
+        logical_name: None,
         data_type: "UUID".into(),
         multiplicity: None,
         default_value: None,
@@ -194,6 +198,7 @@ fn build_full_sixteen_project() -> ProjectDocument {
     el_iface.operations.push(OperationDef {
         visibility: Visibility::Public,
         name: "save".into(),
+        logical_name: None,
         params: vec![ParameterDef {
             name: "order".into(),
             data_type: "Order".into(),
@@ -207,6 +212,7 @@ fn build_full_sixteen_project() -> ProjectDocument {
     el_order.attributes.push(AttributeDef {
         visibility: Visibility::Private,
         name: "status".into(),
+        logical_name: None,
         data_type: "OrderStatus".into(),
         multiplicity: None,
         default_value: None,
@@ -214,6 +220,7 @@ fn build_full_sixteen_project() -> ProjectDocument {
     el_order.operations.push(OperationDef {
         visibility: Visibility::Public,
         name: "place".into(),
+        logical_name: None,
         params: Vec::new(),
         return_type: "bool".into(),
     });
@@ -466,6 +473,7 @@ fn build_full_sixteen_project() -> ProjectDocument {
             id: "rel_sm_guard".into(),
             kind: RelationKind::Transition,
             name: "payCallback".into(),
+            logical_name: None,
             source_id: "el_sm_choice".into(),
             target_id: "el_sm_paid".into(),
             stereotype: None,
@@ -759,6 +767,7 @@ fn build_full_sixteen_project() -> ProjectDocument {
             id: "rel_er_link_total".into(),
             kind: RelationKind::ErLink,
             name: "N".into(),
+            logical_name: None,
             source_id: "el_er_rel".into(),
             target_id: "el_er_addr".into(),
             stereotype: Some("total".into()),
@@ -774,6 +783,7 @@ fn build_full_sixteen_project() -> ProjectDocument {
             id: "rel_er_id".into(),
             kind: RelationKind::ErIdentifying,
             name: "places".into(),
+            logical_name: None,
             source_id: "el_er_cust".into(),
             target_id: "el_tbl_order".into(),
             stereotype: None,

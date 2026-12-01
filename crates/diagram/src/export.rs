@@ -10,7 +10,7 @@ use crate::layout::{
     resolve_node_kind, visibility_symbol,
 };
 use astahrust_model::{
-    DiagramDocument, DiagramKind, EdgePresentation, ErCardinality, ErDisplayMode,
+    DiagramDocument, DiagramKind, EdgePresentation, EdgeRouteStyle, ErCardinality, ErDisplayMode,
     NodePresentation, Point2D, ProjectDocument, RelationKind, SemanticElement, SemanticKind,
     SemanticRelation, Visibility,
 };
@@ -102,14 +102,6 @@ pub fn export_svg(doc: &ProjectDocument, diagram_id: &str) -> Result<String, Str
         }
     }
 
-    // Z-order 2: 时序图组合片段（CombinedFragment）
-    for node in &diag.nodes {
-        let el = node.element_id.as_deref().and_then(|id| doc.elements.get(id));
-        if matches!(resolve_node_kind(el, node), Some(SemanticKind::CombinedFragment)) {
-            render_combined_fragment_svg(&mut svg, node, el);
-        }
-    }
-
     // Z-order 3: 普通语义节点
     for node in &diag.nodes {
         let el = node.element_id.as_deref().and_then(|id| doc.elements.get(id));
@@ -134,6 +126,14 @@ pub fn export_svg(doc: &ProjectDocument, diagram_id: &str) -> Result<String, Str
     } else {
         (BTreeMap::new(), BTreeMap::new())
     };
+
+    // Z-order 3.8: 时序图组合片段（CombinedFragment）置于激活条之上（主矩形透明 fill="none"，标签带白底衬防遮挡）
+    for node in &diag.nodes {
+        let el = node.element_id.as_deref().and_then(|id| doc.elements.get(id));
+        if matches!(resolve_node_kind(el, node), Some(SemanticKind::CombinedFragment)) {
+            render_combined_fragment_svg(&mut svg, node, el);
+        }
+    }
 
     // Z-order 4: 关系连线与标签
     let parallel_slots = compute_parallel_edge_slots(diag);
@@ -324,17 +324,29 @@ fn render_combined_fragment_svg(
         node.y + 16.0
     );
     if !guard.trim().is_empty() {
+        let guard_text = format!("[{}]", guard);
+        let guard_bg_w = (estimate_text_width(&guard_text, 6.4) + 10.0).max(28.0);
+        let guard_x = node.x + tag_w + 10.0;
         let _ = writeln!(
             svg,
-            r##"    <text x="{:.1}" y="{:.1}" font-size="11" fill="#334155">[{}]</text>"##,
-            node.x + tag_w + 10.0,
+            r##"    <rect x="{:.1}" y="{:.1}" width="{:.1}" height="16.0" rx="3" fill="#FFFFFF" fill-opacity="0.94"/>"##,
+            guard_x - 4.0,
+            node.y + 4.0,
+            guard_bg_w
+        );
+        let _ = writeln!(
+            svg,
+            r##"    <text x="{:.1}" y="{:.1}" font-size="11" fill="#334155">{}</text>"##,
+            guard_x,
             node.y + 16.0,
-            escape_xml(guard)
+            escape_xml(&guard_text)
         );
     }
     if let Some(else_cond) = &node.custom_else {
         if !else_cond.trim().is_empty() {
             let mid_y = node.y + node.h * 0.52;
+            let else_text = format!("[{}]", else_cond);
+            let else_bg_w = (estimate_text_width(&else_text, 6.4) + 10.0).max(28.0);
             let _ = writeln!(
                 svg,
                 r##"    <line x1="{:.1}" y1="{mid_y:.1}" x2="{:.1}" y2="{mid_y:.1}" stroke="#64748B" stroke-width="1.2" stroke-dasharray="5,4"/>"##,
@@ -343,10 +355,17 @@ fn render_combined_fragment_svg(
             );
             let _ = writeln!(
                 svg,
-                r##"    <text x="{:.1}" y="{:.1}" font-size="11" fill="#334155">[{}]</text>"##,
+                r##"    <rect x="{:.1}" y="{:.1}" width="{:.1}" height="16.0" rx="3" fill="#FFFFFF" fill-opacity="0.94"/>"##,
+                node.x + 6.0,
+                mid_y + 3.0,
+                else_bg_w
+            );
+            let _ = writeln!(
+                svg,
+                r##"    <text x="{:.1}" y="{:.1}" font-size="11" fill="#334155">{}</text>"##,
                 node.x + 10.0,
                 mid_y + 15.0,
-                escape_xml(else_cond)
+                escape_xml(&else_text)
             );
         }
     }
@@ -512,29 +531,33 @@ fn render_node_svg(
                 r##"    <rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="18" fill="#ECFDF5" stroke="#059669" stroke-width="1.6"/>"##,
                 node.x, node.y, node.w, node.h
             );
-            if let Some(code) = el.and_then(|e| e.code.as_deref()) {
-                if !code.trim().is_empty() {
-                    let _ = writeln!(
-                        svg,
-                        r##"    <line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="#059669" stroke-width="1"/>"##,
-                        node.x + 8.0,
-                        node.y + 22.0,
-                        node.x + node.w - 8.0,
-                        node.y + 22.0
-                    );
-                    let _ = writeln!(
-                        svg,
-                        r##"    <text x="{cx:.1}" y="{:.1}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#047857">{}</text>"##,
-                        node.y + 15.0,
-                        escape_xml(code)
-                    );
-                }
+            let code_opt = el
+                .and_then(|e| e.code.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(code) = code_opt {
+                let _ = writeln!(
+                    svg,
+                    r##"    <line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="#059669" stroke-width="1"/>"##,
+                    node.x + 8.0,
+                    node.y + 22.0,
+                    node.x + node.w - 8.0,
+                    node.y + 22.0
+                );
+                let _ = writeln!(
+                    svg,
+                    r##"    <text x="{cx:.1}" y="{:.1}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#047857">{}</text>"##,
+                    node.y + 15.0,
+                    escape_xml(code)
+                );
             }
+            let raw_title = node_display_title(el, node);
+            let display_title = strip_code_prefix(raw_title, code_opt);
             let _ = writeln!(
                 svg,
                 r##"    <text x="{cx:.1}" y="{:.1}" text-anchor="middle" font-size="12.5" font-weight="600" fill="#064E3B">{}</text>"##,
                 node.y + node.h / 2.0 + 7.0,
-                escape_xml(node_display_title(el, node))
+                escape_xml(display_title)
             );
         }
         Some(SemanticKind::ExternalEntity) => {
@@ -584,7 +607,11 @@ fn render_node_svg(
                 node.x + code_w,
                 node.y + node.h
             );
-            if let Some(code) = el.and_then(|e| e.code.as_deref()) {
+            let code_opt = el
+                .and_then(|e| e.code.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(code) = code_opt {
                 let _ = writeln!(
                     svg,
                     r##"    <text x="{:.1}" y="{:.1}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#0F766E">{}</text>"##,
@@ -593,12 +620,14 @@ fn render_node_svg(
                     escape_xml(code)
                 );
             }
+            let raw_title = node_display_title(el, node);
+            let display_title = strip_code_prefix(raw_title, code_opt);
             let _ = writeln!(
                 svg,
                 r##"    <text x="{:.1}" y="{:.1}" text-anchor="middle" font-size="12.5" font-weight="600" fill="#134E4A">{}</text>"##,
                 node.x + code_w + (node.w - code_w) / 2.0,
                 node.y + node.h / 2.0 + 4.0,
-                escape_xml(node_display_title(el, node))
+                escape_xml(display_title)
             );
         }
         Some(SemanticKind::Note) => {
@@ -627,15 +656,26 @@ fn render_node_svg(
                 node.x + node.w,
                 node.y + fold
             );
-            let content = el
-                .map(|e| {
-                    if e.description.trim().is_empty() {
-                        node_display_title(el, node)
-                    } else {
-                        e.description.as_str()
-                    }
-                })
-                .unwrap_or_else(|| node_display_title(el, node));
+            let custom_non_empty = node
+                .custom_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let content = if let Some(custom) = custom_non_empty {
+                custom
+            } else if let Some(e) = el {
+                if !e.description.trim().is_empty() {
+                    e.description.as_str()
+                } else if let Some(ln) = e.logical_name.as_deref().filter(|s| !s.trim().is_empty()) {
+                    ln
+                } else if !e.name.trim().is_empty() {
+                    e.name.as_str()
+                } else {
+                    &node.id
+                }
+            } else {
+                &node.id
+            };
             for (idx, line) in content.lines().take(6).enumerate() {
                 let _ = writeln!(
                     svg,
@@ -2023,7 +2063,76 @@ fn is_y_in_activation(
     })
 }
 
-/// 计算每条非时序图非自环边在同对无序节点 `{min_id, max_id}` 中的 `(slot, total)`。
+/// 剥离渲染编号格后正文中重复的 `"{code} "` 前缀。
+fn strip_code_prefix<'a>(title: &'a str, code: Option<&str>) -> &'a str {
+    let Some(c) = code.map(str::trim).filter(|s| !s.is_empty()) else {
+        return title;
+    };
+    let prefix = format!("{c} ");
+    title
+        .strip_prefix(&prefix)
+        .map(str::trim_start)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(title)
+}
+
+/// 剥离时序图消息文本头部手写残留的 `^\d+(?:\.\d+)*[a-z]?:\s*` 前缀，避免出现双重序号。
+fn strip_seq_number_prefix(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let start_digits = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == start_digits {
+        return raw;
+    }
+    while i < bytes.len() && bytes[i] == b'.' {
+        let dot_pos = i;
+        i += 1;
+        let sub_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == sub_start {
+            i = dot_pos;
+            break;
+        }
+    }
+    if i < bytes.len() && bytes[i].is_ascii_lowercase() {
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b':' {
+        i += 1;
+        return raw[i..].trim_start();
+    }
+    raw
+}
+
+/// 查找折线中最长线段 `(start, end)` 与是否近似水平。
+fn longest_polyline_segment(pts: &[Point2D]) -> (Point2D, Point2D, bool) {
+    if pts.len() < 2 {
+        let p = pts.first().copied().unwrap_or(Point2D { x: 0.0, y: 0.0 });
+        return (p, p, true);
+    }
+    let mut best_a = pts[0];
+    let mut best_b = pts[1];
+    let mut best_len = -1.0_f64;
+    for w in pts.windows(2) {
+        let len = ((w[1].x - w[0].x).powi(2) + (w[1].y - w[0].y).powi(2)).sqrt();
+        if len > best_len {
+            best_len = len;
+            best_a = w[0];
+            best_b = w[1];
+        }
+    }
+    let is_horiz = (best_b.x - best_a.x).abs() >= (best_b.y - best_a.y).abs();
+    (best_a, best_b, is_horiz)
+}
+
+/// 计算每条非时序图非自环边的标签槽位 `(slot, total)`：
+/// 1. 同无序节点对 `{min_id, max_id}` 的平行边分组；
+/// 2. 对正交多段 `waypoints` 且共用同一水平/垂直走廊的邻近边合并入同走廊防撞槽位，错开标签位置。
 fn compute_parallel_edge_slots(diag: &DiagramDocument) -> Vec<(usize, usize)> {
     let mut slots = vec![(0, 1); diag.edges.len()];
     if diag.kind == DiagramKind::Sequence {
@@ -2047,6 +2156,54 @@ fn compute_parallel_edge_slots(diag: &DiagramDocument) -> Vec<(usize, usize)> {
             slots[edge_idx] = (slot, total);
         }
     }
+
+    // 对正交多段折线（未构成同无序节点对平行边的）按最长线段中点邻近走廊聚类，避免标签碰撞
+    let mut ortho_mids: Vec<(usize, Point2D, bool)> = Vec::new();
+    for (idx, edge) in diag.edges.iter().enumerate() {
+        if edge.source_node_id == edge.target_node_id
+            || edge.style != EdgeRouteStyle::Orthogonal
+            || edge.waypoints.len() < 3
+            || slots[idx].1 > 1
+        {
+            continue;
+        }
+        let (a, b, is_h) = longest_polyline_segment(&edge.waypoints);
+        ortho_mids.push((
+            idx,
+            Point2D {
+                x: (a.x + b.x) / 2.0,
+                y: (a.y + b.y) / 2.0,
+            },
+            is_h,
+        ));
+    }
+
+    let mut visited = vec![false; ortho_mids.len()];
+    for i in 0..ortho_mids.len() {
+        if visited[i] {
+            continue;
+        }
+        visited[i] = true;
+        let (_, pi, hi) = ortho_mids[i];
+        let mut group = vec![ortho_mids[i].0];
+        for j in (i + 1)..ortho_mids.len() {
+            if visited[j] {
+                continue;
+            }
+            let (_, pj, hj) = ortho_mids[j];
+            if hi == hj && (pi.x - pj.x).abs() < 64.0 && (pi.y - pj.y).abs() < 42.0 {
+                visited[j] = true;
+                group.push(ortho_mids[j].0);
+            }
+        }
+        if group.len() > 1 {
+            let total = group.len();
+            for (slot, edge_idx) in group.into_iter().enumerate() {
+                slots[edge_idx] = (slot, total);
+            }
+        }
+    }
+
     slots
 }
 
@@ -2263,11 +2420,11 @@ fn render_edge_svg(
     let raw_label = compose_edge_label(edge, rel);
     let full_label = if diag.kind == DiagramKind::Sequence && !raw_label.is_empty() {
         if let Some(seq) = seq_numbers.get(edge.id.as_str()) {
-            let prefix = format!("{seq}:");
-            if raw_label.starts_with(&prefix) {
-                raw_label
+            let cleaned = strip_seq_number_prefix(&raw_label);
+            if cleaned.is_empty() {
+                format!("{seq}:")
             } else {
-                format!("{seq}: {raw_label}")
+                format!("{seq}: {cleaned}")
             }
         } else {
             raw_label
@@ -2276,14 +2433,40 @@ fn render_edge_svg(
         raw_label
     };
     if !full_label.is_empty() {
+        const LABEL_TS: [f64; 3] = [0.32, 0.5, 0.68];
         let (label_x, label_y) = if let Some(lp) = custom_label_pt {
             (lp.x, lp.y)
-        } else if total > 1 {
-            // 平行边标签沿路径总长按槽位比例交错分布，确保绝对不重叠
-            let ratio = if total == 2 {
-                if slot == 0 { 0.36 } else { 0.64 }
+        } else if edge.style == EdgeRouteStyle::Orthogonal && points.len() >= 3 {
+            // 正交多段折线取最长线段，并根据平行/同走廊轨道号在 [0.32, 0.5, 0.68] 错开 t
+            let (seg_a, seg_b, is_horiz) = longest_polyline_segment(&points);
+            let t = if total <= 1 {
+                0.5
+            } else if total == 2 {
+                if slot == 0 { 0.32 } else { 0.68 }
             } else {
-                0.24 + 0.52 * (slot as f64 / (total - 1) as f64)
+                LABEL_TS[slot % 3]
+            };
+            let px = seg_a.x + (seg_b.x - seg_a.x) * t;
+            let py = seg_a.y + (seg_b.y - seg_a.y) * t;
+            if total > 1 {
+                if is_horiz {
+                    let y_shift = if slot % 2 == 0 { -7.0 } else { 12.0 };
+                    (px, py + y_shift)
+                } else {
+                    let x_shift = if slot % 2 == 0 { -8.0 } else { 8.0 };
+                    (px + x_shift, py)
+                }
+            } else if is_horiz {
+                (px, py - 6.0)
+            } else {
+                (px, py - 4.0)
+            }
+        } else if total > 1 {
+            // 平行直线边标签沿路径总长按槽位比例 [0.32, 0.5, 0.68] 交错分布，确保绝对不重叠
+            let ratio = if total == 2 {
+                if slot == 0 { 0.32 } else { 0.68 }
+            } else {
+                LABEL_TS[slot % 3]
             };
             let pt = polyline_point_at_ratio(&points, ratio);
             let y_shift = if slot % 2 == 0 { -8.0 } else { 13.0 };
@@ -2566,11 +2749,26 @@ fn compose_edge_label(edge: &EdgePresentation, rel: Option<&SemanticRelation>) -
             }
         }
     }
-    let main_text = if !edge.label.trim().is_empty() {
-        edge.label.trim()
-    } else {
-        rel.map(|r| r.name.trim()).unwrap_or("")
-    };
+    let main_text = rel
+        .and_then(|r| {
+            r.logical_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            let lbl = edge.label.trim();
+            if !lbl.is_empty() {
+                Some(lbl)
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            rel.map(|r| r.name.trim())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("");
     if !main_text.is_empty() {
         parts.push(main_text.to_string());
     }
@@ -2641,12 +2839,21 @@ fn export_mermaid_class(doc: &ProjectDocument, diag: &DiagramDocument) -> String
     for node in &diag.nodes {
         let el = node.element_id.as_deref().and_then(|id| doc.elements.get(id));
         let title = node_display_title(el, node);
-        let cid = mermaid_ident(title);
-        // 避免不同节点重名碰撞
-        let unique_cid = if id_map.values().any(|v| v == &cid) {
-            format!("{cid}_{}", mermaid_ident(&node.id))
+        let ident_src = el
+            .map(|e| e.name.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(title);
+        let cid = mermaid_ident(ident_src);
+        let base_cid = if cid.chars().all(|c| c == '_') {
+            mermaid_ident(&node.id)
         } else {
             cid
+        };
+        // 避免不同节点重名碰撞
+        let unique_cid = if id_map.values().any(|v| v == &base_cid) {
+            format!("{base_cid}_{}", mermaid_ident(&node.id))
+        } else {
+            base_cid
         };
         id_map.insert(node.id.as_str(), unique_cid.clone());
 
@@ -2894,7 +3101,16 @@ fn export_mermaid_er(doc: &ProjectDocument, diag: &DiagramDocument) -> String {
             continue;
         }
         let title = node_display_title(el, node);
-        let eid = mermaid_ident(title);
+        let ident_src = el
+            .map(|e| e.name.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(title);
+        let raw_eid = mermaid_ident(ident_src);
+        let eid = if raw_eid.chars().all(|c| c == '_') {
+            mermaid_ident(&node.id)
+        } else {
+            raw_eid
+        };
         id_map.insert(node.id.as_str(), eid.clone());
 
         let _ = writeln!(out, "    {eid} {{");

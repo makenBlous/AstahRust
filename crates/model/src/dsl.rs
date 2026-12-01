@@ -109,6 +109,7 @@ fn parse_operation(visibility: Visibility, body: &str) -> Result<OperationDef, S
     Ok(OperationDef {
         visibility,
         name: name.to_string(),
+        logical_name: None,
         params,
         return_type,
     })
@@ -152,6 +153,7 @@ fn parse_attribute(visibility: Visibility, body: &str) -> Result<AttributeDef, S
     Ok(AttributeDef {
         visibility,
         name: name_part.to_string(),
+        logical_name: None,
         data_type,
         multiplicity,
         default_value,
