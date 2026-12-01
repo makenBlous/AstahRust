@@ -864,6 +864,15 @@ function CanvasInner({
           .map((n) => n.parent_node_id)
           .filter((pid): pid is string => Boolean(pid))
       );
+      const minSeqLifelineCenterX =
+        activeDiagram.kind === "sequence"
+          ? activeDiagram.nodes.reduce((minCx, node) => {
+              if (node.node_type.toLowerCase() === "lifeline") {
+                return Math.min(minCx, node.x + node.w / 2);
+              }
+              return minCx;
+            }, Infinity)
+          : Infinity;
       const mappedNodes: ModelingFlowNode[] = activeDiagram.nodes.map((np) => {
         const prevNode = prevMap.get(np.id);
         const element = np.element_id
@@ -927,6 +936,12 @@ function CanvasInner({
             destroyedAtOffset: isLifeline
               ? (sequenceLifelineStates.destroyedAtOffsetByNodeId[np.id] ?? null)
               : undefined,
+            fragmentSafeLabelRightPx:
+              isCombinedFragment &&
+              Number.isFinite(minSeqLifelineCenterX) &&
+              minSeqLifelineCenterX > np.x + 100
+                ? Math.max(120, Math.round(minSeqLifelineCenterX - np.x - 14))
+                : null,
             onDrillDown: handleDrillDown,
             onDropRequirement: handleDropRequirement,
             onResizeNode: handleResizeNode,

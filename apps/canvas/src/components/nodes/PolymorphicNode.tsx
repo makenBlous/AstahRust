@@ -52,6 +52,7 @@ export interface PolymorphicNodeData extends Record<string, unknown> {
   isLinkSource: boolean;
   activations?: LifelineActivationSlice[];
   destroyedAtOffset?: number | null;
+  fragmentSafeLabelRightPx?: number | null;
   onDrillDown: (nodeId: string, childDiagrams: DiagramDocument[]) => void;
   onDropRequirement: (elementId: string, reqId: string) => void;
   onResizeNode?: (nodeId: string, w: number, h: number) => void;
@@ -292,6 +293,7 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
     isLinkSource,
     activations,
     destroyedAtOffset,
+    fragmentSafeLabelRightPx,
     onDrillDown,
     onDropRequirement,
     onResizeNode,
@@ -2203,6 +2205,18 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
       );
     }
     if (kind === "combined-fragment") {
+      const formatCond = (raw: string | null | undefined, fallback: string): string => {
+        const trimmed = (raw ?? "").trim();
+        if (!trimmed) return fallback;
+        if (trimmed.startsWith("[") && trimmed.endsWith("]") && trimmed.length >= 2) {
+          return trimmed;
+        }
+        return `[${trimmed}]`;
+      };
+      const safeRight = fragmentSafeLabelRightPx ?? null;
+      const guardMaxW = safeRight !== null ? Math.max(84, safeRight - 52) : undefined;
+      const elseMaxW = safeRight !== null ? Math.max(110, safeRight - 20) : undefined;
+      const dividerRatio = Math.min(0.85, Math.max(0.15, presentation.divider_ratio ?? 0.52));
       return (
         <>
           <div
@@ -2211,22 +2225,31 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
               pointerEvents: "auto",
               alignSelf: "flex-start",
               display: "inline-flex",
-              alignItems: "center",
+              alignItems: "flex-start",
               flexWrap: "nowrap",
-              maxWidth: "calc(100% - 8px)",
+              maxWidth: safeRight !== null ? `${safeRight}px` : "calc(100% - 8px)",
             }}
           >
             <span className="fragment-pentagon">
               {presentation.custom_title?.trim() || element?.name || "alt"}
             </span>
-            <span className="fragment-guard">
-              {presentation.custom_guard ?? "[条件]"}
+            <span
+              className="fragment-guard"
+              style={guardMaxW !== undefined ? { maxWidth: `${guardMaxW}px` } : undefined}
+            >
+              {formatCond(presentation.custom_guard, "[条件]")}
             </span>
           </div>
           {presentation.custom_else && (
-            <div className="fragment-divider" style={{ pointerEvents: "none" }}>
-              <span className="fragment-divider-label">
-                {presentation.custom_else}
+            <div
+              className="fragment-divider"
+              style={{ pointerEvents: "none", top: `${(dividerRatio * 100).toFixed(2)}%` }}
+            >
+              <span
+                className="fragment-divider-label"
+                style={elseMaxW !== undefined ? { maxWidth: `${elseMaxW}px` } : undefined}
+              >
+                {formatCond(presentation.custom_else, "")}
               </span>
             </div>
           )}

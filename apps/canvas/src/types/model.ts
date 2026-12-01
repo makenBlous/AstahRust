@@ -311,6 +311,7 @@ export interface NodePresentation {
   custom_title?: string | null;
   custom_guard?: string | null;
   custom_else?: string | null;
+  divider_ratio?: number | null;
   node_type: string;
   x: number;
   y: number;
