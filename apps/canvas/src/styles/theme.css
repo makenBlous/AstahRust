@@ -3040,3 +3040,50 @@ button.matrix-metric-card:hover { border-color: var(--border-strong); background
   gap: 10px;
   flex-wrap: wrap;
 }
+.code-gov-rev-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.code-gov-rev-card {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-panel-alt);
+}
+.code-gov-rev-num {
+  font-family: var(--font-mono);
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+.code-gov-rev-lbl {
+  font-size: 10.5px;
+  color: var(--text-secondary);
+}
+.inspector-contract-card {
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  padding: 8px 9px;
+  margin-bottom: 8px;
+  background: var(--bg-panel-alt);
+}
+.inspector-contract-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: 3px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+.inspector-contract-meta {
+  font-size: 10px;
+  color: var(--text-secondary);
+  line-height: 1.4;
+}

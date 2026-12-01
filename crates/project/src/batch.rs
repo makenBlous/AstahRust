@@ -52,6 +52,10 @@ pub enum BatchOp {
         logical_name: Option<String>,
         #[serde(default)]
         parent_id: Option<String>,
+        #[serde(default)]
+        language: Option<String>,
+        #[serde(default)]
+        module_root: Option<String>,
     },
     DeletePackage {
         id: String,
@@ -183,6 +187,10 @@ pub enum BatchOp {
         state_behaviors: Option<StateBehaviors>,
         #[serde(default)]
         requirement_ids: Vec<String>,
+        #[serde(default)]
+        source_path: Option<String>,
+        #[serde(default)]
+        mapped_table_id: Option<String>,
         #[serde(default)]
         agent_added: bool,
     },
@@ -538,6 +546,8 @@ fn execute_single_op(
             name,
             logical_name,
             parent_id,
+            language,
+            module_root,
         } => {
             let pid = resolve_opt(parent_id, ref_map)?;
             let target_id = resolve_or_alloc_id(doc, id, "pkg", ref_id, ref_map, created_ids)?;
@@ -547,12 +557,20 @@ fn execute_single_op(
                     pkg.logical_name = logical_name;
                 }
                 pkg.parent_id = pid;
+                if language.is_some() {
+                    pkg.language = language;
+                }
+                if module_root.is_some() {
+                    pkg.module_root = module_root;
+                }
             } else {
                 doc.packages.push(PackageNode {
                     id: target_id,
                     name,
                     logical_name,
                     parent_id: pid,
+                    language,
+                    module_root,
                 });
             }
         }
@@ -833,6 +851,9 @@ fn execute_single_op(
             }
             for el in doc.elements.values_mut() {
                 el.requirement_ids.retain(|rid| rid != &target_id);
+                for op in &mut el.operations {
+                    op.requirement_ids.retain(|rid| rid != &target_id);
+                }
             }
         }
         BatchOp::UpsertElement {
@@ -846,16 +867,23 @@ fn execute_single_op(
             stereotypes,
             description,
             attributes,
-            operations,
+            mut operations,
             columns,
             enum_literals,
             state_behaviors,
             requirement_ids,
+            source_path,
+            mapped_table_id,
             agent_added,
         } => {
             let target_id = resolve_or_alloc_id(doc, id, "el", ref_id, ref_map, created_ids)?;
             let pkg_id = resolve_opt(package_id, ref_map)?;
             let req_ids = resolve_vec(requirement_ids, ref_map)?;
+            let resolved_mapped_table_id = resolve_opt(mapped_table_id, ref_map)?;
+            for op in &mut operations {
+                op.requirement_ids =
+                    resolve_vec(std::mem::take(&mut op.requirement_ids), ref_map)?;
+            }
             let tags = doc
                 .elements
                 .get(&target_id)
@@ -879,6 +907,8 @@ fn execute_single_op(
                     enum_literals,
                     state_behaviors,
                     requirement_ids: req_ids,
+                    source_path,
+                    mapped_table_id: resolved_mapped_table_id,
                     tags,
                     agent_added,
                 },
@@ -891,6 +921,12 @@ fn execute_single_op(
                 return Err(ProjectError::NotFound(format!(
                     "语义元素 `{target_id}` 不存在"
                 )));
+            }
+            for el in doc.elements.values_mut() {
+                if el.mapped_table_id.as_deref() == Some(target_id.as_str()) {
+                    el.mapped_table_id = None;
+                    affected_elements.insert(el.id.clone());
+                }
             }
             affected_elements.insert(target_id);
         }

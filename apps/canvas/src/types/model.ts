@@ -153,6 +153,8 @@ export interface PackageNode {
   name: string;
   logical_name?: string | null;
   parent_id?: string | null;
+  language?: string | null;
+  module_root?: string | null;
 }
 
 export type Visibility = "public" | "private" | "protected" | "package";
@@ -177,6 +179,10 @@ export interface OperationDef {
   logical_name?: string | null;
   params: ParameterDef[];
   return_type: string;
+  endpoint?: string | null;
+  preconditions?: string[];
+  postconditions?: string[];
+  requirement_ids?: string[];
 }
 
 export interface ColumnDef {
@@ -211,6 +217,8 @@ export interface SemanticElement {
   enum_literals: string[];
   state_behaviors?: StateBehaviors | null;
   requirement_ids: string[];
+  source_path?: string | null;
+  mapped_table_id?: string | null;
   tags: Record<string, string>;
   agent_added: boolean;
 }
@@ -501,6 +509,8 @@ export type BatchOp =
       name: string;
       logical_name?: string | null;
       parent_id?: string | null;
+      language?: string | null;
+      module_root?: string | null;
     }
   | { op: "delete_package"; id: string }
   | {
@@ -585,6 +595,8 @@ export type BatchOp =
       enum_literals?: string[];
       state_behaviors?: StateBehaviors | null;
       requirement_ids?: string[];
+      source_path?: string | null;
+      mapped_table_id?: string | null;
       agent_added?: boolean;
     }
   | { op: "delete_element"; id: string }
@@ -806,4 +818,35 @@ export interface JavaSyncResult {
 export interface CodeSyncSessionResponse {
   snapshot: SessionSnapshot;
   result: JavaSyncResult;
+}
+
+/** 逆向阶段自动检出的架构异味与技术债线索 */
+export interface ArchitectureSmell {
+  kind: string;
+  severity: string;
+  target: string;
+  message: string;
+}
+
+/** Java + SQL 四阶逆向工程执行报告 */
+export interface ReverseCodeReport {
+  project_name: string;
+  scanned_java_files: number;
+  scanned_sql_files: number;
+  table_count: number;
+  business_domain_count: number;
+  core_element_count: number;
+  folded_noise_count: number;
+  generated_diagrams: string[];
+  l0_diagram_ids: string[];
+  l1_diagram_ids: string[];
+  l2_diagram_ids: string[];
+  pending_enrichment_count: number;
+  architecture_smells: ArchitectureSmell[];
+}
+
+/** 黑盒代码逆向建模 Tauri 聚合响应 */
+export interface ReverseCodeSessionResponse {
+  snapshot: SessionSnapshot;
+  report: ReverseCodeReport;
 }

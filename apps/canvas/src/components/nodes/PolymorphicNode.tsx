@@ -1971,35 +1971,82 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
     if (kind === "actor") {
       const actorTitle = resolveTitle("参与者");
       const subTitle = resolveSubTitle();
+      const actorSvg = (
+        <svg
+          className="svg-icon"
+          style={{
+            width: diagramKind === "sequence" ? 24 : 36,
+            height: diagramKind === "sequence" ? 30 : 48,
+            color: "var(--text-primary)",
+            flexShrink: 0,
+          }}
+          viewBox="0 0 36 48"
+        >
+          <circle
+            cx="18"
+            cy="9"
+            r="7.5"
+            fill="var(--node-bg)"
+            stroke="currentColor"
+            strokeWidth="1.6"
+          />
+          <path
+            d="M18 16.5V31.5M3 21.75H33M18 31.5L6 46.5M18 31.5L30 46.5"
+            stroke="currentColor"
+            strokeWidth="1.6"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+      );
+      if (diagramKind === "sequence") {
+        return (
+          <div
+            style={{
+              position: "relative",
+              width: "100%",
+              height: "100%",
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              pointerEvents: "none",
+            }}
+          >
+            <div
+              style={{
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "center",
+                gap: 2,
+                padding: "2px 6px",
+                background: "var(--bg-canvas)",
+                flexShrink: 0,
+                pointerEvents: "auto",
+                cursor: "move",
+              }}
+            >
+              {actorSvg}
+              <div
+                style={{
+                  fontSize: 11,
+                  fontWeight: 600,
+                  textAlign: "center",
+                  color: "var(--text-primary)",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                <div>:{actorTitle}</div>
+                {subTitle && <div className="uml-sub-label">{subTitle}</div>}
+              </div>
+            </div>
+            <div className="lifeline-stem" />
+          </div>
+        );
+      }
       return (
         <>
           {/* Astah 黄金比例小人：头直径 1/3 高度，双臂位于 45% 高度、展宽 2/3，双腿从 2/3 高度分叉 */}
-          <svg
-            className="svg-icon"
-            style={{
-              width: 36,
-              height: 48,
-              color: "var(--text-primary)",
-              flexShrink: 0,
-            }}
-            viewBox="0 0 36 48"
-          >
-            <circle
-              cx="18"
-              cy="9"
-              r="7.5"
-              fill="var(--node-bg)"
-              stroke="currentColor"
-              strokeWidth="1.6"
-            />
-            <path
-              d="M18 16.5V31.5M3 21.75H33M18 31.5L6 46.5M18 31.5L30 46.5"
-              stroke="currentColor"
-              strokeWidth="1.6"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-          </svg>
+          {actorSvg}
           <div
             style={{
               fontSize: 11.5,

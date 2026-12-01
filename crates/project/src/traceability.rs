@@ -81,7 +81,12 @@ pub fn compute_traceability(doc: &ProjectDocument) -> TraceabilityReport {
         let mut model_db_elements = Vec::new();
 
         for el in doc.elements.values() {
-            if !el.requirement_ids.contains(&req.id) || is_non_design_annotation(el.kind) {
+            let linked_to_req = el.requirement_ids.contains(&req.id)
+                || el
+                    .operations
+                    .iter()
+                    .any(|op| op.requirement_ids.contains(&req.id));
+            if !linked_to_req || is_non_design_annotation(el.kind) {
                 continue;
             }
             let diagram_ids = element_diagrams
@@ -187,7 +192,14 @@ fn compute_missing_ooad_members(
     let bound_elements: Vec<&SemanticElement> = doc
         .elements
         .values()
-        .filter(|el| el.requirement_ids.contains(&req.id) && is_model_db_element(el.kind))
+        .filter(|el| {
+            (el.requirement_ids.contains(&req.id)
+                || el
+                    .operations
+                    .iter()
+                    .any(|op| op.requirement_ids.contains(&req.id)))
+                && is_model_db_element(el.kind)
+        })
         .collect();
     let object_targets: BTreeMap<&str, &SemanticElement> = req
         .ooad

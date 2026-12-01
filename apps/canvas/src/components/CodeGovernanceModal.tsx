@@ -1,13 +1,18 @@
 /**
- * 代码治理（导出纯净 Java 代码模块 & 代码现状反向成图）双标签模态弹窗。
+ * 代码治理（黑盒代码逆向建模 · 代码偏离审查与同步 · 导出纯净 Java 模块）三页签工作台弹窗。
  *
  * 职责：
- * - Tab 1：从语义模型正向导出零构建配置污染的纯 `.java` 包结构与源码清单；
- * - Tab 2：扫描本地 Java 源码目录，显式揭示 Agent 黑盒新增/缺失/签名漂移，并支持一键同步呈现至架构类图（支持 Ctrl+Z 整批回滚）。
+ * - Tab 1（reverse）：扫描 Java + SQL 源码目录，四阶金字塔自动逆向为 L0➔L1➔L2 灰盒工程并高亮架构异味；
+ * - Tab 2（sync）：扫描本地 Java 源码目录，显式揭示 Agent 黑盒新增/缺失/签名漂移，并支持一键同步呈现至架构类图（支持 Ctrl+Z 整批回滚）；
+ * - Tab 3（export）：从语义模型正向导出零构建配置污染的纯 `.java` 包结构与源码清单。
  */
 
 import { useEffect, useMemo, useState } from "react";
-import { formatRpcError, pickDirectory } from "../api/tauriClient";
+import {
+  formatRpcError,
+  pickDirectory,
+  pickSaveProjectJson,
+} from "../api/tauriClient";
 import type {
   CodeDriftReport,
   CodeSyncSessionResponse,
@@ -15,10 +20,11 @@ import type {
   JavaCodeOptions,
   JavaExportReport,
   ProjectDocument,
+  ReverseCodeSessionResponse,
 } from "../types/model";
 import { Icon } from "./Icon";
 
-export type CodeGovernanceTab = "export" | "sync";
+export type CodeGovernanceTab = "reverse" | "sync" | "export";
 
 export interface CodeGovernanceModalProps {
   open: boolean;
@@ -26,6 +32,13 @@ export interface CodeGovernanceModalProps {
   project: ProjectDocument;
   busy: boolean;
   onClose: () => void;
+  onReverseCodebase: (
+    srcDir: string,
+    sqlDir?: string | null,
+    projectName?: string | null,
+    savePath?: string | null
+  ) => Promise<ReverseCodeSessionResponse>;
+  onOpenDiagram: (diagramId: string) => void;
   onExportCode: (
     outDir: string,
     options: JavaCodeOptions
@@ -91,6 +104,8 @@ export function CodeGovernanceModal({
   project,
   busy,
   onClose,
+  onReverseCodebase,
+  onOpenDiagram,
   onExportCode,
   onInspectDrift,
   onSyncCodeToModel,
@@ -98,11 +113,13 @@ export function CodeGovernanceModal({
 }: CodeGovernanceModalProps) {
   const [activeTab, setActiveTab] = useState<CodeGovernanceTab>(initialTab);
 
-  // Tab 1 状态：导出纯净 Java 代码模块
-  const [outDir, setOutDir] = useState("");
-  const [exportBasePackage, setExportBasePackage] = useState("com.company.domain");
-  const [includeErEntities, setIncludeErEntities] = useState(false);
-  const [exportReport, setExportReport] = useState<JavaExportReport | null>(null);
+  // Tab 1 状态：黑盒代码逆向建模
+  const [revSrcDir, setRevSrcDir] = useState("");
+  const [revSqlDir, setRevSqlDir] = useState("");
+  const [revProjectName, setRevProjectName] = useState("");
+  const [revSavePath, setRevSavePath] = useState("");
+  const [reverseResult, setReverseResult] =
+    useState<ReverseCodeSessionResponse | null>(null);
 
   // Tab 2 状态：代码现状审查与反向同步上图
   const [srcDir, setSrcDir] = useState("");
@@ -111,6 +128,12 @@ export function CodeGovernanceModal({
   const [autoLayout, setAutoLayout] = useState(true);
   const [driftReport, setDriftReport] = useState<CodeDriftReport | null>(null);
   const [lastSyncOpsCount, setLastSyncOpsCount] = useState<number | null>(null);
+
+  // Tab 3 状态：导出纯净 Java 代码模块
+  const [outDir, setOutDir] = useState("");
+  const [exportBasePackage, setExportBasePackage] = useState("com.company.domain");
+  const [includeErEntities, setIncludeErEntities] = useState(false);
+  const [exportReport, setExportReport] = useState<JavaExportReport | null>(null);
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -157,6 +180,74 @@ export function CodeGovernanceModal({
       const msg = formatRpcError(err);
       setError(msg);
       onNotify(`选择源码目录失败: ${msg}`);
+    }
+  };
+
+  const handlePickRevSrcDir = async () => {
+    try {
+      const picked = await pickDirectory("选择 Java 源码根目录");
+      if (picked) {
+        setRevSrcDir(picked);
+        setError(null);
+      }
+    } catch (err) {
+      const msg = formatRpcError(err);
+      setError(msg);
+      onNotify(`选择 Java 源码根目录失败: ${msg}`);
+    }
+  };
+
+  const handlePickRevSqlDir = async () => {
+    try {
+      const picked = await pickDirectory("选择 SQL 迁移目录（可选）");
+      if (picked) {
+        setRevSqlDir(picked);
+        setError(null);
+      }
+    } catch (err) {
+      const msg = formatRpcError(err);
+      setError(msg);
+      onNotify(`选择 SQL 目录失败: ${msg}`);
+    }
+  };
+
+  const handlePickRevSavePath = async () => {
+    try {
+      const defaultName = revProjectName.trim()
+        ? `${revProjectName.trim()}.json`
+        : "reverse-model.json";
+      const picked = await pickSaveProjectJson(defaultName);
+      if (picked) {
+        setRevSavePath(picked);
+        setError(null);
+      }
+    } catch (err) {
+      const msg = formatRpcError(err);
+      setError(msg);
+      onNotify(`选择保存路径失败: ${msg}`);
+    }
+  };
+
+  const handleRunReverse = async () => {
+    const trimmedSrc = revSrcDir.trim();
+    if (!trimmedSrc) {
+      setError("请先选择或填写 Java 源码根目录");
+      return;
+    }
+    setSubmitting(true);
+    setError(null);
+    try {
+      const res = await onReverseCodebase(
+        trimmedSrc,
+        revSqlDir.trim() || null,
+        revProjectName.trim() || null,
+        revSavePath.trim() || null
+      );
+      setReverseResult(res);
+    } catch (err) {
+      setError(formatRpcError(err));
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -249,24 +340,24 @@ export function CodeGovernanceModal({
         <div className="modal-head">
           <div className="code-gov-head-title">
             <Icon name="class" size={15} />
-            <span>代码把控 · 模块导出与反黑盒反向成图</span>
+            <span>代码把控 · 黑盒逆向 · 漂移审查与纯净模块导出</span>
           </div>
           <button className="icon-btn" onClick={onClose} title="关闭 (Esc)">
             <Icon name="close" size={14} />
           </button>
         </div>
 
-        {/* 双标签栏 */}
+        {/* 三页签工作台栏 */}
         <div className="code-gov-tabs">
           <button
             type="button"
-            className={`code-gov-tab${activeTab === "export" ? " active" : ""}`}
+            className={`code-gov-tab${activeTab === "reverse" ? " active" : ""}`}
             onClick={() => {
-              setActiveTab("export");
+              setActiveTab("reverse");
               setError(null);
             }}
           >
-            导出纯净代码模块 (Java)
+            黑盒代码逆向建模
           </button>
           <button
             type="button"
@@ -276,7 +367,17 @@ export function CodeGovernanceModal({
               setError(null);
             }}
           >
-            代码现状审查与反向同步上图
+            代码偏离审查与同步
+          </button>
+          <button
+            type="button"
+            className={`code-gov-tab${activeTab === "export" ? " active" : ""}`}
+            onClick={() => {
+              setActiveTab("export");
+              setError(null);
+            }}
+          >
+            导出纯净 Java 模块
           </button>
         </div>
 
@@ -287,7 +388,208 @@ export function CodeGovernanceModal({
             </div>
           )}
 
-          {activeTab === "export" ? (
+          {activeTab === "reverse" ? (
+            <>
+              <div className="code-gov-section">
+                <div className="code-gov-section-desc">
+                  针对 Spring Boot / MyBatis-Plus Java 源码与 Flyway SQL 迁移脚本执行四阶金字塔逆向建模：自动合并 DDL 演进、折叠 <code>Mapper</code>/胶水噪音、提取 HTTP 端点与前置鉴权契约，并生成零交叉 <code>L0 ➔ L1 ➔ L2</code> 灰盒视图。
+                </div>
+
+                <div className="code-gov-field">
+                  <label className="code-gov-label">Java 源码根目录（必填）</label>
+                  <div className="code-gov-input-row">
+                    <input
+                      className="code-gov-input"
+                      type="text"
+                      value={revSrcDir}
+                      onChange={(e) => setRevSrcDir(e.target.value)}
+                      placeholder="例如 D:\workspace\service-app\src\main\java"
+                    />
+                    <button
+                      type="button"
+                      className="qe-btn"
+                      onClick={() => void handlePickRevSrcDir()}
+                      disabled={isDisabled}
+                    >
+                      选择目录
+                    </button>
+                  </div>
+                </div>
+
+                <div className="code-gov-field">
+                  <label className="code-gov-label">SQL 迁移目录（可选，留空自动探测 db/migration）</label>
+                  <div className="code-gov-input-row">
+                    <input
+                      className="code-gov-input"
+                      type="text"
+                      value={revSqlDir}
+                      onChange={(e) => setRevSqlDir(e.target.value)}
+                      placeholder="例如 D:\workspace\service-app\src\main\resources\db\migration"
+                    />
+                    <button
+                      type="button"
+                      className="qe-btn"
+                      onClick={() => void handlePickRevSqlDir()}
+                      disabled={isDisabled}
+                    >
+                      选择目录
+                    </button>
+                  </div>
+                </div>
+
+                <div className="code-gov-field-grid">
+                  <div className="code-gov-field">
+                    <label className="code-gov-label">逆向项目名称（可选）</label>
+                    <input
+                      className="code-gov-input"
+                      type="text"
+                      value={revProjectName}
+                      onChange={(e) => setRevProjectName(e.target.value)}
+                      placeholder="留空则按源码仓目录名推导"
+                    />
+                  </div>
+                  <div className="code-gov-field">
+                    <label className="code-gov-label">保存项目路径 .json（可选）</label>
+                    <div className="code-gov-input-row">
+                      <input
+                        className="code-gov-input"
+                        type="text"
+                        value={revSavePath}
+                        onChange={(e) => setRevSavePath(e.target.value)}
+                        placeholder="留空则创建未落盘工作台会话"
+                      />
+                      <button
+                        type="button"
+                        className="qe-btn"
+                        onClick={() => void handlePickRevSavePath()}
+                        disabled={isDisabled}
+                      >
+                        浏览
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="code-gov-actions-row">
+                  <button
+                    type="button"
+                    className="req-scaffold-btn"
+                    onClick={() => void handleRunReverse()}
+                    disabled={isDisabled || !revSrcDir.trim()}
+                  >
+                    {submitting
+                      ? "正在逆向分析 Java + SQL..."
+                      : "一键逆向为 L0➔L1➔L2 灰盒模型"}
+                  </button>
+                </div>
+              </div>
+
+              {reverseResult && (
+                <div className="code-gov-section">
+                  <div className="code-gov-alert ok" style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+                    <span>
+                      ✓ 已生成灰盒模型「{reverseResult.report.project_name}」并激活为当前会话
+                    </span>
+                    {(() => {
+                      const targetL0Id =
+                        reverseResult.report.l0_diagram_ids[0] ??
+                        reverseResult.report.generated_diagrams[0] ??
+                        reverseResult.snapshot.project.active_diagram_id ??
+                        null;
+                      return targetL0Id ? (
+                        <button
+                          type="button"
+                          className="req-scaffold-btn"
+                          style={{ height: 26, padding: "0 10px", fontSize: 11 }}
+                          onClick={() => {
+                            onOpenDiagram(targetL0Id);
+                            onClose();
+                          }}
+                        >
+                          打开 L0 全景图
+                        </button>
+                      ) : null;
+                    })()}
+                  </div>
+
+                  <div className="code-gov-rev-grid">
+                    <div className="code-gov-rev-card">
+                      <span className="code-gov-rev-num">{reverseResult.report.scanned_java_files}</span>
+                      <span className="code-gov-rev-lbl">扫描 Java 文件</span>
+                    </div>
+                    <div className="code-gov-rev-card">
+                      <span className="code-gov-rev-num">
+                        {reverseResult.report.scanned_sql_files} / {reverseResult.report.table_count}
+                      </span>
+                      <span className="code-gov-rev-lbl">SQL 脚本 / 物理表</span>
+                    </div>
+                    <div className="code-gov-rev-card">
+                      <span className="code-gov-rev-num">{reverseResult.report.business_domain_count}</span>
+                      <span className="code-gov-rev-lbl">业务子域聚类</span>
+                    </div>
+                    <div className="code-gov-rev-card">
+                      <span className="code-gov-rev-num">
+                        {reverseResult.report.core_element_count} / {reverseResult.report.folded_noise_count}
+                      </span>
+                      <span className="code-gov-rev-lbl">核心元素 / 折叠胶水噪音</span>
+                    </div>
+                    <div className="code-gov-rev-card">
+                      <span className="code-gov-rev-num">
+                        {reverseResult.report.l0_diagram_ids.length} / {reverseResult.report.l1_diagram_ids.length} / {reverseResult.report.l2_diagram_ids.length}
+                      </span>
+                      <span className="code-gov-rev-lbl">
+                        L0 / L1 / L2 图表 (共 {reverseResult.report.generated_diagrams.length})
+                      </span>
+                    </div>
+                    <div className="code-gov-rev-card">
+                      <span className="code-gov-rev-num">{reverseResult.report.pending_enrichment_count}</span>
+                      <span className="code-gov-rev-lbl">待补全语义元素</span>
+                    </div>
+                  </div>
+
+                  <div className="code-gov-drift-group">
+                    <div className="code-gov-drift-group-head">
+                      <span className="code-gov-drift-group-title">检出架构异味与技术债线索</span>
+                      <span
+                        className={`code-gov-badge ${
+                          reverseResult.report.architecture_smells.length > 0
+                            ? "added"
+                            : "mismatch"
+                        }`}
+                      >
+                        {reverseResult.report.architecture_smells.length}
+                      </span>
+                    </div>
+                    {reverseResult.report.architecture_smells.length === 0 ? (
+                      <div className="code-gov-empty-hint">
+                        未检出循环依赖、上帝类、孤立物理表或 Controller 直连 Mapper 等高风险架构异味。
+                      </div>
+                    ) : (
+                      <div className="code-gov-drift-list">
+                        {reverseResult.report.architecture_smells.map((smell, idx) => (
+                          <div
+                            key={`${smell.kind}-${smell.target}-${idx}`}
+                            className={`code-gov-drift-card ${
+                              smell.severity === "error" || smell.severity === "high"
+                                ? "missing"
+                                : "added"
+                            }`}
+                          >
+                            <div className="code-gov-drift-card-top">
+                              <span className="code-gov-cat-tag">{smell.severity.toUpperCase()}</span>
+                              <span className="code-gov-cat-tag">{smell.kind}</span>
+                              <span className="code-gov-target">{smell.target}</span>
+                            </div>
+                            <div className="code-gov-detail">{smell.message}</div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </>
+          ) : activeTab === "export" ? (
             <>
               <div className="code-gov-section">
                 <div className="code-gov-section-desc">

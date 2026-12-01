@@ -20,10 +20,11 @@ use astahrust_model::{
 use astahrust_project::{
     apply_batch, apply_batch_in_memory, apply_three_stage_scaffold, compute_traceability,
     create_project, draft_requirements_from_clauses, export_java_modules, extract_docx,
-    inspect_java_drift, load_project, preview_three_stage_scaffold, rollback_journal,
-    rollback_journal_in_memory, save_project_atomic, slice_plain_text_clauses, sync_java_to_model,
-    validate_rules, BatchOp, CodeDriftReport, JavaCodeOptions, JavaExportReport, JavaSyncResult,
-    ScaffoldPreview, ScaffoldSelection,
+    inspect_java_drift, load_project, preview_three_stage_scaffold,
+    reverse_java_sql_to_new_project, rollback_journal, rollback_journal_in_memory,
+    save_project_atomic, slice_plain_text_clauses, sync_java_to_model, validate_rules, BatchOp,
+    CodeDriftReport, JavaCodeOptions, JavaExportReport, JavaSyncResult, ReverseCodeOptions,
+    ReverseCodeReport, ScaffoldPreview, ScaffoldSelection,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -87,6 +88,13 @@ pub struct NodeMoveUpdate {
 pub struct CodeSyncSessionResponse {
     pub snapshot: SessionSnapshot,
     pub result: JavaSyncResult,
+}
+
+/// 黑盒 Java + SQL 源码四阶金字塔逆向建模并激活项目会话的聚合响应。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReverseCodeSessionResponse {
+    pub snapshot: SessionSnapshot,
+    pub report: ReverseCodeReport,
 }
 
 /// 内部单个项目会话状态。
@@ -1005,6 +1013,110 @@ impl AppState {
         }
 
         Ok((build_session_snapshot(session, false), result))
+    }
+
+    /// 扫描本地 Java + SQL 源码目录，执行四阶金字塔黑盒逆向建模生成全新 V2 项目并激活为当前会话。
+    ///
+    /// - 若提供了 `save_path`（非空），自动调用 [`save_project_atomic`] 落盘并启用外部变更监听；
+    /// - 若未提供 `save_path`，则以未保存内存会话形式挂载进当前工作台并置 `dirty = true`，用户可随时另存为磁盘工程。
+    pub fn reverse_codebase_to_session(
+        &self,
+        src_dir: &Path,
+        sql_dir: Option<&Path>,
+        project_name: Option<String>,
+        save_path: Option<&Path>,
+    ) -> Result<(SessionSnapshot, ReverseCodeReport), String> {
+        if src_dir.as_os_str().is_empty() {
+            return Err("Java 源码根目录不能为空".to_string());
+        }
+        let cleaned_sql_dir = sql_dir.filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf);
+        let cleaned_name = project_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let cleaned_save_path = save_path.filter(|p| !p.as_os_str().is_empty());
+
+        let opts = ReverseCodeOptions {
+            sql_dir: cleaned_sql_dir,
+            base_package: None,
+            project_name: cleaned_name,
+            max_nodes_per_diagram: None,
+        };
+        let (doc, report) =
+            reverse_java_sql_to_new_project(src_dir, &opts).map_err(|e| e.to_string())?;
+
+        let mut inner = self.lock_inner()?;
+
+        if let Some(raw_save_path) = cleaned_save_path {
+            let sha256 = save_project_atomic(raw_save_path, &doc).map_err(|e| e.to_string())?;
+            let norm_path = normalize_path(raw_save_path);
+            let watched_meta = read_watched_meta(&norm_path, &sha256);
+
+            if let Some(existing_id) = find_session_by_path(&inner, &norm_path) {
+                if let Some(session) = inner.sessions.get_mut(&existing_id) {
+                    session.project = doc;
+                    session.is_demo = false;
+                    session.dirty = false;
+                    session.last_written_sha256 = sha256;
+                    session.watched_meta = watched_meta;
+                }
+                inner.active_session_id = existing_id.clone();
+                let snapshot = inner
+                    .sessions
+                    .get(&existing_id)
+                    .map(|s| build_session_snapshot(s, false))
+                    .ok_or_else(|| "逆向项目会话激活失败".to_string())?;
+                return Ok((snapshot, report));
+            }
+
+            let sid = allocate_unique_session_id(&mut inner);
+            let order = inner.next_order;
+            inner.next_order += 1;
+            inner.sessions.insert(
+                sid.clone(),
+                ProjectSession {
+                    session_id: sid.clone(),
+                    file_path: Some(norm_path),
+                    is_demo: false,
+                    dirty: false,
+                    project: doc,
+                    last_written_sha256: sha256,
+                    watched_meta,
+                    order,
+                },
+            );
+            inner.active_session_id = sid.clone();
+            let snapshot = inner
+                .sessions
+                .get(&sid)
+                .map(|s| build_session_snapshot(s, false))
+                .ok_or_else(|| "逆向项目会话激活失败".to_string())?;
+            return Ok((snapshot, report));
+        }
+
+        let sha256 = compute_doc_sha256(&doc);
+        let sid = allocate_unique_session_id(&mut inner);
+        let order = inner.next_order;
+        inner.next_order += 1;
+        inner.sessions.insert(
+            sid.clone(),
+            ProjectSession {
+                session_id: sid.clone(),
+                file_path: None,
+                is_demo: false,
+                dirty: true,
+                project: doc,
+                last_written_sha256: sha256,
+                watched_meta: None,
+                order,
+            },
+        );
+        inner.active_session_id = sid.clone();
+        let snapshot = inner
+            .sessions
+            .get(&sid)
+            .map(|s| build_session_snapshot(s, false))
+            .ok_or_else(|| "逆向项目会话激活失败".to_string())?;
+        Ok((snapshot, report))
     }
 
     /// 扫描全部绑定了本地磁盘路径的会话，比对 mtime/len 与 SHA-256 指纹：

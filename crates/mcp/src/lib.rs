@@ -20,9 +20,9 @@ use astahrust_model::{
 };
 use astahrust_project::{
     apply_batch, compute_traceability, create_project, export_java_modules,
-    extract_docx_with_prefix, inspect_java_drift, load_project, rollback_journal,
-    save_project_atomic, sync_java_to_model, validate_rules, BatchOp, JavaCodeOptions,
-    ProjectError,
+    extract_docx_with_prefix, inspect_java_drift, load_project, reverse_java_sql_into_project,
+    reverse_java_sql_to_new_project, rollback_journal, save_project_atomic, sync_java_to_model,
+    validate_rules, BatchOp, JavaCodeOptions, ProjectError, ReverseCodeOptions,
 };
 use serde_json::{json, Value};
 
@@ -522,6 +522,8 @@ fn query_project_doc(
             serde_json::to_value(report).map_err(|e| e.to_string())
         }
         "architecture_overview" => Ok(build_architecture_overview(doc)),
+        "context_pack" => build_context_pack(doc, requirement_id, element_id, query, limit),
+        "enrichment_todo" => Ok(build_enrichment_todo(doc, query, offset, limit)),
         other => Err(format!("不支持的查询 scope `{other}`")),
     }
 }
@@ -647,9 +649,9 @@ fn handle_sync_code(args: &Value) -> Result<Value, String> {
     let path = path_arg(args)?;
     let src_dir = required_path_arg(args, "src_dir")?;
     let mode = optional_string_arg(args, "mode")?.unwrap_or_else(|| "check".to_string());
-    if mode != "check" && mode != "apply" {
+    if !matches!(mode.as_str(), "check" | "apply" | "reverse") {
         return Err(format!(
-            "不支持的同步模式 `{mode}`（仅支持 `check` 或 `apply`）"
+            "不支持的同步模式 `{mode}`（仅支持 `check`、`apply` 或 `reverse`）"
         ));
     }
     validate_java_lang(optional_string_arg(args, "lang")?.as_deref())?;
@@ -657,6 +659,53 @@ fn handle_sync_code(args: &Value) -> Result<Value, String> {
     let target_diagram_id = optional_nonempty_string_arg(args, "target_diagram_id")?;
     let include_er_entities = optional_bool_arg(args, "include_er_entities")?.unwrap_or(false);
     let auto_layout = optional_bool_arg(args, "auto_layout")?.unwrap_or(true);
+    let sql_dir = optional_nonempty_string_arg(args, "sql_dir")?.map(PathBuf::from);
+    let project_name = optional_nonempty_string_arg(args, "project_name")?;
+    let max_nodes_per_diagram = optional_usize_arg(args, "max_nodes_per_diagram")?;
+
+    if mode == "reverse" {
+        let rev_opts = ReverseCodeOptions {
+            sql_dir,
+            base_package,
+            project_name,
+            max_nodes_per_diagram,
+        };
+        let (doc, report) = if path.exists() {
+            let mut doc = load_project(&path).map_err(project_err)?;
+            let report = reverse_java_sql_into_project(&mut doc, &src_dir, &rev_opts)
+                .map_err(project_err)?;
+            (doc, report)
+        } else {
+            reverse_java_sql_to_new_project(&src_dir, &rev_opts).map_err(project_err)?
+        };
+        let sha256 = save_project_atomic(&path, &doc).map_err(project_err)?;
+        let issues = validate_rules(&doc);
+        let error_count = issues
+            .iter()
+            .filter(|i| i.severity == ValidationSeverity::Error)
+            .count();
+        let warning_count = issues
+            .iter()
+            .filter(|i| i.severity == ValidationSeverity::Warning)
+            .count();
+        let info_count = issues
+            .iter()
+            .filter(|i| i.severity == ValidationSeverity::Info)
+            .count();
+        return Ok(json!({
+            "mode": "reverse",
+            "path": path_text(args),
+            "report": report,
+            "issues_summary": {
+                "issue_count": issues.len(),
+                "error_count": error_count,
+                "warning_count": warning_count,
+                "info_count": info_count,
+            },
+            "issues": issues,
+            "sha256": sha256,
+        }));
+    }
 
     let opts = JavaCodeOptions {
         base_package,
@@ -808,79 +857,7 @@ fn build_architecture_overview(doc: &ProjectDocument) -> Value {
         .diagrams
         .values()
         .filter(|diag| diag.kind == DiagramKind::StateMachine)
-        .map(|diag| {
-            let mut node_to_name: HashMap<&str, String> = HashMap::new();
-            let mut states: Vec<Value> = Vec::new();
-            for node in &diag.nodes {
-                let Some(eid) = node.element_id.as_deref() else {
-                    continue;
-                };
-                let Some(el) = doc.elements.get(eid) else {
-                    continue;
-                };
-                node_to_name.insert(node.id.as_str(), el.name.clone());
-                if matches!(
-                    el.kind,
-                    SemanticKind::State
-                        | SemanticKind::InitialState
-                        | SemanticKind::FinalState
-                        | SemanticKind::ChoiceState
-                ) {
-                    states.push(json!({
-                        "element_id": el.id,
-                        "kind": el.kind,
-                        "name": el.name,
-                        "entry": el.state_behaviors.as_ref().and_then(|sb| sb.entry.clone()),
-                        "do_activity": el.state_behaviors.as_ref().and_then(|sb| sb.do_activity.clone()),
-                        "exit": el.state_behaviors.as_ref().and_then(|sb| sb.exit.clone()),
-                    }));
-                }
-            }
-
-            let transitions: Vec<Value> = diag
-                .edges
-                .iter()
-                .map(|edge| {
-                    let rel = edge
-                        .relation_id
-                        .as_deref()
-                        .and_then(|rid| doc.relations.get(rid));
-                    let source = node_to_name
-                        .get(edge.source_node_id.as_str())
-                        .cloned()
-                        .unwrap_or_else(|| edge.source_node_id.clone());
-                    let target = node_to_name
-                        .get(edge.target_node_id.as_str())
-                        .cloned()
-                        .unwrap_or_else(|| edge.target_node_id.clone());
-                    json!({
-                        "relation_id": edge.relation_id,
-                        "source": source,
-                        "target": target,
-                        "label": if !edge.label.is_empty() {
-                            edge.label.clone()
-                        } else {
-                            rel.map(|r| r.name.clone()).unwrap_or_default()
-                        },
-                        "guard": rel.and_then(|r| r.guard.clone()),
-                        "effect": rel.and_then(|r| r.effect.clone()),
-                    })
-                })
-                .collect();
-
-            json!({
-                "diagram_id": diag.id,
-                "name": diag.name,
-                "owner_element_id": diag.owner_element_id,
-                "owner_element_name": diag
-                    .owner_element_id
-                    .as_deref()
-                    .and_then(|eid| doc.elements.get(eid))
-                    .map(|e| e.name.clone()),
-                "states": states,
-                "transitions": transitions,
-            })
-        })
+        .map(|diag| build_state_machine_summary(doc, diag))
         .collect();
 
     let report = compute_traceability(doc);
@@ -897,6 +874,689 @@ fn build_architecture_overview(doc: &ProjectDocument) -> Value {
         "state_machines": state_machines,
         "metrics": report.metrics,
     })
+}
+
+fn build_state_machine_summary(
+    doc: &ProjectDocument,
+    diag: &astahrust_model::DiagramDocument,
+) -> Value {
+    let mut node_to_name: HashMap<&str, String> = HashMap::new();
+    let mut states: Vec<Value> = Vec::new();
+    for node in &diag.nodes {
+        let Some(eid) = node.element_id.as_deref() else {
+            continue;
+        };
+        let Some(el) = doc.elements.get(eid) else {
+            continue;
+        };
+        node_to_name.insert(node.id.as_str(), el.name.clone());
+        if matches!(
+            el.kind,
+            SemanticKind::State
+                | SemanticKind::InitialState
+                | SemanticKind::FinalState
+                | SemanticKind::ChoiceState
+        ) {
+            states.push(json!({
+                "element_id": el.id,
+                "kind": el.kind,
+                "name": el.name,
+                "entry": el.state_behaviors.as_ref().and_then(|sb| sb.entry.clone()),
+                "do_activity": el.state_behaviors.as_ref().and_then(|sb| sb.do_activity.clone()),
+                "exit": el.state_behaviors.as_ref().and_then(|sb| sb.exit.clone()),
+            }));
+        }
+    }
+
+    let transitions: Vec<Value> = diag
+        .edges
+        .iter()
+        .map(|edge| {
+            let rel = edge
+                .relation_id
+                .as_deref()
+                .and_then(|rid| doc.relations.get(rid));
+            let source = node_to_name
+                .get(edge.source_node_id.as_str())
+                .cloned()
+                .unwrap_or_else(|| edge.source_node_id.clone());
+            let target = node_to_name
+                .get(edge.target_node_id.as_str())
+                .cloned()
+                .unwrap_or_else(|| edge.target_node_id.clone());
+            json!({
+                "relation_id": edge.relation_id,
+                "source": source,
+                "target": target,
+                "label": if !edge.label.is_empty() {
+                    edge.label.clone()
+                } else {
+                    rel.map(|r| r.name.clone()).unwrap_or_default()
+                },
+                "guard": rel.and_then(|r| r.guard.clone()),
+                "effect": rel.and_then(|r| r.effect.clone()),
+            })
+        })
+        .collect();
+
+    json!({
+        "diagram_id": diag.id,
+        "name": diag.name,
+        "owner_element_id": diag.owner_element_id,
+        "owner_element_name": diag
+            .owner_element_id
+            .as_deref()
+            .and_then(|eid| doc.elements.get(eid))
+            .map(|e| e.name.clone()),
+        "states": states,
+        "transitions": transitions,
+    })
+}
+
+/// 构建单任务可执行灰盒开发契约包（按需求 ID/编号、元素 ID 或包/关键词聚合领域契约、物理表、时序与状态机）。
+fn build_context_pack(
+    doc: &ProjectDocument,
+    requirement_id: Option<&str>,
+    element_id: Option<&str>,
+    query: Option<&str>,
+    limit: Option<usize>,
+) -> Result<Value, String> {
+    let pkg_map: HashMap<&str, (&str, Option<&str>)> = doc
+        .packages
+        .iter()
+        .map(|p| (p.id.as_str(), (p.name.as_str(), p.parent_id.as_deref())))
+        .collect();
+    let pkg_by_id: HashMap<&str, &astahrust_model::PackageNode> = doc
+        .packages
+        .iter()
+        .map(|p| (p.id.as_str(), p))
+        .collect();
+
+    let matched_req = if let Some(rid) = requirement_id {
+        let req = doc
+            .requirements
+            .values()
+            .find(|r| r.id == rid || r.code.eq_ignore_ascii_case(rid))
+            .ok_or_else(|| format!("未找到需求 `{rid}`"))?;
+        Some(req)
+    } else {
+        None
+    };
+
+    let mut seed_ids: HashSet<String> = HashSet::new();
+    if let Some(req) = matched_req {
+        for el in doc.elements.values() {
+            let el_linked = el.requirement_ids.iter().any(|r| r == &req.id)
+                || el
+                    .operations
+                    .iter()
+                    .any(|op| op.requirement_ids.iter().any(|r| r == &req.id));
+            if el_linked {
+                seed_ids.insert(el.id.clone());
+            }
+        }
+        for obj in &req.ooad.objects {
+            if let Some(eid) = obj.element_id.as_deref() {
+                if doc.elements.contains_key(eid) {
+                    seed_ids.insert(eid.to_string());
+                }
+            }
+        }
+        for m in req.ooad.behaviors.iter().chain(req.ooad.attributes.iter()) {
+            if let Some(eid) = m.target_element_id.as_deref() {
+                if doc.elements.contains_key(eid) {
+                    seed_ids.insert(eid.to_string());
+                }
+            }
+        }
+        for ac in &req.acceptance_criteria {
+            for eid in &ac.verified_by_element_ids {
+                if doc.elements.contains_key(eid) {
+                    seed_ids.insert(eid.clone());
+                }
+            }
+        }
+    } else {
+        if let Some(eid) = element_id {
+            if !doc.elements.contains_key(eid) {
+                return Err(format!("未找到元素 `{eid}`"));
+            }
+            seed_ids.insert(eid.to_string());
+        }
+        if let Some(q) = query {
+            let q_lower = q.to_ascii_lowercase();
+            let matched_pkg_ids: HashSet<&str> = doc
+                .packages
+                .iter()
+                .filter(|p| {
+                    p.name.to_ascii_lowercase().contains(&q_lower)
+                        || p.logical_name
+                            .as_deref()
+                            .map_or(false, |l| l.to_ascii_lowercase().contains(&q_lower))
+                        || resolve_pkg_qualified_path(&pkg_map, &p.id)
+                            .to_ascii_lowercase()
+                            .contains(&q_lower)
+                })
+                .map(|p| p.id.as_str())
+                .collect();
+
+            for el in doc.elements.values() {
+                let hit = el.name.to_ascii_lowercase().contains(&q_lower)
+                    || el
+                        .logical_name
+                        .as_deref()
+                        .map_or(false, |l| l.to_ascii_lowercase().contains(&q_lower))
+                    || el
+                        .source_path
+                        .as_deref()
+                        .map_or(false, |s| s.to_ascii_lowercase().contains(&q_lower))
+                    || el.description.to_ascii_lowercase().contains(&q_lower)
+                    || el
+                        .package_id
+                        .as_deref()
+                        .map_or(false, |pid| matched_pkg_ids.contains(pid))
+                    || el.operations.iter().any(|op| {
+                        op.name.to_ascii_lowercase().contains(&q_lower)
+                            || op
+                                .endpoint
+                                .as_deref()
+                                .map_or(false, |ep| ep.to_ascii_lowercase().contains(&q_lower))
+                    });
+                if hit {
+                    seed_ids.insert(el.id.clone());
+                }
+            }
+        }
+        if element_id.is_none() && query.is_none() {
+            let cap = limit.unwrap_or(40);
+            for el in doc
+                .elements
+                .values()
+                .filter(|e| is_core_architecture_kind(e.kind))
+                .take(cap)
+            {
+                seed_ids.insert(el.id.clone());
+            }
+        }
+    }
+
+    // 扩展一跳上下游调用/依赖关系中的关联元素，形成完整模块契约簇
+    let mut cluster_ids = seed_ids.clone();
+    for rel in doc.relations.values() {
+        if seed_ids.contains(&rel.source_id) && doc.elements.contains_key(&rel.target_id) {
+            cluster_ids.insert(rel.target_id.clone());
+        }
+        if seed_ids.contains(&rel.target_id) && doc.elements.contains_key(&rel.source_id) {
+            cluster_ids.insert(rel.source_id.clone());
+        }
+    }
+
+    // 收集映射物理表 ID
+    let mut table_ids: HashSet<String> = HashSet::new();
+    for eid in &cluster_ids {
+        if let Some(el) = doc.elements.get(eid) {
+            if matches!(el.kind, SemanticKind::Table | SemanticKind::ErEntity) {
+                table_ids.insert(el.id.clone());
+            }
+            if let Some(tid) = el.mapped_table_id.as_deref() {
+                if doc.elements.contains_key(tid) {
+                    table_ids.insert(tid.to_string());
+                }
+            }
+        }
+    }
+
+    // 构造设计元素详情（带包语言/module_root、方法契约、属性、mapped_table_id）
+    let mut elements_json: Vec<Value> = Vec::new();
+    let mut touched_pkg_ids: HashSet<String> = HashSet::new();
+    for el in doc.elements.values() {
+        if !cluster_ids.contains(&el.id) {
+            continue;
+        }
+        let pkg = el
+            .package_id
+            .as_deref()
+            .and_then(|pid| pkg_by_id.get(pid).copied());
+        if let Some(p) = pkg {
+            touched_pkg_ids.insert(p.id.clone());
+        }
+        let package_path = el
+            .package_id
+            .as_deref()
+            .map(|pid| resolve_pkg_qualified_path(&pkg_map, pid));
+        elements_json.push(json!({
+            "id": el.id,
+            "kind": el.kind,
+            "name": el.name,
+            "logical_name": el.logical_name,
+            "package_id": el.package_id,
+            "package_path": package_path,
+            "language": pkg.and_then(|p| p.language.clone()),
+            "module_root": pkg.and_then(|p| p.module_root.clone()),
+            "stereotypes": el.stereotypes,
+            "description": el.description,
+            "source_path": el.source_path,
+            "mapped_table_id": el.mapped_table_id,
+            "requirement_ids": el.requirement_ids,
+            "attributes": el.attributes,
+            "operations": el.operations,
+            "enum_literals": el.enum_literals,
+            "tags": el.tags,
+        }));
+    }
+    if let Some(lim) = limit {
+        elements_json.truncate(lim);
+    }
+
+    // 构造关联物理表与 ER 外键关系
+    let mut mapped_tables: Vec<Value> = Vec::new();
+    for tbl in doc.elements.values() {
+        if !table_ids.contains(&tbl.id) {
+            continue;
+        }
+        if let Some(pid) = tbl.package_id.as_deref() {
+            touched_pkg_ids.insert(pid.to_string());
+        }
+        let pk_cols: Vec<&str> = tbl
+            .columns
+            .iter()
+            .filter(|c| c.pk)
+            .map(|c| c.name.as_str())
+            .collect();
+        let fk_cols: Vec<&str> = tbl
+            .columns
+            .iter()
+            .filter(|c| c.fk)
+            .map(|c| c.name.as_str())
+            .collect();
+        mapped_tables.push(json!({
+            "id": tbl.id,
+            "kind": tbl.kind,
+            "name": tbl.name,
+            "logical_name": tbl.logical_name,
+            "source_path": tbl.source_path,
+            "primary_keys": pk_cols,
+            "foreign_keys": fk_cols,
+            "columns": tbl.columns,
+        }));
+    }
+
+    let er_relations: Vec<Value> = doc
+        .relations
+        .values()
+        .filter(|rel| {
+            matches!(
+                rel.kind,
+                RelationKind::ErIdentifying
+                    | RelationKind::ErNonIdentifying
+                    | RelationKind::ErLink
+                    | RelationKind::ErManyToMany
+                    | RelationKind::ErSubtype
+            ) && (table_ids.contains(&rel.source_id) || table_ids.contains(&rel.target_id))
+        })
+        .map(|rel| {
+            json!({
+                "id": rel.id,
+                "kind": rel.kind,
+                "name": rel.name,
+                "source_id": rel.source_id,
+                "source_name": doc.elements.get(&rel.source_id).map(|e| e.name.as_str()).unwrap_or(""),
+                "target_id": rel.target_id,
+                "target_name": doc.elements.get(&rel.target_id).map(|e| e.name.as_str()).unwrap_or(""),
+            })
+        })
+        .collect();
+
+    // 构造上下游关系列表
+    let relations_json: Vec<Value> = doc
+        .relations
+        .values()
+        .filter(|rel| cluster_ids.contains(&rel.source_id) || cluster_ids.contains(&rel.target_id))
+        .map(|rel| {
+            json!({
+                "id": rel.id,
+                "kind": rel.kind,
+                "name": rel.name,
+                "logical_name": rel.logical_name,
+                "source_id": rel.source_id,
+                "source_name": doc.elements.get(&rel.source_id).map(|e| e.name.as_str()).unwrap_or(""),
+                "target_id": rel.target_id,
+                "target_name": doc.elements.get(&rel.target_id).map(|e| e.name.as_str()).unwrap_or(""),
+                "stereotype": rel.stereotype,
+                "guard": rel.guard,
+                "effect": rel.effect,
+            })
+        })
+        .collect();
+
+    // 构造关联时序调用链（按 y_offset 排序）
+    let mut sequence_chains: Vec<Value> = Vec::new();
+    for diag in doc.diagrams.values() {
+        if diag.kind != DiagramKind::Sequence {
+            continue;
+        }
+        let node_el_map: HashMap<&str, (&str, &str)> = diag
+            .nodes
+            .iter()
+            .filter_map(|n| {
+                let eid = n.element_id.as_deref()?;
+                let el = doc.elements.get(eid)?;
+                Some((n.id.as_str(), (el.id.as_str(), el.name.as_str())))
+            })
+            .collect();
+        let touches_cluster = diag
+            .owner_element_id
+            .as_deref()
+            .map_or(false, |oid| cluster_ids.contains(oid))
+            || node_el_map
+                .values()
+                .any(|(eid, _)| cluster_ids.contains(*eid));
+        if !touches_cluster {
+            continue;
+        }
+        let mut sorted_edges: Vec<&astahrust_model::EdgePresentation> = diag.edges.iter().collect();
+        sorted_edges.sort_by(|a, b| {
+            a.y_offset
+                .unwrap_or(0.0)
+                .partial_cmp(&b.y_offset.unwrap_or(0.0))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let messages: Vec<Value> = sorted_edges
+            .into_iter()
+            .enumerate()
+            .map(|(idx, edge)| {
+                let from = node_el_map.get(edge.source_node_id.as_str()).copied();
+                let to = node_el_map.get(edge.target_node_id.as_str()).copied();
+                json!({
+                    "seq": idx + 1,
+                    "kind": edge.kind,
+                    "label": edge.label,
+                    "from_element_id": from.map(|x| x.0),
+                    "from_name": from.map(|x| x.1).unwrap_or(edge.source_node_id.as_str()),
+                    "to_element_id": to.map(|x| x.0),
+                    "to_name": to.map(|x| x.1).unwrap_or(edge.target_node_id.as_str()),
+                    "y_offset": edge.y_offset,
+                })
+            })
+            .collect();
+        sequence_chains.push(json!({
+            "diagram_id": diag.id,
+            "diagram_name": diag.name,
+            "level": diag.level,
+            "owner_element_id": diag.owner_element_id,
+            "messages": messages,
+        }));
+    }
+
+    // 构造关联状态机的状态与迁移路径
+    let state_machines: Vec<Value> = doc
+        .diagrams
+        .values()
+        .filter(|diag| diag.kind == DiagramKind::StateMachine)
+        .filter(|diag| {
+            diag.owner_element_id
+                .as_deref()
+                .map_or(false, |oid| cluster_ids.contains(oid))
+                || diag.nodes.iter().any(|n| {
+                    n.element_id
+                        .as_deref()
+                        .map_or(false, |eid| cluster_ids.contains(eid))
+                })
+        })
+        .map(|diag| build_state_machine_summary(doc, diag))
+        .collect();
+
+    // 收集关联包元数据
+    let packages: Vec<Value> = doc
+        .packages
+        .iter()
+        .filter(|p| touched_pkg_ids.contains(&p.id))
+        .map(|p| {
+            json!({
+                "id": p.id,
+                "name": p.name,
+                "logical_name": p.logical_name,
+                "qualified_path": resolve_pkg_qualified_path(&pkg_map, &p.id),
+                "language": p.language,
+                "module_root": p.module_root,
+            })
+        })
+        .collect();
+
+    // 收集关联需求（无论通过 requirement_id 还是 element_id/query 命中）
+    let mut linked_req_ids: HashSet<&str> = HashSet::new();
+    if let Some(req) = matched_req {
+        linked_req_ids.insert(req.id.as_str());
+    }
+    for eid in &cluster_ids {
+        if let Some(el) = doc.elements.get(eid) {
+            for rid in &el.requirement_ids {
+                linked_req_ids.insert(rid.as_str());
+            }
+            for op in &el.operations {
+                for rid in &op.requirement_ids {
+                    linked_req_ids.insert(rid.as_str());
+                }
+            }
+        }
+    }
+    let related_requirements: Vec<Value> = doc
+        .requirements
+        .values()
+        .filter(|r| linked_req_ids.contains(r.id.as_str()))
+        .map(requirement_contract_json)
+        .collect();
+
+    Ok(json!({
+        "scope": "context_pack",
+        "requirement": matched_req.map(requirement_contract_json),
+        "related_requirements": related_requirements,
+        "packages": packages,
+        "elements": elements_json,
+        "mapped_tables": mapped_tables,
+        "er_relations": er_relations,
+        "relations": relations_json,
+        "sequence_chains": sequence_chains,
+        "state_machines": state_machines,
+    }))
+}
+
+fn requirement_contract_json(req: &astahrust_model::RequirementSpec) -> Value {
+    json!({
+        "id": req.id,
+        "code": req.code,
+        "category": req.category,
+        "priority": req.priority,
+        "status": req.status,
+        "title": req.title,
+        "description": req.description,
+        "stakeholder": req.stakeholder,
+        "acceptance_criteria": req.acceptance_criteria,
+        "ooad": req.ooad,
+    })
+}
+
+/// 生成待 Agent 灰盒语义富化清单（缺失中文逻辑名/推断元素、未追溯入口点、缺中文逻辑名包）。
+fn build_enrichment_todo(
+    doc: &ProjectDocument,
+    query: Option<&str>,
+    offset: usize,
+    limit: Option<usize>,
+) -> Value {
+    let q_lower = query.map(|s| s.to_ascii_lowercase());
+    let matches_query = |name: &str, logical: Option<&str>, source_path: Option<&str>| -> bool {
+        let Some(ref q) = q_lower else {
+            return true;
+        };
+        name.to_ascii_lowercase().contains(q)
+            || logical.map_or(false, |l| l.to_ascii_lowercase().contains(q))
+            || source_path.map_or(false, |p| p.to_ascii_lowercase().contains(q))
+    };
+
+    let all_inferred: Vec<Value> = doc
+        .elements
+        .values()
+        .filter(|el| !is_pure_annotation_or_pseudo_mcp(el.kind))
+        .filter(|el| {
+            let missing_logical = el
+                .logical_name
+                .as_deref()
+                .map_or(true, |s| s.trim().is_empty());
+            let inferred_tag = el
+                .tags
+                .get("semantic_source")
+                .map(|v| v == "inferred")
+                .unwrap_or(false);
+            missing_logical || inferred_tag
+        })
+        .filter(|el| {
+            matches_query(
+                &el.name,
+                el.logical_name.as_deref(),
+                el.source_path.as_deref(),
+            )
+        })
+        .map(|el| {
+            let endpoints: Vec<Value> = el
+                .operations
+                .iter()
+                .filter_map(|op| {
+                    op.endpoint.as_ref().map(|ep| {
+                        json!({
+                            "operation": op.name,
+                            "endpoint": ep,
+                        })
+                    })
+                })
+                .collect();
+            let doc_hint = el
+                .tags
+                .get("doc_hint")
+                .cloned()
+                .or_else(|| (!el.description.trim().is_empty()).then(|| el.description.clone()));
+            json!({
+                "id": el.id,
+                "kind": el.kind,
+                "name": el.name,
+                "current_logical_name": el.logical_name,
+                "source_path": el.source_path,
+                "endpoints": endpoints,
+                "doc_hint": doc_hint,
+            })
+        })
+        .collect();
+
+    let total_inferred = all_inferred.len();
+    let page_limit = limit.unwrap_or(80);
+    let inferred_elements: Vec<Value> = all_inferred
+        .into_iter()
+        .skip(offset)
+        .take(page_limit)
+        .collect();
+
+    let mut untraced_entrypoints: Vec<Value> = Vec::new();
+    for el in doc.elements.values() {
+        if !matches_query(
+            &el.name,
+            el.logical_name.as_deref(),
+            el.source_path.as_deref(),
+        ) {
+            continue;
+        }
+        let is_controller_or_service = el.kind == SemanticKind::Service
+            || el.name.ends_with("Controller")
+            || el.name.ends_with("Service")
+            || el.stereotypes.iter().any(|s| {
+                let sl = s.to_ascii_lowercase();
+                sl.contains("controller") || sl.contains("service") || sl.contains("rest")
+            });
+
+        let mut pushed_op = false;
+        for op in &el.operations {
+            let has_endpoint = op
+                .endpoint
+                .as_deref()
+                .map_or(false, |s| !s.trim().is_empty());
+            let untraced = op.requirement_ids.is_empty() && el.requirement_ids.is_empty();
+            if untraced
+                && (has_endpoint || (is_controller_or_service && op.visibility == Visibility::Public))
+            {
+                let params: Vec<String> = op
+                    .params
+                    .iter()
+                    .map(|p| format!("{}: {}", p.name, p.data_type))
+                    .collect();
+                untraced_entrypoints.push(json!({
+                    "element_id": el.id,
+                    "element_name": el.name,
+                    "element_kind": el.kind,
+                    "source_path": el.source_path,
+                    "operation_name": op.name,
+                    "endpoint": op.endpoint,
+                    "signature": format!("{}({}): {}", op.name, params.join(", "), op.return_type),
+                }));
+                pushed_op = true;
+            }
+        }
+        if !pushed_op && is_controller_or_service && el.requirement_ids.is_empty() {
+            untraced_entrypoints.push(json!({
+                "element_id": el.id,
+                "element_name": el.name,
+                "element_kind": el.kind,
+                "source_path": el.source_path,
+                "operation_name": Value::Null,
+                "endpoint": Value::Null,
+                "signature": Value::Null,
+            }));
+        }
+    }
+
+    let pkg_map: HashMap<&str, (&str, Option<&str>)> = doc
+        .packages
+        .iter()
+        .map(|p| (p.id.as_str(), (p.name.as_str(), p.parent_id.as_deref())))
+        .collect();
+    let packages: Vec<Value> = doc
+        .packages
+        .iter()
+        .filter(|p| {
+            p.logical_name
+                .as_deref()
+                .map_or(true, |s| s.trim().is_empty())
+        })
+        .filter(|p| matches_query(&p.name, p.logical_name.as_deref(), p.module_root.as_deref()))
+        .map(|p| {
+            json!({
+                "id": p.id,
+                "name": p.name,
+                "qualified_path": resolve_pkg_qualified_path(&pkg_map, &p.id),
+                "language": p.language,
+                "module_root": p.module_root,
+            })
+        })
+        .collect();
+
+    json!({
+        "scope": "enrichment_todo",
+        "total_inferred_elements": total_inferred,
+        "returned_inferred_elements": inferred_elements.len(),
+        "inferred_elements": inferred_elements,
+        "untraced_entrypoints": untraced_entrypoints,
+        "packages": packages,
+    })
+}
+
+fn is_pure_annotation_or_pseudo_mcp(kind: SemanticKind) -> bool {
+    matches!(
+        kind,
+        SemanticKind::Note
+            | SemanticKind::Text
+            | SemanticKind::MindTopic
+            | SemanticKind::InitialNode
+            | SemanticKind::FinalNode
+            | SemanticKind::InitialState
+            | SemanticKind::FinalState
+    )
 }
 
 fn resolve_pkg_qualified_path(
@@ -1167,7 +1827,7 @@ fn tool_specs() -> Vec<Value> {
         ),
         tool(
             "query_project",
-            "按 scope 只读查询 V2 项目工程信息（summary / packages / elements / relations / diagram / sources / glossary / requirements / traceability / architecture_overview）。",
+            "按 scope 只读查询 V2 项目工程信息（summary / packages / elements / relations / diagram / sources / glossary / requirements / traceability / architecture_overview / context_pack / enrichment_todo）。",
             json!({
                 "type": "object",
                 "properties": {
@@ -1184,17 +1844,19 @@ fn tool_specs() -> Vec<Value> {
                             "glossary",
                             "requirements",
                             "traceability",
-                            "architecture_overview"
+                            "architecture_overview",
+                            "context_pack",
+                            "enrichment_todo"
                         ],
                         "description": "查询范围。"
                     },
                     "diagram_id": { "type": "string", "description": "可选图表 ID（scope=diagram 时定位单张图表）。" },
                     "kind": { "type": "string", "description": "可选类型过滤（元素/关系/图表/需求类别或状态）。" },
-                    "element_id": { "type": "string", "description": "可选语义元素 ID 过滤。" },
-                    "requirement_id": { "type": "string", "description": "可选需求 ID 或编号过滤。" },
-                    "query": { "type": "string", "description": "scope=sources 时传 unmapped_summary 可汇总未拆解有效条款区间；或传章节/正文过滤词。" },
-                    "offset": { "type": "integer", "minimum": 0, "description": "scope=sources 时的分页偏移。" },
-                    "limit": { "type": "integer", "minimum": 1, "description": "scope=sources 时的返回数量上限。" }
+                    "element_id": { "type": "string", "description": "可选语义元素 ID 过滤（支持 context_pack）。" },
+                    "requirement_id": { "type": "string", "description": "可选需求 ID 或编号过滤（支持 context_pack）。" },
+                    "query": { "type": "string", "description": "scope=sources 时传 unmapped_summary 汇总未拆解条款；scope=context_pack/enrichment_todo 时传包名或关键词过滤。" },
+                    "offset": { "type": "integer", "minimum": 0, "description": "分页偏移量。" },
+                    "limit": { "type": "integer", "minimum": 1, "description": "返回数量上限（enrichment_todo 默认 80）。" }
                 },
                 "required": ["path", "scope"],
                 "additionalProperties": false
@@ -1337,16 +1999,17 @@ fn tool_specs() -> Vec<Value> {
         ),
         tool(
             "sync_code",
-            "检查 Java 源码与模型结构的双向漂移（mode=check），或将代码新增类型/成员/异常标牌/继承实现关系原子反向同步回模型并投影上类图（mode=apply）。",
+            "检查 Java 源码与模型结构的双向漂移（mode=check），将代码新增类型/成员/继承实现关系原子同步回模型（mode=apply），或从 Java+SQL 代码库黑盒逆向生成/更新分层项目工程模型（mode=reverse）。",
             json!({
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "项目 JSON 文件路径。" },
                     "src_dir": { "type": "string", "description": "待扫描的 Java 源码根目录。" },
+                    "sql_dir": { "type": "string", "description": "可选 SQL DDL 目录（mode=reverse 时协同解析物理表与外键）。" },
                     "mode": {
                         "type": "string",
-                        "enum": ["check", "apply"],
-                        "description": "执行模式：check（只读检查漂移，默认）或 apply（原子写回模型并落盘）。"
+                        "enum": ["check", "apply", "reverse"],
+                        "description": "执行模式：check（只读检查漂移，默认）、apply（增量同步回模型）或 reverse（Java+SQL 全量黑盒逆向建模）。"
                     },
                     "lang": {
                         "type": "string",
@@ -1354,6 +2017,8 @@ fn tool_specs() -> Vec<Value> {
                         "description": "目标代码语言，缺省为 java。"
                     },
                     "base_package": { "type": "string", "description": "可选基础包名前缀（如 com.coldchain.wms）。" },
+                    "project_name": { "type": "string", "description": "可选项目名称（mode=reverse 且目标项目不存在时生效）。" },
+                    "max_nodes_per_diagram": { "type": "integer", "minimum": 1, "description": "可选单图最大节点数阈值（mode=reverse 时用于自动分层拆图）。" },
                     "target_diagram_id": { "type": "string", "description": "可选目标类图 ID，用于投影反向同步的新增节点与关系边。" },
                     "include_er_entities": { "type": "boolean", "description": "是否将 ER 表/实体纳入结构比对，默认 false。" },
                     "auto_layout": { "type": "boolean", "description": "mode=apply 且存在 target_diagram_id 时是否自动执行增量布局，默认 true。" }

@@ -306,7 +306,8 @@ description: Use when the human asks for a 实体关系图 or ER diagram (concep
 }
 ```
 
-## 布局与自检
+## 布局、灰盒映射与静态图面自检
 
-- 新建或修改图后执行 `auto_layout(path, diagram_id, preserve_pinned=true)`；
-- 运行 `validate_project` 与 `query_project(scope="traceability")` 确认所有实体已绑定需求（`DES-ORPHAN-01` = 0）、术语对齐 `GlossaryTerm`（`GLS-DRIFT-01` = 0）、接口实现闭环（`UML-INT-02` = 0）且外键关系完整（`ER-FK-03` = 0）。
+- **代码⇄物理表双向映射**：当使用 `sync_code(mode="reverse")` 从 Java+SQL 仓逆向或进行灰盒开发时，领域实体通过 `SemanticElement.mapped_table_id` 精确关联 `table`/`er_entity`；开发前通过 `query_project(scope="context_pack", requirement_id=...)` 或 `astahrust context-pack` 一次性获取需求 AC、方法契约、`source_path` 与完整物理表列结构，绝不瞎猜黑盒实现；逆向后结合 `query_project(scope="enrichment_todo")` 补齐表与列中文 `logical_name` 并消除 `orphan_table` 等异味；
+- **布局保护**：新建或修改图后执行 `auto_layout(path, diagram_id, preserve_pinned=true)`；
+- **静态图面质量红线**：每次改图后必须运行 `validate_project` 自检全过，确保 **`LAY-OVERLAP-01` / `LAY-PIERCE-02` / `LAY-CROSS-03` / `MOD-DENSITY-01` / `UML-UC-01` / `UML-DEP-01`** 以及 `DES-ORPHAN-01`、`GLS-DRIFT-01`、`UML-INT-02`、`ER-FK-03` 全部归零。

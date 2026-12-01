@@ -20,6 +20,7 @@ import type {
   NodeMoveUpdate,
   ParsedMember,
   ProjectDocument,
+  ReverseCodeSessionResponse,
   ScaffoldPreview,
   ScaffoldSelection,
   SemanticElement,
@@ -80,7 +81,13 @@ function buildPreviewTraceability(doc: ProjectDocument): TraceabilityReport {
   }
   const elementsByReq = new Map<string, SemanticElement[]>();
   for (const el of Object.values(doc.elements ?? {})) {
-    for (const rid of el.requirement_ids ?? []) {
+    const reqSet = new Set<string>(el.requirement_ids ?? []);
+    for (const op of el.operations ?? []) {
+      for (const rid of op.requirement_ids ?? []) {
+        reqSet.add(rid);
+      }
+    }
+    for (const rid of reqSet) {
       const list = elementsByReq.get(rid) ?? [];
       list.push(el);
       elementsByReq.set(rid, list);
@@ -286,10 +293,15 @@ async function initBrowserPreviewStore(): Promise<WorkbenchSnapshot> {
           for (const item of items) {
             if (!item?.project) continue;
             const isDemo = Boolean(item.isDemo ?? !item.filePath);
-            const sid = isDemo
+            const baseSid = isDemo
               ? item.project.id || `demo-${browserPreviewOrder.length + 1}`
               : `example-${item.project.id || browserPreviewOrder.length + 1}`;
-            if (browserPreviewSessions.has(sid)) continue;
+            let sid = baseSid;
+            let suffix = 2;
+            while (browserPreviewSessions.has(sid)) {
+              sid = `${baseSid}-${suffix}`;
+              suffix += 1;
+            }
             browserPreviewSessions.set(sid, {
               session_id: sid,
               file_path: item.filePath ?? null,
@@ -560,6 +572,22 @@ export async function syncSessionCodeToModel(
   });
 }
 
+/** 扫描本地 Java + SQL 源码目录执行四阶金字塔黑盒逆向建模并激活新会话 */
+export async function reverseCodebaseToSession(
+  srcDir: string,
+  sqlDir?: string | null,
+  projectName?: string | null,
+  savePath?: string | null
+): Promise<ReverseCodeSessionResponse> {
+  assertTauriForMutation("黑盒代码逆向建模");
+  return invoke<ReverseCodeSessionResponse>("reverse_codebase_to_session", {
+    srcDir,
+    sqlDir: sqlDir?.trim() ? sqlDir.trim() : null,
+    projectName: projectName?.trim() ? projectName.trim() : null,
+    savePath: savePath?.trim() ? savePath.trim() : null,
+  });
+}
+
 // ============================================================================
 // 系统文件对话框（仅使用 @tauri-apps/plugin-dialog）
 // ============================================================================
@@ -633,6 +661,8 @@ export interface WorkbenchEventHandlers {
   onProjectUpdated: (snapshot: SessionSnapshot) => void;
   onValidationUpdated: (issues: ValidationIssue[]) => void;
   onMenuAction: (actionId: string) => void;
+  onSessionSwitched?: (sessionId: string) => void;
+  onSessionsUpdated?: (sessions: SessionSummary[]) => void;
 }
 
 export async function subscribeWorkbenchEvents(
@@ -651,6 +681,12 @@ export async function subscribeWorkbenchEvents(
     }),
     listen<string>("menu-action", (event) => {
       handlers.onMenuAction(event.payload);
+    }),
+    listen<string>("session-switched", (event) => {
+      handlers.onSessionSwitched?.(event.payload);
+    }),
+    listen<SessionSummary[]>("sessions-updated", (event) => {
+      handlers.onSessionsUpdated?.(event.payload);
     }),
   ]);
 

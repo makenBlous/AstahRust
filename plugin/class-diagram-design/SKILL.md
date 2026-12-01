@@ -67,11 +67,12 @@ description: "Use when the user asks to draw, update, or explain a 类图, inclu
 | **5. 契约耦合（面向抽象）** | `realization` | 具体类/服务实现 `interface` 契约（`source_id` 为实现类，`target_id` 为接口），是执行 DIP 与隔离变化点的首选强结构关系。 |
 | **6. 最强（白盒代码复用）** | `generalization` | 子类继承父类（`source_id` 为子类，`target_id` 为父类）。**严格警惕滥用继承**：仅当满足严格的“is-a”里氏可替换语义时才允许使用，否则一律改用 `composition` 组合委托。 |
 
-## 结构化 `attributes` 与 `operations` 契约
+## 结构化 `attributes`、`operations` 与灰盒契约
 
 - **禁止将属性/方法拼进 `name`**！`name` 只保留类型名（如 `Appointment`），中文领域名可填在 `logical_name`；
 - **`attributes`**：`{ visibility: "public" | "private" | "protected" | "package", name, data_type, multiplicity?, default_value? }`；领域实体字段原则上设为 `private`，通过业务意图方法暴露行为而非暴露裸露 `setter`；
-- **`operations`**：`{ visibility, name, params: [{ name, data_type }], return_type }`；方法命名应体现业务意图（如 `cancelSlot`、`lockInventory`），避免无意义的贫血读写拼装；
+- **`operations`**：`{ visibility, name, params: [{ name, data_type }], return_type, endpoint?, preconditions?, postconditions?, requirement_ids? }`；方法命名应体现业务意图（如 `cancelSlot`、`lockInventory`），并按需标注对外 `endpoint`、前置/后置契约条件与方法级 `requirement_ids`；
+- **包与元素灰盒映射**：`PackageNode` 支持 `language` 与 `module_root` 定位模块根路径；`SemanticElement` 支持 `source_path`（相对源码路径）与 `mapped_table_id`（关联 ER 物理表 ID），实现「代码 ⇄ 类图 ⇄ 物理表」全链路直连；
 - **成员级快速补建**：当需要基于需求 OOAD 缺口或时序图消息反哺补充单个属性或方法时，优先使用 `apply_batch` 的 `provision_ooad_member` 配合 `member_dsl`（如 `+ cancelSlot(reason: String): void`）。
 
 ## 批量事务 JSON 示例
@@ -178,4 +179,7 @@ description: "Use when the user asks to draw, update, or explain a 类图, inclu
 2. **需求追溯必填**：每个核心类型必须绑定 `requirement_ids`（防 `DES-ORPHAN-01`），严禁出现脱离需求的孤儿类。
 3. **跨图复用**：若同一类需出现在时序图（生命线）或挂载状态机子图（`owner_element_id`），复用同一个 `SemanticElement.id`，严禁新建同名类。
 4. **视图选项**：可通过 `NodePresentation.view` 控制 `show_attributes`、`show_operations`、`hide_private` 等渲染细节。
-5. **布局与终验**：新建图表后调用 `auto_layout(path, diagram_id, preserve_pinned=true)`；修改已有图表时默认保留人类 `pinned` 坐标；提交后调用 `validate_project` 与 `query_project(scope="traceability")` 核验 `UML-INT-02`、`DES-ORPHAN-01`、`GLS-DRIFT-01` 与 `missing_ooad_members`。
+5. **黑盒逆向与灰盒契约 SOP**：
+   - 逆向工程：调用 `sync_code(mode="reverse")` 生成类图后，按 `query_project(scope="enrichment_todo")` 补齐 `logical_name`、归纳 As-Is 需求并清理架构异味；
+   - 开发前契约查询：优先调用 `query_project(scope="context_pack", requirement_id=...)` 或 `astahrust context-pack` 读取方法契约、`source_path` 与 `mapped_table_id` 物理表结构，绝不瞎猜黑盒实现。
+6. **布局与静态图面质量红线**：新建图表后调用 `auto_layout(path, diagram_id, preserve_pinned=true)`；修改已有图表时默认保留人类 `pinned` 坐标；每次改图后必须用 `validate_project` 自检全过，确保 `LAY-OVERLAP-01`、`LAY-PIERCE-02`、`LAY-CROSS-03`、`MOD-DENSITY-01`、`UML-UC-01`、`UML-DEP-01` 与 `UML-INT-02`、`DES-ORPHAN-01`、`GLS-DRIFT-01` 全数归零。

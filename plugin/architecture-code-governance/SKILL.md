@@ -90,9 +90,12 @@ description: Use when the human wants to export pure code modules from a validat
 **`sync_code` 精确参数契约**（注意：**无 `package_ids` 参数**，且开启 `additionalProperties: false`，切勿传入未定义字段）：
 - `path`（必填）：项目 JSON 文件路径；
 - `src_dir`（必填）：待扫描的 Java 源码根目录；
-- `mode?`：`"check"`（默认，只读检查漂移）或 `"apply"`（原子写回模型并落盘）；
+- `mode?`：`"check"`（默认，只读检查漂移）、`"apply"`（增量同步回模型并落盘）或 `"reverse"`（Java+SQL 四阶金字塔全量黑盒逆向建模）；
 - `lang?`：仅支持 `"java"`（缺省为 `"java"`）；
 - `base_package?`：可选基础包名前缀（如 `"com.coldchain.wms"`）；
+- `sql_dir?`：`mode="reverse"` 时可选 SQL DDL 迁移目录（协同解析物理表与外键）；
+- `project_name?`：`mode="reverse"` 且目标项目新建时生效的项目名；
+- `max_nodes_per_diagram?`：`mode="reverse"` 时单图最大节点数阈值；
 - `target_diagram_id?`：可选目标类图 ID，用于投影反向同步的新增节点与关系边；
 - `include_er_entities?`：是否将 ER 表/实体纳入结构比对，默认 `false`；
 - `auto_layout?`：`mode="apply"` 且存在 `target_diagram_id` 时是否自动执行增量布局（保护 `pinned`），默认 `true`。
@@ -140,10 +143,25 @@ description: Use when the human wants to export pure code modules from a validat
 }
 ```
 
+## 黑盒代码逆向与灰盒契约 SOP
+
+### 1. 黑盒代码逆向双阶段 SOP
+接手既有黑盒源码仓（Java + SQL）时，严格按两阶段构建并富化灰盒模型：
+1. **阶段 A（结构逆向落图）**：调用 `sync_code(path, src_dir, mode="reverse", sql_dir?)`，自动完成 Flyway SQL 演进合并、Spring/MyBatis 语义解析、`InfraGlue`/`Mapper` 噪音折叠、业务子域聚类及 `L0 ➔ L1 ➔ L2` 金字塔图表生成，并检出 `architecture_smells`；
+2. **阶段 B（语义富化与债务清理）**：调用 `query_project(path, scope="enrichment_todo")` 拉取待补全中文名、待归纳需求及架构异味清单，通过 `apply_batch` 补齐包/类/方法/字段 `logical_name`、归纳 As-Is 现状需求并绑定 `requirement_ids`（以及 `source_path`、`mapped_table_id`、方法 `endpoint`/`preconditions`/`postconditions`），协同消除 `cyclic_domain` / `god_class` / `orphan_table` / `direct_controller_mapper` 等异味。
+
+### 2. 灰盒开发契约查询 SOP（严禁瞎猜黑盒实现）
+在修改任何代码或实现新需求前，**必须先查询灰盒契约包**，禁止直接盲猜黑盒实现或全仓瞎搜：
+- 通过 MCP 调用 `query_project(path, scope="context_pack", requirement_id="<需求ID或编号>")`（或按 `element_id` / `query` 检索）；
+- 或在终端执行 CLI：`astahrust context-pack --path <项目.json> --requirement <REQ_ID>`；
+- 直接基于返回的**需求验收标准（AC）、关联方法签名与 `endpoint`/`preconditions`/`postconditions`、`source_path` 定位及 `mapped_table_id` 对应物理表结构**开展精准编码。
+
 ## 绝对红线
 
 - **严禁生成构建与框架配置**：绝不通过本工具体系输出 `pom.xml`、`build.gradle`、Spring XML/YAML 等项目配置，保持模块输出纯净。
 - **严禁向 `sync_code` 传入未定义参数**：严格遵守 `sync_code` 的 schema 契约（`additionalProperties: false`，绝不传入 `package_ids`）。
 - **严禁跳过 `mode="check"` 盲目同步**：在反向落图前应先执行 `sync_code(mode="check")`，明确呈现漂移全貌后再决定是否 `apply`。
+- **严禁瞎猜黑盒实现**：编码前必须先调 `query_project(scope="context_pack")` 或 `astahrust context-pack` 获取契约、`source_path` 与关联物理表。
+- **静态图面质量红线**：每次改图或同步上图后必须调用 `validate_project` 自检全过，确保 **`LAY-OVERLAP-01`（节点重叠）/ `LAY-PIERCE-02`（连线穿芯）/ `LAY-CROSS-03`（连线交叉）/ `MOD-DENSITY-01`（单图过密）/ `UML-UC-01` / `UML-DEP-01`** 零告警。
 - **严禁抹除 `agent_added` 或丢失 `journal_id`**：必须保留代码反向新增元素的 `agent_added = true` 标识，并在汇报中明示 `journal_id`，确保任何架构偏离都可随时无损回滚。
 - **严禁破坏已锁定版面**：同步后或独立调用 `auto_layout` 必须保持 `preserve_pinned: true`。

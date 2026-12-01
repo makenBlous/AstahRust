@@ -1,23 +1,26 @@
-//! AstahRust V2 精简命令行入口。
+//! AstahRust V2 命令行入口。
 //!
-//! 保留 7 个核心工程子命令：
+//! 核心工程子命令：
 //! - `mcp`：启动换行分隔 JSON-RPC 2.0 stdio MCP 服务；
-//! - `validate`：校验项目引用不变量、10 类静态规则码与 4 级覆盖率指标；
-//! - `layout`：执行分图种确定性自动布局并原子写盘；
+//! - `validate`：校验项目引用不变量、静态规则门禁与 4 级覆盖率指标；
+//! - `layout`：执行分图种确定性自动布局（支持 `--all` 全图重排与 `--force` 强制重排）并原子写盘；
 //! - `export`：导出矢量 SVG 或标准 Mermaid 文本至标准输出；
 //! - `docx`：解析 `.docx` 文档输出结构化章节、Markdown 与条款切片 JSON；
 //! - `export-code`：从项目模型导出纯 Java 源码包目录；
-//! - `sync-code`：检测或反向同步 Java 代码变更回项目模型与类图。
+//! - `sync-code`：检测或反向同步 Java 代码变更回项目模型与类图；
+//! - `reverse-code`：从 Java + SQL 代码库黑盒逆向生成或更新项目工程模型；
+//! - `context-pack`：提取单任务可执行灰盒开发契约包 JSON。
 
 use std::env;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use astahrust_diagram::{auto_layout_diagram, export_mermaid, export_svg};
 use astahrust_model::ValidationSeverity;
 use astahrust_project::{
     compute_traceability, export_java_modules, extract_docx, inspect_java_drift, load_project,
-    save_project_atomic, sync_java_to_model, validate_rules, JavaCodeOptions,
+    reverse_java_sql_into_project, reverse_java_sql_to_new_project, save_project_atomic,
+    sync_java_to_model, validate_rules, JavaCodeOptions, ReverseCodeOptions,
 };
 use serde_json::json;
 
@@ -74,7 +77,7 @@ fn run_cli(args: &[String]) -> ExitCode {
         }
         "layout" => match parse_layout_args(&args[1..]) {
             Ok((path, diagram_id, preserve_pinned)) => {
-                match execute_layout(Path::new(&path), &diagram_id, preserve_pinned) {
+                match execute_layout(Path::new(&path), diagram_id.as_deref(), preserve_pinned) {
                     Ok(output) => {
                         println!("{output}");
                         ExitCode::SUCCESS
@@ -163,6 +166,47 @@ fn run_cli(args: &[String]) -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        "reverse-code" => match parse_reverse_code_args(&args[1..]) {
+            Ok((path, src_dir, opts)) => {
+                match execute_reverse_code(Path::new(&path), Path::new(&src_dir), &opts) {
+                    Ok(output) => {
+                        println!("{output}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        eprintln!("{err}");
+                        ExitCode::from(1)
+                    }
+                }
+            }
+            Err(msg) => {
+                eprintln!("{msg}");
+                ExitCode::from(2)
+            }
+        },
+        "context-pack" => match parse_context_pack_args(&args[1..]) {
+            Ok((path, req, element, query)) => {
+                match execute_context_pack(
+                    Path::new(&path),
+                    req.as_deref(),
+                    element.as_deref(),
+                    query.as_deref(),
+                ) {
+                    Ok(output) => {
+                        println!("{output}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        eprintln!("{err}");
+                        ExitCode::from(1)
+                    }
+                }
+            }
+            Err(msg) => {
+                eprintln!("{msg}");
+                ExitCode::from(2)
+            }
+        },
         other => {
             eprintln!("未知子命令 `{other}`");
             print_usage();
@@ -177,27 +221,49 @@ fn print_usage() {
         用法:\n  \
           astahrust mcp\n  \
           astahrust validate <project.json>\n  \
-          astahrust layout <project.json> <diagram_id> [--no-preserve-pinned]\n  \
+          astahrust layout <project.json> (<diagram_id> | --all) [--force] [--no-preserve-pinned]\n  \
           astahrust export <project.json> <diagram_id> [--format svg|mermaid]\n  \
           astahrust docx <file.docx>\n  \
           astahrust export-code <project.json> --out <dir> [--base-package <pkg>] [--package <ids>] [--include-er]\n  \
-          astahrust sync-code <project.json> --src <dir> [--base-package <pkg>] [--package <ids>] [--target-diagram <id>] [--apply]"
+          astahrust sync-code <project.json> --src <dir> [--base-package <pkg>] [--package <ids>] [--target-diagram <id>] [--apply]\n  \
+          astahrust reverse-code <project.json> --src <java_dir> [--sql <sql_dir>] [--base-package <pkg>] [--name <title>] [--max-nodes <n>]\n  \
+          astahrust context-pack <project.json> [--req <REQ_CODE_OR_ID>] [--element <EL_ID>] [--query <PKG_OR_KW>]"
     );
 }
 
-fn parse_layout_args(rest: &[String]) -> Result<(String, String, bool), String> {
-    if rest.len() < 2 || rest.len() > 3 {
-        return Err("用法: astahrust layout <project.json> <diagram_id> [--no-preserve-pinned]".to_string());
+fn parse_layout_args(rest: &[String]) -> Result<(String, Option<String>, bool), String> {
+    if rest.len() < 2 {
+        return Err(
+            "用法: astahrust layout <project.json> (<diagram_id> | --all) [--force] [--no-preserve-pinned]"
+                .to_string(),
+        );
     }
+    let path = rest[0].clone();
+    let mut diagram_id: Option<String> = None;
+    let mut layout_all = false;
     let mut preserve_pinned = true;
-    if let Some(flag) = rest.get(2) {
-        if flag == "--no-preserve-pinned" {
-            preserve_pinned = false;
-        } else {
-            return Err(format!("未知选项 `{flag}`"));
+
+    for arg in &rest[1..] {
+        match arg.as_str() {
+            "--all" => layout_all = true,
+            "--force" | "--no-preserve-pinned" => preserve_pinned = false,
+            other if other.starts_with('-') => return Err(format!("未知选项 `{other}`")),
+            other => {
+                if diagram_id.is_some() {
+                    return Err(format!("多余的位置参数 `{other}`"));
+                }
+                diagram_id = Some(other.to_string());
+            }
         }
     }
-    Ok((rest[0].clone(), rest[1].clone(), preserve_pinned))
+
+    if layout_all && diagram_id.is_some() {
+        return Err("`--all` 与 `<diagram_id>` 不能同时指定".to_string());
+    }
+    if !layout_all && diagram_id.is_none() {
+        return Err("请指定 `<diagram_id>` 或 `--all`".to_string());
+    }
+    Ok((path, if layout_all { None } else { diagram_id }, preserve_pinned))
 }
 
 fn parse_export_args(rest: &[String]) -> Result<(String, String, String), String> {
@@ -262,20 +328,45 @@ fn execute_validate(path: &Path) -> Result<(String, bool), String> {
 
 fn execute_layout(
     path: &Path,
-    diagram_id: &str,
+    diagram_id: Option<&str>,
     preserve_pinned: bool,
 ) -> Result<String, String> {
     let mut doc = load_project(path).map_err(|e| e.to_string())?;
-    auto_layout_diagram(&mut doc, diagram_id, preserve_pinned)?;
-    let sha256 = save_project_atomic(path, &doc).map_err(|e| e.to_string())?;
-    let node_count = doc.diagrams.get(diagram_id).map_or(0, |d| d.nodes.len());
-    let payload = json!({
-        "diagram_id": diagram_id,
-        "preserve_pinned": preserve_pinned,
-        "node_count": node_count,
-        "sha256": sha256,
-    });
-    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())
+    match diagram_id {
+        Some(did) => {
+            auto_layout_diagram(&mut doc, did, preserve_pinned)?;
+            let sha256 = save_project_atomic(path, &doc).map_err(|e| e.to_string())?;
+            let node_count = doc.diagrams.get(did).map_or(0, |d| d.nodes.len());
+            let payload = json!({
+                "diagram_id": did,
+                "preserve_pinned": preserve_pinned,
+                "node_count": node_count,
+                "sha256": sha256,
+            });
+            serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())
+        }
+        None => {
+            let ids: Vec<String> = doc.diagrams.keys().cloned().collect();
+            let mut results = Vec::with_capacity(ids.len());
+            for did in &ids {
+                auto_layout_diagram(&mut doc, did, preserve_pinned)?;
+                let node_count = doc.diagrams.get(did).map_or(0, |d| d.nodes.len());
+                results.push(json!({
+                    "diagram_id": did,
+                    "node_count": node_count,
+                }));
+            }
+            let sha256 = save_project_atomic(path, &doc).map_err(|e| e.to_string())?;
+            let payload = json!({
+                "all": true,
+                "preserve_pinned": preserve_pinned,
+                "diagram_count": results.len(),
+                "diagrams": results,
+                "sha256": sha256,
+            });
+            serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())
+        }
+    }
 }
 
 fn execute_export(path: &Path, diagram_id: &str, format: &str) -> Result<String, String> {
@@ -507,6 +598,213 @@ fn execute_sync_code(
     serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())
 }
 
+fn parse_reverse_code_args(rest: &[String]) -> Result<(String, String, ReverseCodeOptions), String> {
+    if rest.is_empty() {
+        return Err(
+            "用法: astahrust reverse-code <project.json> --src <java_dir> [--sql <sql_dir>] [--base-package <pkg>] [--name <title>] [--max-nodes <n>]"
+                .to_string(),
+        );
+    }
+    let path = rest[0].clone();
+    let mut src_dir: Option<String> = None;
+    let mut sql_dir: Option<PathBuf> = None;
+    let mut base_package: Option<String> = None;
+    let mut project_name: Option<String> = None;
+    let mut max_nodes_per_diagram: Option<usize> = None;
+    let mut idx = 1;
+
+    while idx < rest.len() {
+        let arg = rest[idx].as_str();
+        if arg == "--src" {
+            let Some(val) = rest.get(idx + 1) else {
+                return Err("`--src` 缺少 Java 源码目录参数".to_string());
+            };
+            src_dir = Some(val.clone());
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--src=") {
+            src_dir = Some(val.to_string());
+            idx += 1;
+        } else if arg == "--sql" {
+            let Some(val) = rest.get(idx + 1) else {
+                return Err("`--sql` 缺少 SQL 目录参数".to_string());
+            };
+            sql_dir = Some(PathBuf::from(val));
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--sql=") {
+            sql_dir = Some(PathBuf::from(val));
+            idx += 1;
+        } else if arg == "--base-package" {
+            let Some(val) = rest.get(idx + 1) else {
+                return Err("`--base-package` 缺少包名参数".to_string());
+            };
+            base_package = Some(val.clone());
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--base-package=") {
+            base_package = Some(val.to_string());
+            idx += 1;
+        } else if arg == "--name" {
+            let Some(val) = rest.get(idx + 1) else {
+                return Err("`--name` 缺少项目名称参数".to_string());
+            };
+            project_name = Some(val.clone());
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--name=") {
+            project_name = Some(val.to_string());
+            idx += 1;
+        } else if arg == "--max-nodes" {
+            let Some(val) = rest.get(idx + 1) else {
+                return Err("`--max-nodes` 缺少正整数参数".to_string());
+            };
+            let n = val
+                .parse::<usize>()
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| format!("`--max-nodes` 必须为正整数，收到 `{val}`"))?;
+            max_nodes_per_diagram = Some(n);
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--max-nodes=") {
+            let n = val
+                .parse::<usize>()
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| format!("`--max-nodes` 必须为正整数，收到 `{val}`"))?;
+            max_nodes_per_diagram = Some(n);
+            idx += 1;
+        } else {
+            return Err(format!("未知选项 `{arg}`"));
+        }
+    }
+
+    let Some(src) = src_dir.filter(|s| !s.trim().is_empty()) else {
+        return Err("缺少必需选项 `--src <java_dir>`".to_string());
+    };
+    let opts = ReverseCodeOptions {
+        sql_dir: sql_dir.filter(|p| !p.as_os_str().is_empty()),
+        base_package: base_package.filter(|s| !s.trim().is_empty()),
+        project_name: project_name.filter(|s| !s.trim().is_empty()),
+        max_nodes_per_diagram,
+    };
+    Ok((path, src, opts))
+}
+
+fn execute_reverse_code(
+    path: &Path,
+    src_dir: &Path,
+    opts: &ReverseCodeOptions,
+) -> Result<String, String> {
+    let (doc, report) = if path.exists() {
+        let mut doc = load_project(path).map_err(|e| e.to_string())?;
+        let report = reverse_java_sql_into_project(&mut doc, src_dir, opts)
+            .map_err(|e| e.to_string())?;
+        (doc, report)
+    } else {
+        reverse_java_sql_to_new_project(src_dir, opts).map_err(|e| e.to_string())?
+    };
+    let sha256 = save_project_atomic(path, &doc).map_err(|e| e.to_string())?;
+    let issues = validate_rules(&doc);
+    let error_count = issues
+        .iter()
+        .filter(|i| i.severity == ValidationSeverity::Error)
+        .count();
+    let warning_count = issues
+        .iter()
+        .filter(|i| i.severity == ValidationSeverity::Warning)
+        .count();
+    let info_count = issues
+        .iter()
+        .filter(|i| i.severity == ValidationSeverity::Info)
+        .count();
+    let payload = json!({
+        "report": report,
+        "issues_summary": {
+            "issue_count": issues.len(),
+            "error_count": error_count,
+            "warning_count": warning_count,
+            "info_count": info_count,
+        },
+        "issues": issues,
+        "sha256": sha256,
+    });
+    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())
+}
+
+fn parse_context_pack_args(
+    rest: &[String],
+) -> Result<(String, Option<String>, Option<String>, Option<String>), String> {
+    if rest.is_empty() {
+        return Err(
+            "用法: astahrust context-pack <project.json> [--req <REQ_CODE_OR_ID>] [--element <EL_ID>] [--query <PKG_OR_KW>]"
+                .to_string(),
+        );
+    }
+    let path = rest[0].clone();
+    let mut req: Option<String> = None;
+    let mut element: Option<String> = None;
+    let mut query: Option<String> = None;
+    let mut idx = 1;
+
+    while idx < rest.len() {
+        let arg = rest[idx].as_str();
+        if arg == "--req" || arg == "--requirement" {
+            let Some(val) = rest.get(idx + 1) else {
+                return Err("`--req` 缺少需求 ID 或编号参数".to_string());
+            };
+            req = Some(val.clone());
+            idx += 2;
+        } else if let Some(val) = arg
+            .strip_prefix("--req=")
+            .or_else(|| arg.strip_prefix("--requirement="))
+        {
+            req = Some(val.to_string());
+            idx += 1;
+        } else if arg == "--element" {
+            let Some(val) = rest.get(idx + 1) else {
+                return Err("`--element` 缺少元素 ID 参数".to_string());
+            };
+            element = Some(val.clone());
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--element=") {
+            element = Some(val.to_string());
+            idx += 1;
+        } else if arg == "--query" {
+            let Some(val) = rest.get(idx + 1) else {
+                return Err("`--query` 缺少关键词参数".to_string());
+            };
+            query = Some(val.clone());
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--query=") {
+            query = Some(val.to_string());
+            idx += 1;
+        } else {
+            return Err(format!("未知选项 `{arg}`"));
+        }
+    }
+
+    Ok((
+        path,
+        req.filter(|s| !s.trim().is_empty()),
+        element.filter(|s| !s.trim().is_empty()),
+        query.filter(|s| !s.trim().is_empty()),
+    ))
+}
+
+fn execute_context_pack(
+    path: &Path,
+    req: Option<&str>,
+    element: Option<&str>,
+    query: Option<&str>,
+) -> Result<String, String> {
+    let args = json!({
+        "path": path.to_string_lossy(),
+        "scope": "context_pack",
+        "requirement_id": req,
+        "element_id": element,
+        "query": query,
+    });
+    let val = astahrust_mcp::call_tool("query_project", &args)?;
+    serde_json::to_string_pretty(&val).map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -519,7 +817,7 @@ mod tests {
         let (p, d, preserve) =
             parse_layout_args(&["a.json".into(), "diag-1".into()]).unwrap();
         assert_eq!(p, "a.json");
-        assert_eq!(d, "diag-1");
+        assert_eq!(d.as_deref(), Some("diag-1"));
         assert!(preserve);
 
         let (_, _, preserve) = parse_layout_args(&[
@@ -529,7 +827,14 @@ mod tests {
         ])
         .unwrap();
         assert!(!preserve);
+
+        let (p_all, d_all, preserve_all) =
+            parse_layout_args(&["a.json".into(), "--all".into(), "--force".into()]).unwrap();
+        assert_eq!(p_all, "a.json");
+        assert!(d_all.is_none());
+        assert!(!preserve_all);
         assert!(parse_layout_args(&["a.json".into()]).is_err());
+        assert!(parse_layout_args(&["a.json".into(), "--all".into(), "diag-1".into()]).is_err());
 
         let (_, _, fmt) = parse_export_args(&["a.json".into(), "diag-1".into()]).unwrap();
         assert_eq!(fmt, "svg");
@@ -580,6 +885,8 @@ mod tests {
                     enum_literals: Vec::new(),
                     state_behaviors: None,
                     requirement_ids: Vec::new(),
+                    source_path: None,
+                    mapped_table_id: None,
                     agent_added: true,
                 },
                 BatchOp::CreateDiagram {
@@ -625,9 +932,24 @@ mod tests {
             .iter()
             .any(|i| i["code"] == "DES-ORPHAN-01"));
 
-        let layout_json = execute_layout(&proj, diag_id, true).unwrap();
+        let layout_json = execute_layout(&proj, Some(diag_id), true).unwrap();
         let layout_val: Value = serde_json::from_str(&layout_json).unwrap();
         assert_eq!(layout_val["node_count"], 1);
+
+        let layout_all_json = execute_layout(&proj, None, false).unwrap();
+        let layout_all_val: Value = serde_json::from_str(&layout_all_json).unwrap();
+        assert_eq!(layout_all_val["all"], true);
+        assert_eq!(layout_all_val["preserve_pinned"], false);
+        assert_eq!(layout_all_val["diagram_count"], 1);
+
+        let ctx_json = execute_context_pack(&proj, None, None, Some("Account")).unwrap();
+        let ctx_val: Value = serde_json::from_str(&ctx_json).unwrap();
+        assert_eq!(ctx_val["scope"], "context_pack");
+        assert!(ctx_val["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["name"] == "Account"));
 
         let svg = execute_export(&proj, diag_id, "svg").unwrap();
         assert!(svg.contains("<svg"));
@@ -704,6 +1026,8 @@ mod tests {
                     name: "domain".into(),
                     logical_name: None,
                     parent_id: None,
+                    language: None,
+                    module_root: None,
                 },
                 BatchOp::UpsertElement {
                     ref_id: Some("$c1".into()),
@@ -721,6 +1045,8 @@ mod tests {
                     enum_literals: Vec::new(),
                     state_behaviors: None,
                     requirement_ids: Vec::new(),
+                    source_path: None,
+                    mapped_table_id: None,
                     agent_added: false,
                 },
                 BatchOp::CreateDiagram {
@@ -821,6 +1147,8 @@ mod tests {
                     name: "domain".into(),
                     logical_name: Some("领域模型".into()),
                     parent_id: None,
+                    language: None,
+                    module_root: None,
                 },
                 BatchOp::UpsertPackage {
                     ref_id: Some("$p2".into()),
@@ -828,6 +1156,8 @@ mod tests {
                     name: "system".into(),
                     logical_name: Some("系统架构".into()),
                     parent_id: None,
+                    language: None,
+                    module_root: None,
                 },
                 BatchOp::UpsertElement {
                     ref_id: Some("$c1".into()),
@@ -845,6 +1175,8 @@ mod tests {
                     enum_literals: Vec::new(),
                     state_behaviors: None,
                     requirement_ids: Vec::new(),
+                    source_path: None,
+                    mapped_table_id: None,
                     agent_added: false,
                 },
                 BatchOp::UpsertElement {
@@ -863,6 +1195,8 @@ mod tests {
                     enum_literals: Vec::new(),
                     state_behaviors: None,
                     requirement_ids: Vec::new(),
+                    source_path: None,
+                    mapped_table_id: None,
                     agent_added: false,
                 },
             ],
@@ -898,5 +1232,76 @@ mod tests {
         let report: Value = serde_json::from_str(&report_json).unwrap();
         assert_eq!(report["in_sync"], true);
         assert_eq!(report["missing_in_code"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn cli_parses_reverse_code_and_context_pack_flags() {
+        let (rp, rsrc, ropts) = parse_reverse_code_args(&[
+            "rev.json".into(),
+            "--src".into(),
+            "src/main/java".into(),
+            "--sql".into(),
+            "sql".into(),
+            "--base-package=com.anban".into(),
+            "--name".into(),
+            "AnbanRev".into(),
+            "--max-nodes".into(),
+            "20".into(),
+        ])
+        .unwrap();
+        assert_eq!(rp, "rev.json");
+        assert_eq!(rsrc, "src/main/java");
+        assert_eq!(ropts.sql_dir, Some(PathBuf::from("sql")));
+        assert_eq!(ropts.base_package.as_deref(), Some("com.anban"));
+        assert_eq!(ropts.project_name.as_deref(), Some("AnbanRev"));
+        assert_eq!(ropts.max_nodes_per_diagram, Some(20));
+        assert!(parse_reverse_code_args(&["rev.json".into()]).is_err());
+        assert!(parse_reverse_code_args(&[
+            "rev.json".into(),
+            "--src".into(),
+            "src".into(),
+            "--max-nodes".into(),
+            "0".into(),
+        ])
+        .is_err());
+
+        let (cp, req, el, q) = parse_context_pack_args(&[
+            "p.json".into(),
+            "--req".into(),
+            "FR-01".into(),
+            "--element=el-1".into(),
+            "--query".into(),
+            "order".into(),
+        ])
+        .unwrap();
+        assert_eq!(cp, "p.json");
+        assert_eq!(req.as_deref(), Some("FR-01"));
+        assert_eq!(el.as_deref(), Some("el-1"));
+        assert_eq!(q.as_deref(), Some("order"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = dir.path().join("src/main/java/com/clirev");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(
+            src_dir.join("DemoService.java"),
+            "package com.clirev;\npublic class DemoService {\n    public void ping() {}\n}\n",
+        )
+        .unwrap();
+        let rev_proj = dir.path().join("cli_rev.json");
+        let rev_opts = ReverseCodeOptions {
+            sql_dir: None,
+            base_package: Some("com.clirev".into()),
+            project_name: Some("CliRevDemo".into()),
+            max_nodes_per_diagram: Some(20),
+        };
+        let rev_out = execute_reverse_code(
+            &rev_proj,
+            &dir.path().join("src/main/java"),
+            &rev_opts,
+        )
+        .unwrap();
+        let rev_val: Value = serde_json::from_str(&rev_out).unwrap();
+        assert!(rev_val["report"].is_object());
+        assert!(rev_proj.exists());
     }
 }

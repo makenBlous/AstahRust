@@ -2,9 +2,10 @@ use std::io::Write;
 
 use astahrust_model::{
     AcceptanceCriterion, ColumnDef, DiagramKind, DiagramLevel, EdgeRouteStyle, JournalActor,
-    OoadExtraction, OoadMemberKind, OoadMemberRef, OoadObjectRef, PosKind, ProjectDocument,
-    RelationEnd, RelationKind, RequirementCategory, RequirementPriority, RequirementStatus,
-    SemanticElement, SemanticKind, SourceFormat, TraceabilityConclusion,
+    OoadExtraction, OoadMemberKind, OoadMemberRef, OoadObjectRef, OperationDef, PosKind,
+    ProjectDocument, RelationEnd, RelationKind, RequirementCategory, RequirementPriority,
+    RequirementStatus, SemanticElement, SemanticKind, SourceFormat, TraceabilityConclusion,
+    Visibility,
 };
 use astahrust_project::{
     apply_batch, apply_batch_in_memory, apply_three_stage_scaffold, compute_traceability,
@@ -164,6 +165,8 @@ fn apply_batch_ref_transaction_is_atomic_and_supports_rollback() {
             enum_literals: vec![],
             state_behaviors: None,
             requirement_ids: vec![],
+            source_path: None,
+            mapped_table_id: None,
             agent_added: true,
         },
         BatchOp::CreateDiagram {
@@ -190,6 +193,8 @@ fn apply_batch_ref_transaction_is_atomic_and_supports_rollback() {
             name: "orders".into(),
             logical_name: None,
             parent_id: None,
+            language: None,
+            module_root: None,
         },
         BatchOp::UpsertElement {
             ref_id: Some("$svc".into()),
@@ -207,6 +212,8 @@ fn apply_batch_ref_transaction_is_atomic_and_supports_rollback() {
             enum_literals: vec![],
             state_behaviors: None,
             requirement_ids: vec![],
+            source_path: None,
+            mapped_table_id: None,
             agent_added: true,
         },
         BatchOp::UpsertElement {
@@ -225,6 +232,8 @@ fn apply_batch_ref_transaction_is_atomic_and_supports_rollback() {
             enum_literals: vec![],
             state_behaviors: None,
             requirement_ids: vec![],
+            source_path: None,
+            mapped_table_id: None,
             agent_added: true,
         },
         BatchOp::CreateDiagram {
@@ -388,6 +397,8 @@ fn traceability_rules_provision_ooad_and_three_stage_scaffold() {
                 enum_literals: vec![],
                 state_behaviors: None,
                 requirement_ids: vec!["$fr1".into()],
+                source_path: None,
+                mapped_table_id: None,
                 agent_added: true,
             },
             BatchOp::UpsertElement {
@@ -406,6 +417,8 @@ fn traceability_rules_provision_ooad_and_three_stage_scaffold() {
                 enum_literals: vec![],
                 state_behaviors: None,
                 requirement_ids: vec![],
+                source_path: None,
+                mapped_table_id: None,
                 agent_added: true,
             },
             BatchOp::UpsertElement {
@@ -424,6 +437,8 @@ fn traceability_rules_provision_ooad_and_three_stage_scaffold() {
                 enum_literals: vec![],
                 state_behaviors: None,
                 requirement_ids: vec![],
+                source_path: None,
+                mapped_table_id: None,
                 agent_added: true,
             },
             BatchOp::UpsertElement {
@@ -442,6 +457,8 @@ fn traceability_rules_provision_ooad_and_three_stage_scaffold() {
                 enum_literals: vec![],
                 state_behaviors: None,
                 requirement_ids: vec!["$fr1".into()],
+                source_path: None,
+                mapped_table_id: None,
                 agent_added: true,
             },
             BatchOp::UpsertElement {
@@ -469,6 +486,8 @@ fn traceability_rules_provision_ooad_and_three_stage_scaffold() {
                 enum_literals: vec![],
                 state_behaviors: None,
                 requirement_ids: vec!["$fr1".into()],
+                source_path: None,
+                mapped_table_id: None,
                 agent_added: true,
             },
         ],
@@ -603,6 +622,8 @@ fn edge_handles_persistence_reconnect_null_clear_and_relation_sync() {
             enum_literals: vec![],
             state_behaviors: None,
             requirement_ids: vec![],
+            source_path: None,
+            mapped_table_id: None,
             agent_added: true,
         },
         BatchOp::UpsertElement {
@@ -621,6 +642,8 @@ fn edge_handles_persistence_reconnect_null_clear_and_relation_sync() {
             enum_literals: vec![],
             state_behaviors: None,
             requirement_ids: vec![],
+            source_path: None,
+            mapped_table_id: None,
             agent_added: true,
         },
         BatchOp::UpsertElement {
@@ -639,6 +662,8 @@ fn edge_handles_persistence_reconnect_null_clear_and_relation_sync() {
             enum_literals: vec![],
             state_behaviors: None,
             requirement_ids: vec![],
+            source_path: None,
+            mapped_table_id: None,
             agent_added: true,
         },
         BatchOp::UpsertRelation {
@@ -859,6 +884,8 @@ fn conceptual_er_traceability_and_scaffold_sequence_bounds() {
                 enum_literals: vec![],
                 state_behaviors: None,
                 requirement_ids: vec!["$r1".into()],
+                source_path: None,
+                mapped_table_id: None,
                 agent_added: true,
             },
             BatchOp::UpsertElement {
@@ -877,6 +904,8 @@ fn conceptual_er_traceability_and_scaffold_sequence_bounds() {
                 enum_literals: vec![],
                 state_behaviors: None,
                 requirement_ids: vec!["$r1".into()],
+                source_path: None,
+                mapped_table_id: None,
                 agent_added: true,
             },
             BatchOp::UpsertElement {
@@ -895,6 +924,8 @@ fn conceptual_er_traceability_and_scaffold_sequence_bounds() {
                 enum_literals: vec![],
                 state_behaviors: None,
                 requirement_ids: vec!["$r1".into()],
+                source_path: None,
+                mapped_table_id: None,
                 agent_added: true,
             },
             BatchOp::UpsertElement {
@@ -913,6 +944,8 @@ fn conceptual_er_traceability_and_scaffold_sequence_bounds() {
                 enum_literals: vec![],
                 state_behaviors: None,
                 requirement_ids: vec!["$r1".into()],
+                source_path: None,
+                mapped_table_id: None,
                 agent_added: true,
             },
             BatchOp::CreateDiagram {
@@ -1040,4 +1073,322 @@ fn import_docx_emmx_and_clause_range_resolution_work_end_to_end() {
     assert_eq!(src.clauses.len(), 2);
     let req = doc.requirements.values().next().unwrap();
     assert_eq!(req.source_clause_ids.len(), 2);
+}
+
+#[test]
+fn batch_contract_fields_ref_resolution_and_cascade_cleanup() {
+    let mut doc = ProjectDocument::new("proj-contract", "ContractBatch", "");
+
+    // 1. 创建包、两个需求、表元素与绑定了 mapped_table_id ($ref) 及方法级 requirement_ids ($ref) 的领域类
+    let res = apply_batch_in_memory(
+        &mut doc,
+        JournalActor::Agent,
+        "create contract elements",
+        vec![
+            BatchOp::UpsertPackage {
+                ref_id: Some("$pkg".into()),
+                id: None,
+                name: "order".into(),
+                logical_name: Some("订单域".into()),
+                parent_id: None,
+                language: Some("rust".into()),
+                module_root: Some("crates/order".into()),
+            },
+            BatchOp::UpsertRequirement {
+                ref_id: Some("$req1".into()),
+                id: None,
+                code: "FR-01".into(),
+                category: RequirementCategory::Functional,
+                priority: RequirementPriority::P0,
+                status: RequirementStatus::Confirmed,
+                title: "提交订单".into(),
+                description: "".into(),
+                probe_dimension: None,
+                gap_note: None,
+                source_clause_ids: vec![],
+                acceptance_criteria: vec![],
+                ooad: OoadExtraction::default(),
+                stakeholder: None,
+            },
+            BatchOp::UpsertRequirement {
+                ref_id: Some("$req2".into()),
+                id: None,
+                code: "BR-01".into(),
+                category: RequirementCategory::BusinessRule,
+                priority: RequirementPriority::P1,
+                status: RequirementStatus::Confirmed,
+                title: "库存校验".into(),
+                description: "".into(),
+                probe_dimension: None,
+                gap_note: None,
+                source_clause_ids: vec![],
+                acceptance_criteria: vec![],
+                ooad: OoadExtraction::default(),
+                stakeholder: None,
+            },
+            BatchOp::UpsertElement {
+                ref_id: Some("$tbl".into()),
+                id: None,
+                kind: SemanticKind::Table,
+                name: "t_order".into(),
+                logical_name: Some("订单表".into()),
+                package_id: Some("$pkg".into()),
+                code: None,
+                stereotypes: vec![],
+                description: "".into(),
+                attributes: vec![],
+                operations: vec![],
+                columns: vec![],
+                enum_literals: vec![],
+                state_behaviors: None,
+                requirement_ids: vec![],
+                source_path: None,
+                mapped_table_id: None,
+                agent_added: true,
+            },
+            BatchOp::UpsertElement {
+                ref_id: Some("$cls".into()),
+                id: None,
+                kind: SemanticKind::Class,
+                name: "Order".into(),
+                logical_name: Some("订单".into()),
+                package_id: Some("$pkg".into()),
+                code: None,
+                stereotypes: vec![],
+                description: "".into(),
+                attributes: vec![],
+                operations: vec![OperationDef {
+                    visibility: Visibility::Public,
+                    name: "submit".into(),
+                    logical_name: Some("提交".into()),
+                    params: vec![],
+                    return_type: "Result<OrderId>".into(),
+                    endpoint: Some("POST /api/orders".into()),
+                    preconditions: vec!["items.len() > 0".into()],
+                    postconditions: vec!["status == Created".into()],
+                    requirement_ids: vec!["$req1".into(), "$req2".into()],
+                }],
+                columns: vec![],
+                enum_literals: vec![],
+                state_behaviors: None,
+                requirement_ids: vec![],
+                source_path: Some("crates/order/src/order.rs".into()),
+                mapped_table_id: Some("$tbl".into()),
+                agent_added: true,
+            },
+        ],
+    )
+    .unwrap();
+
+    let pkg_id = res.created_ids["$pkg"].clone();
+    let req1_id = res.created_ids["$req1"].clone();
+    let req2_id = res.created_ids["$req2"].clone();
+    let tbl_id = res.created_ids["$tbl"].clone();
+    let cls_id = res.created_ids["$cls"].clone();
+
+    assert_eq!(doc.packages[0].language.as_deref(), Some("rust"));
+    assert_eq!(
+        doc.packages[0].module_root.as_deref(),
+        Some("crates/order")
+    );
+    assert_eq!(
+        doc.elements[&cls_id].source_path.as_deref(),
+        Some("crates/order/src/order.rs")
+    );
+    assert_eq!(
+        doc.elements[&cls_id].mapped_table_id.as_deref(),
+        Some(tbl_id.as_str())
+    );
+    assert_eq!(
+        doc.elements[&cls_id].operations[0].requirement_ids,
+        vec![req1_id.clone(), req2_id.clone()]
+    );
+
+    // 2. 更新包但不传 language / module_root 时保留原有值
+    apply_batch_in_memory(
+        &mut doc,
+        JournalActor::Human,
+        "rename pkg keep metadata",
+        vec![BatchOp::UpsertPackage {
+            ref_id: None,
+            id: Some(pkg_id.clone()),
+            name: "order_core".into(),
+            logical_name: None,
+            parent_id: None,
+            language: None,
+            module_root: None,
+        }],
+    )
+    .unwrap();
+    assert_eq!(doc.packages[0].name, "order_core");
+    assert_eq!(doc.packages[0].language.as_deref(), Some("rust"));
+    assert_eq!(
+        doc.packages[0].module_root.as_deref(),
+        Some("crates/order")
+    );
+
+    // 3. DeleteRequirement 同步级联清理 OperationDef.requirement_ids
+    apply_batch_in_memory(
+        &mut doc,
+        JournalActor::Human,
+        "delete req1",
+        vec![BatchOp::DeleteRequirement { id: req1_id }],
+    )
+    .unwrap();
+    assert_eq!(
+        doc.elements[&cls_id].operations[0].requirement_ids,
+        vec![req2_id]
+    );
+    doc.validate_invariants().unwrap();
+
+    // 4. DeleteElement 删除表元素时同步清空指向它的 mapped_table_id
+    apply_batch_in_memory(
+        &mut doc,
+        JournalActor::Human,
+        "delete mapped table",
+        vec![BatchOp::DeleteElement { id: tbl_id }],
+    )
+    .unwrap();
+    assert_eq!(doc.elements[&cls_id].mapped_table_id, None);
+    doc.validate_invariants().unwrap();
+}
+
+#[test]
+fn traceability_counts_operation_level_requirement_ids() {
+    let mut doc = ProjectDocument::new("proj-op-trace", "OpTrace", "");
+
+    apply_batch_in_memory(
+        &mut doc,
+        JournalActor::Agent,
+        "link requirement via operation requirement_ids",
+        vec![
+            BatchOp::UpsertRequirement {
+                ref_id: Some("$req".into()),
+                id: None,
+                code: "FR-OP-01".into(),
+                category: RequirementCategory::Functional,
+                priority: RequirementPriority::P0,
+                status: RequirementStatus::Confirmed,
+                title: "方法级需求追溯".into(),
+                description: "".into(),
+                probe_dimension: None,
+                gap_note: None,
+                source_clause_ids: vec![],
+                acceptance_criteria: vec![],
+                ooad: OoadExtraction {
+                    objects: vec![],
+                    behaviors: vec![OoadMemberRef {
+                        term: "执行".into(),
+                        member_dsl: "+execute(): void".into(),
+                        target_element_id: None,
+                        member_name: "execute".into(),
+                        kind: OoadMemberKind::Method,
+                    }],
+                    attributes: vec![],
+                    metrics: vec![],
+                },
+                stakeholder: None,
+            },
+            BatchOp::UpsertElement {
+                ref_id: Some("$uc".into()),
+                id: None,
+                kind: SemanticKind::UseCase,
+                name: "TriggerFlow".into(),
+                logical_name: None,
+                package_id: None,
+                code: None,
+                stereotypes: vec![],
+                description: "".into(),
+                attributes: vec![],
+                operations: vec![OperationDef {
+                    visibility: Visibility::Public,
+                    name: "dispatch".into(),
+                    logical_name: None,
+                    params: vec![],
+                    return_type: "void".into(),
+                    endpoint: None,
+                    preconditions: vec![],
+                    postconditions: vec![],
+                    requirement_ids: vec!["$req".into()],
+                }],
+                columns: vec![],
+                enum_literals: vec![],
+                state_behaviors: None,
+                requirement_ids: vec![], // 仅通过 op.requirement_ids 关联
+                source_path: None,
+                mapped_table_id: None,
+                agent_added: true,
+            },
+            BatchOp::UpsertElement {
+                ref_id: Some("$svc".into()),
+                id: None,
+                kind: SemanticKind::Service,
+                name: "OrderAppService".into(),
+                logical_name: None,
+                package_id: None,
+                code: None,
+                stereotypes: vec![],
+                description: "".into(),
+                attributes: vec![],
+                operations: vec![OperationDef {
+                    visibility: Visibility::Public,
+                    name: "execute".into(),
+                    logical_name: None,
+                    params: vec![],
+                    return_type: "void".into(),
+                    endpoint: Some("cmd:execute".into()),
+                    preconditions: vec![],
+                    postconditions: vec![],
+                    requirement_ids: vec!["$req".into()],
+                }],
+                columns: vec![],
+                enum_literals: vec![],
+                state_behaviors: None,
+                requirement_ids: vec![], // 仅通过 op.requirement_ids 关联
+                source_path: None,
+                mapped_table_id: None,
+                agent_added: true,
+            },
+            BatchOp::CreateDiagram {
+                ref_id: Some("$diag".into()),
+                id: None,
+                kind: DiagramKind::Class,
+                name: "ServiceDiagram".into(),
+                logical_name: None,
+                level: DiagramLevel::L1,
+                owner_package_id: None,
+                owner_element_id: None,
+                parent_diagram_id: None,
+                agent_added: true,
+            },
+            BatchOp::AddNodePresentation {
+                ref_id: None,
+                id: None,
+                diagram_id: "$diag".into(),
+                element_id: Some("$svc".into()),
+                custom_title: None,
+                custom_guard: None,
+                custom_else: None,
+                node_type: "service".into(),
+                x: 80.0,
+                y: 80.0,
+                w: None,
+                h: None,
+                pinned: false,
+                parent_node_id: None,
+                view: None,
+            },
+        ],
+    )
+    .unwrap();
+
+    let report = compute_traceability(&doc);
+    assert_eq!(report.rows.len(), 1);
+    let row = &report.rows[0];
+    assert_eq!(row.flow_elements.len(), 1);
+    assert_eq!(row.flow_elements[0].name, "TriggerFlow");
+    assert_eq!(row.model_db_elements.len(), 1);
+    assert_eq!(row.model_db_elements[0].name, "OrderAppService");
+    assert!(row.missing_ooad_members.is_empty());
+    assert_eq!(row.conclusion, TraceabilityConclusion::FullLoop);
 }

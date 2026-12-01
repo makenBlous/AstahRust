@@ -112,6 +112,10 @@ fn parse_operation(visibility: Visibility, body: &str) -> Result<OperationDef, S
         logical_name: None,
         params,
         return_type,
+        endpoint: None,
+        preconditions: Vec::new(),
+        postconditions: Vec::new(),
+        requirement_ids: Vec::new(),
     })
 }
 

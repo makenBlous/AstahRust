@@ -26,6 +26,7 @@ import {
   pickOpenProjectJson,
   pickSaveProjectJson,
   previewScaffold,
+  reverseCodebaseToSession,
   rollbackSessionJournal,
   runSessionLayout,
   saveSessionAs,
@@ -70,6 +71,7 @@ import type {
   NamingMode,
   NodeMoveUpdate,
   ProjectDocument,
+  ReverseCodeSessionResponse,
   ScaffoldSelection,
   SessionSnapshot,
   SessionSummary,
@@ -182,7 +184,7 @@ export function App() {
   const [scaffoldOpen, setScaffoldOpen] = useState(false);
   const [codeGovernanceOpen, setCodeGovernanceOpen] = useState(false);
   const [codeGovernanceTab, setCodeGovernanceTab] =
-    useState<CodeGovernanceTab>("export");
+    useState<CodeGovernanceTab>("reverse");
   const [createDiagramModalRequest, setCreateDiagramModalRequest] = useState<{
     nonce: number;
     ownerPackageId?: string | null;
@@ -745,6 +747,55 @@ export function App() {
     [snapshot, applySessionUpdate, showToast]
   );
 
+  const handleReverseCodebase = useCallback(
+    async (
+      srcDir: string,
+      sqlDir?: string | null,
+      projectName?: string | null,
+      savePath?: string | null
+    ): Promise<ReverseCodeSessionResponse> => {
+      setBusy(true);
+      try {
+        const res = await reverseCodebaseToSession(
+          srcDir,
+          sqlDir,
+          projectName,
+          savePath
+        );
+        const targetL0Id =
+          res.report.l0_diagram_ids[0] ??
+          res.report.generated_diagrams[0] ??
+          res.snapshot.project.active_diagram_id ??
+          null;
+        setActiveSessionId(res.snapshot.session_id);
+        setSnapshot(res.snapshot);
+        setTabsBySession((prev) => ({
+          ...prev,
+          [res.snapshot.session_id]: deriveOpenTabs(res.snapshot),
+        }));
+        setActiveTabBySession((prev) => ({
+          ...prev,
+          [res.snapshot.session_id]: targetL0Id ?? BUILTIN_REQ_VIEW_ID,
+        }));
+        setSelection({ type: "none" });
+        setActiveTool(null);
+        void listSessions()
+          .then(setSessions)
+          .catch(() => {});
+        showToast(
+          `已逆向生成「${res.report.project_name}」（${res.report.generated_diagrams.length} 张 L0/L1/L2 图表）`
+        );
+        return res;
+      } catch (err) {
+        showToast(`黑盒代码逆向失败: ${formatRpcError(err)}`);
+        throw err;
+      } finally {
+        setBusy(false);
+      }
+    },
+    [showToast]
+  );
+
   // 订阅后端事件推送（外部 MCP 修改、校验刷新、原生桌面菜单）
   const menuHandlerRef = useRef<(actionId: string) => void>(() => {});
   menuHandlerRef.current = (actionId: string) => {
@@ -867,6 +918,9 @@ export function App() {
       },
       onMenuAction: (actionId) => {
         menuHandlerRef.current(actionId);
+      },
+      onSessionsUpdated: (nextSessions) => {
+        setSessions(nextSessions);
       },
     }).then((unsub) => {
       cleanup = unsub;
@@ -1019,6 +1073,11 @@ export function App() {
         detail: "由后端生成自包含矢量 SVG",
       },
       {
+        id: "code_reverse",
+        label: "黑盒代码逆向建模 (Java + SQL ➔ L0/L1/L2)...",
+        detail: "扫描本地 Java + SQL 仓自动逆向生成 L0➔L1➔L2 灰盒模型",
+      },
+      {
         id: "code_export",
         label: "导出纯净 Java 代码模块...",
         detail: "生成零构建配置污染的纯 Java 21 包结构与源码",
@@ -1086,6 +1145,10 @@ export function App() {
           break;
         case "export_svg":
           void handleExportDiagram("svg");
+          break;
+        case "code_reverse":
+          setCodeGovernanceTab("reverse");
+          setCodeGovernanceOpen(true);
           break;
         case "code_export":
           setCodeGovernanceTab("export");
@@ -1208,7 +1271,7 @@ export function App() {
           <div className="workbench-gov-strip-left">
             <span className="workbench-gov-tag">反黑盒代码治理</span>
             <span className="workbench-gov-hint">
-              正向导出纯净 Java 21 模块 / 反向审查代码偏离并同步成图（支持 Ctrl+Z 回滚）
+              黑盒代码逆向 L0➔L1➔L2 灰盒模型 / 正向导出纯净 Java 21 模块 / 反向审查代码偏离并同步成图（支持 Ctrl+Z 回滚）
             </span>
           </div>
           <div className="workbench-gov-strip-actions">
@@ -1216,13 +1279,24 @@ export function App() {
               type="button"
               className="workbench-gov-btn primary"
               onClick={() => {
+                setCodeGovernanceTab("reverse");
+                setCodeGovernanceOpen(true);
+              }}
+              title="从 Java + SQL 黑盒源码一键逆向生成 L0➔L1➔L2 灰盒模型"
+            >
+              <Icon name="class" size={12} />
+              <span>黑盒逆向建模</span>
+            </button>
+            <button
+              type="button"
+              className="workbench-gov-btn"
+              onClick={() => {
                 setCodeGovernanceTab("sync");
                 setCodeGovernanceOpen(true);
               }}
-              title="打开代码把控中心（模块导出与反向成图）"
+              title="扫描本地源码目录检测漂移并反向同步至架构类图"
             >
-              <Icon name="class" size={12} />
-              <span>代码把控</span>
+              <span>代码偏离审查与同步</span>
             </button>
             <button
               type="button"
@@ -1234,17 +1308,6 @@ export function App() {
               title="导出零构建配置污染的纯净 Java 21 代码模块"
             >
               <span>导出 Java 模块</span>
-            </button>
-            <button
-              type="button"
-              className="workbench-gov-btn"
-              onClick={() => {
-                setCodeGovernanceTab("sync");
-                setCodeGovernanceOpen(true);
-              }}
-              title="扫描本地源码目录检测漂移并反向同步至架构类图"
-            >
-              <span>代码现状反向成图</span>
             </button>
           </div>
         </div>
@@ -1459,6 +1522,8 @@ export function App() {
         project={project}
         busy={busy}
         onClose={() => setCodeGovernanceOpen(false)}
+        onReverseCodebase={handleReverseCodebase}
+        onOpenDiagram={(diagramId) => activateTab(diagramId)}
         onExportCode={handleExportCode}
         onInspectDrift={handleInspectCodeDrift}
         onSyncCodeToModel={handleSyncCodeToModel}

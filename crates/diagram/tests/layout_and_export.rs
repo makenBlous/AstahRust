@@ -88,6 +88,10 @@ fn sugiyama_class_layout_no_overlap_and_preserves_pinned() {
             data_type: "String".into(),
         }],
         return_type: "Result<OrderReceipt>".into(),
+        endpoint: None,
+        preconditions: Vec::new(),
+        postconditions: Vec::new(),
+        requirement_ids: Vec::new(),
     });
     let peer = SemanticElement::minimal("e_peer", SemanticKind::Class, "PaymentRecord & <Audit>");
 

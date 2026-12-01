@@ -1189,7 +1189,7 @@ fn resolve_java_type(
     format!("{sanitized}{array_suffix}")
 }
 
-fn split_top_level_comma(input: &str) -> Vec<&str> {
+pub(crate) fn split_top_level_comma(input: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut depth = 0usize;
     let mut start = 0usize;
@@ -1878,7 +1878,7 @@ fn scan_java_directory(src_dir: &Path) -> Result<Vec<ParsedJavaType>, ProjectErr
     Ok(parsed)
 }
 
-fn collect_java_files_recursive(
+pub(crate) fn collect_java_files_recursive(
     root: &Path,
     cur: &Path,
     out: &mut Vec<(String, PathBuf)>,
@@ -2574,7 +2574,7 @@ fn parse_field_declaration(header: &str) -> Vec<ParsedField> {
 // 扫描辅助工具函数
 // ============================================================================
 
-fn skip_ws(s: &str, mut pos: usize) -> usize {
+pub(crate) fn skip_ws(s: &str, mut pos: usize) -> usize {
     let bytes = s.as_bytes();
     while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
         pos += 1;
@@ -2582,7 +2582,7 @@ fn skip_ws(s: &str, mut pos: usize) -> usize {
     pos
 }
 
-fn starts_with_kw(s: &str, pos: usize, kw: &str) -> bool {
+pub(crate) fn starts_with_kw(s: &str, pos: usize, kw: &str) -> bool {
     if !s[pos..].starts_with(kw) {
         return false;
     }
@@ -2664,7 +2664,7 @@ fn find_matching_brace(s: &str, open_pos: usize) -> usize {
     bytes.len().saturating_sub(1)
 }
 
-fn tokenize_header(s: &str) -> Vec<String> {
+pub(crate) fn tokenize_header(s: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
     let mut angle = 0usize;
@@ -2707,7 +2707,7 @@ fn tokenize_header(s: &str) -> Vec<String> {
     tokens
 }
 
-fn strip_generics_and_parens(tok: &str) -> String {
+pub(crate) fn strip_generics_and_parens(tok: &str) -> String {
     let base = tok.split('<').next().unwrap_or(tok);
     let base = base.split('(').next().unwrap_or(base);
     base.trim().to_string()
@@ -2737,7 +2737,7 @@ fn extract_record_components(header: &str, type_name: &str) -> Option<Vec<(Strin
     Some(comps)
 }
 
-fn split_top_level_comma_with_brackets(input: &str) -> Vec<&str> {
+pub(crate) fn split_top_level_comma_with_brackets(input: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut paren = 0usize;
     let mut brace = 0usize;
@@ -3086,7 +3086,7 @@ fn format_parsed_sig(m: &ParsedMethod) -> String {
     format!("{}({})", m.name, ps.join(", "))
 }
 
-fn normalize_java_type_str(raw: &str) -> String {
+pub(crate) fn normalize_java_type_str(raw: &str) -> String {
     let no_spaces: String = raw
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -3100,7 +3100,7 @@ fn normalize_java_type_str(raw: &str) -> String {
     simplify_type_fqn(&no_spaces)
 }
 
-fn simplify_type_fqn(ty: &str) -> String {
+pub(crate) fn simplify_type_fqn(ty: &str) -> String {
     if let (Some(lt), Some(gt)) = (ty.find('<'), ty.rfind('>')) {
         if gt > lt {
             let outer = simplify_type_fqn(ty[..lt].trim());
@@ -3166,7 +3166,7 @@ fn resolve_parsed_type_target(
     None
 }
 
-fn unwrap_container_type(raw: &str) -> String {
+pub(crate) fn unwrap_container_type(raw: &str) -> String {
     let t = raw.trim();
     if let Some(base) = t.strip_suffix("[]") {
         return base.trim().to_string();
@@ -3185,7 +3185,7 @@ fn unwrap_container_type(raw: &str) -> String {
     t.to_string()
 }
 
-fn is_builtin_scalar_or_jdk(simple: &str) -> bool {
+pub(crate) fn is_builtin_scalar_or_jdk(simple: &str) -> bool {
     matches!(
         simple,
         "int"
@@ -3273,6 +3273,8 @@ fn build_sync_ops(
                     name: seg.to_string(),
                     logical_name: None,
                     parent_id: parent_ref.clone(),
+                    language: None,
+                    module_root: None,
                 });
                 pkg_ref_by_java_pkg.insert(acc_path.clone(), ref_id.clone());
                 parent_ref = Some(ref_id);
@@ -3390,6 +3392,8 @@ fn build_sync_ops(
                     enum_literals: existing_el.enum_literals.clone(),
                     state_behaviors: existing_el.state_behaviors.clone(),
                     requirement_ids: existing_el.requirement_ids.clone(),
+                    source_path: existing_el.source_path.clone(),
+                    mapped_table_id: existing_el.mapped_table_id.clone(),
                     agent_added: existing_el.agent_added,
                 });
                 added_or_updated_el_refs.insert(existing_el.id.clone());
@@ -3442,6 +3446,8 @@ fn build_sync_ops(
                 enum_literals: pt.enum_literals.clone(),
                 state_behaviors: None,
                 requirement_ids: Vec::new(),
+                source_path: None,
+                mapped_table_id: None,
                 agent_added: true,
             });
             fqn_to_el_ref.insert(fqn, (ref_id.clone(), sem_kind));
@@ -3809,10 +3815,14 @@ fn parsed_method_to_op(m: &ParsedMethod) -> OperationDef {
             })
             .collect(),
         return_type: normalize_java_type_str(&m.return_type),
+        endpoint: None,
+        preconditions: Vec::new(),
+        postconditions: Vec::new(),
+        requirement_ids: Vec::new(),
     }
 }
 
-fn infer_multiplicity_from_type(raw: &str) -> Option<String> {
+pub(crate) fn infer_multiplicity_from_type(raw: &str) -> Option<String> {
     let t = raw.trim();
     if t.ends_with("[]") {
         return Some("*".to_string());
@@ -3829,7 +3839,7 @@ fn infer_multiplicity_from_type(raw: &str) -> Option<String> {
     None
 }
 
-fn semantic_kind_to_node_type(kind: SemanticKind) -> &'static str {
+pub(crate) fn semantic_kind_to_node_type(kind: SemanticKind) -> &'static str {
     match kind {
         SemanticKind::Interface => "interface",
         SemanticKind::Enum => "enum",

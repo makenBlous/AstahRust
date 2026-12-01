@@ -148,6 +148,8 @@ fn self_write_is_suppressed_and_external_write_is_detected() {
                 enum_literals: vec![],
                 state_behaviors: None,
                 requirement_ids: vec![],
+                source_path: None,
+                mapped_table_id: None,
                 agent_added: false,
             }],
         )
@@ -184,6 +186,8 @@ fn self_write_is_suppressed_and_external_write_is_detected() {
             enum_literals: vec![],
             state_behaviors: None,
             requirement_ids: vec![],
+            source_path: None,
+            mapped_table_id: None,
             agent_added: true,
         }],
     )
@@ -448,17 +452,105 @@ fn with_demos_and_examples_auto_mounts_anban_first() {
     let wb = state.bootstrap_workbench().expect("bootstrap 失败");
     assert!(
         wb.sessions.len() >= 4,
-        "应至少包含 1 个实战测试项目 + 3 套内置演示项目，实际: {}",
+        "应至少包含实战测试项目 + 3 套内置演示项目，实际: {}",
         wb.sessions.len()
     );
     let first = &wb.sessions[0];
     assert!(!first.is_demo, "首项应为磁盘实战测试项目");
-    assert_eq!(first.diagram_count, 31, "安伴实战测试项目应包含 31 张图");
+    assert!(first.diagram_count > 0, "首项实战测试项目应包含图表");
     assert_eq!(wb.active_session_id, first.session_id, "默认应优先激活首项实战测试项目");
-    assert_eq!(wb.active.project.requirements.len(), 145);
+
+    // 确认 anban-smart-care 实战测试项目也已挂载且数据完整
+    let anban_summary = wb
+        .sessions
+        .iter()
+        .find(|s| {
+            s.file_path
+                .as_deref()
+                .is_some_and(|p| p.contains("anban-smart-care"))
+        })
+        .expect("应自动挂载 anban-smart-care 实战测试项目");
+    assert_eq!(anban_summary.diagram_count, 31, "安伴实战测试项目应包含 31 张图");
+    let wb_anban = state
+        .switch_session(&anban_summary.session_id)
+        .expect("切换至 anban-smart-care 失败");
+    assert_eq!(wb_anban.active.project.requirements.len(), 145);
 
     // 切换回内置演示项目依然正常隔离
     let wb_demo = state.switch_session("order-center").expect("切换至内置演示失败");
     assert_eq!(wb_demo.active_session_id, "order-center");
     assert!(wb_demo.active.is_demo);
+}
+
+#[test]
+fn reverse_codebase_to_session_creates_active_l0_session_and_persists() {
+    let dir = tempdir().expect("创建临时目录失败");
+    let java_dir = dir.path().join("src/main/java/com/demo/order");
+    let sql_dir = dir.path().join("src/main/resources/db/migration");
+    std::fs::create_dir_all(&java_dir).expect("创建 Java 目录失败");
+    std::fs::create_dir_all(&sql_dir).expect("创建 SQL 目录失败");
+
+    std::fs::write(
+        sql_dir.join("V1__init_orders.sql"),
+        "CREATE TABLE t_orders (\n  id BIGINT PRIMARY KEY,\n  order_no VARCHAR(64) NOT NULL,\n  total_amount DECIMAL(12,2) NOT NULL\n);\n",
+    )
+    .expect("写入 SQL 失败");
+
+    std::fs::write(
+        java_dir.join("OrderEntity.java"),
+        "package com.demo.order;\nimport com.baomidou.mybatisplus.annotation.TableName;\n/** 订单主实体 */\n@TableName(\"t_orders\")\npublic class OrderEntity {\n  private Long id;\n  private String orderNo;\n  private java.math.BigDecimal totalAmount;\n}\n",
+    )
+    .expect("写入 OrderEntity.java 失败");
+
+    std::fs::write(
+        java_dir.join("OrderService.java"),
+        "package com.demo.order;\n/** 订单应用服务 */\npublic class OrderService {\n  private final OrderEntity sample = null;\n  public OrderEntity createOrder(String orderNo) { return null; }\n}\n",
+    )
+    .expect("写入 OrderService.java 失败");
+
+    std::fs::write(
+        java_dir.join("OrderController.java"),
+        "package com.demo.order;\n/** 订单入口控制器 */\n@RestController\n@RequestMapping(\"/api/orders\")\npublic class OrderController {\n  private final OrderService orderService;\n  @PostMapping(\"/create\")\n  public OrderEntity submit(String orderNo) { return orderService.createOrder(orderNo); }\n}\n",
+    )
+    .expect("写入 OrderController.java 失败");
+
+    let state = AppState::with_demos();
+    let save_path = dir.path().join("reversed-demo.json");
+    let src_root = dir.path().join("src/main/java");
+
+    // 1. 测试带 save_path 的逆向建模会话创建与激活
+    let (snap, report) = state
+        .reverse_codebase_to_session(
+            &src_root,
+            Some(&sql_dir),
+            Some("DemoOrderReverse".to_string()),
+            Some(&save_path),
+        )
+        .expect("reverse_codebase_to_session 失败");
+
+    assert!(save_path.exists(), "指定 save_path 后应原子落盘");
+    assert!(!snap.dirty);
+    assert_eq!(snap.project.name, "DemoOrderReverse");
+    assert_eq!(report.scanned_java_files, 3);
+    assert_eq!(report.scanned_sql_files, 1);
+    assert!(report.table_count >= 1);
+    assert!(!report.l0_diagram_ids.is_empty(), "逆向报告应包含 L0 全景图 ID");
+    assert!(
+        snap.project.validate_invariants().is_ok(),
+        "逆向生成的项目应通过领域不变量校验: {:?}",
+        snap.project.validate_invariants().err()
+    );
+
+    let wb = state.bootstrap_workbench().expect("bootstrap 失败");
+    assert_eq!(wb.active_session_id, snap.session_id);
+    assert_eq!(wb.sessions.len(), 4);
+
+    // 2. 测试不传 save_path 的内存会话挂载
+    let (mem_snap, mem_report) = state
+        .reverse_codebase_to_session(&src_root, None, None, None)
+        .expect("内存逆向会话创建失败");
+    assert!(mem_snap.dirty);
+    assert!(mem_snap.file_path.is_none());
+    assert_eq!(mem_report.scanned_java_files, 3);
+    assert_ne!(mem_snap.session_id, snap.session_id);
 }

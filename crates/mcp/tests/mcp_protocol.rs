@@ -121,6 +121,17 @@ fn tools_list_exposes_exact_ten_v2_tools_without_legacy_tools() {
         .map(|v| v.as_str().unwrap())
         .collect();
     assert!(scopes.contains(&"architecture_overview"));
+    assert!(scopes.contains(&"context_pack"));
+    assert!(scopes.contains(&"enrichment_todo"));
+
+    let sync_tool = tools.iter().find(|t| t["name"] == "sync_code").unwrap();
+    let sync_modes: Vec<&str> = sync_tool["inputSchema"]["properties"]["mode"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(sync_modes, vec!["check", "apply", "reverse"]);
 
     for legacy in [
         "add_node",
@@ -597,4 +608,386 @@ fn extract_docx_toc_section_and_unmapped_summary_work() {
     let doc_sum = &summary["sources_summary"][0];
     assert_eq!(doc_sum["unmapped_active_count"], 1);
     assert_eq!(doc_sum["unmapped_ranges"], json!(["TST-03"]));
+}
+
+#[test]
+fn context_pack_and_enrichment_todo_aggregate_contracts_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let proj = dir.path().join("contracts.json");
+    let p = proj.to_str().unwrap();
+
+    call_tool(
+        "create_project",
+        &json!({ "path": p, "name": "ContractPackDemo", "description": "灰盒契约包测试" }),
+    )
+    .unwrap();
+
+    let batch = call_tool(
+        "apply_batch",
+        &json!({
+            "path": p,
+            "summary": "构建含方法契约、物理表、时序与状态机的契约工程",
+            "ops": [
+                {
+                    "op": "upsert_package",
+                    "ref_id": "$pkg_order",
+                    "name": "order",
+                    "logical_name": "订单模块",
+                    "language": "java",
+                    "module_root": "src/main/java/com/demo/order"
+                },
+                {
+                    "op": "upsert_package",
+                    "ref_id": "$pkg_unlabeled",
+                    "name": "billing",
+                    "language": "java",
+                    "module_root": "src/main/java/com/demo/billing"
+                },
+                {
+                    "op": "upsert_requirement",
+                    "ref_id": "$req1",
+                    "code": "FR-10",
+                    "category": "functional",
+                    "priority": "P0",
+                    "status": "confirmed",
+                    "title": "创建订单",
+                    "description": "用户提交购物车商品生成订单并落库",
+                    "stakeholder": "买家",
+                    "acceptance_criteria": [{
+                        "id": "ac-10",
+                        "code": "AC-10",
+                        "description": "订单写入 t_order 表并触发 Created 状态",
+                        "verified_by_element_ids": ["$svc"],
+                        "verified_by_relation_ids": []
+                    }],
+                    "ooad": { "objects": [], "behaviors": [], "attributes": [], "metrics": [] }
+                },
+                {
+                    "op": "upsert_element",
+                    "ref_id": "$tbl",
+                    "kind": "table",
+                    "name": "t_order",
+                    "logical_name": "订单表",
+                    "package_id": "$pkg_order",
+                    "columns": [
+                        { "name": "id", "logical_name": "主键", "data_type": "BIGINT", "pk": true, "fk": false, "not_null": true, "unique": true },
+                        { "name": "status", "logical_name": "状态", "data_type": "VARCHAR(32)", "pk": false, "fk": false, "not_null": true, "unique": false }
+                    ],
+                    "requirement_ids": ["$req1"]
+                },
+                {
+                    "op": "upsert_element",
+                    "ref_id": "$repo",
+                    "kind": "interface",
+                    "name": "OrderRepository",
+                    "package_id": "$pkg_order",
+                    "source_path": "src/main/java/com/demo/order/OrderRepository.java",
+                    "mapped_table_id": "$tbl",
+                    "tags": { "semantic_source": "inferred" }
+                },
+                {
+                    "op": "upsert_element",
+                    "ref_id": "$svc",
+                    "kind": "service",
+                    "name": "OrderController",
+                    "logical_name": "订单控制器",
+                    "package_id": "$pkg_order",
+                    "source_path": "src/main/java/com/demo/order/OrderController.java",
+                    "mapped_table_id": "$tbl",
+                    "requirement_ids": ["$req1"],
+                    "operations": [
+                        {
+                            "visibility": "public",
+                            "name": "createOrder",
+                            "logical_name": "创建订单",
+                            "params": [{ "name": "cmd", "data_type": "CreateOrderCmd" }],
+                            "return_type": "OrderDto",
+                            "endpoint": "POST /api/orders",
+                            "preconditions": ["cmd.items.size() > 0"],
+                            "postconditions": ["order.status == CREATED"],
+                            "requirement_ids": ["$req1"]
+                        }
+                    ]
+                },
+                {
+                    "op": "upsert_element",
+                    "ref_id": "$untraced_ctrl",
+                    "kind": "service",
+                    "name": "BillingController",
+                    "package_id": "$pkg_unlabeled",
+                    "source_path": "src/main/java/com/demo/billing/BillingController.java",
+                    "operations": [
+                        {
+                            "visibility": "public",
+                            "name": "invoice",
+                            "params": [],
+                            "return_type": "void",
+                            "endpoint": "POST /api/billing/invoice"
+                        }
+                    ]
+                },
+                {
+                    "op": "upsert_relation",
+                    "ref_id": "$rel_dep",
+                    "kind": "dependency",
+                    "name": "persists",
+                    "source_id": "$svc",
+                    "target_id": "$repo"
+                },
+                {
+                    "op": "create_diagram",
+                    "ref_id": "$seq_d",
+                    "kind": "sequence",
+                    "name": "L2_CreateOrderSeq",
+                    "level": "L2",
+                    "owner_element_id": "$svc"
+                },
+                {
+                    "op": "add_node_presentation",
+                    "ref_id": "$sn1",
+                    "diagram_id": "$seq_d",
+                    "element_id": "$svc",
+                    "node_type": "lifeline",
+                    "x": 100.0,
+                    "y": 40.0
+                },
+                {
+                    "op": "add_node_presentation",
+                    "ref_id": "$sn2",
+                    "diagram_id": "$seq_d",
+                    "element_id": "$repo",
+                    "node_type": "lifeline",
+                    "x": 360.0,
+                    "y": 40.0
+                },
+                {
+                    "op": "add_edge_presentation",
+                    "diagram_id": "$seq_d",
+                    "kind": "sync-message",
+                    "source_node_id": "$sn1",
+                    "target_node_id": "$sn2",
+                    "label": "save(order)",
+                    "y_offset": 140.0
+                },
+                {
+                    "op": "upsert_element",
+                    "ref_id": "$st1",
+                    "kind": "state",
+                    "name": "Created",
+                    "requirement_ids": ["$req1"]
+                },
+                {
+                    "op": "upsert_element",
+                    "ref_id": "$st2",
+                    "kind": "state",
+                    "name": "Paid",
+                    "requirement_ids": ["$req1"]
+                },
+                {
+                    "op": "upsert_relation",
+                    "ref_id": "$rel_tr",
+                    "kind": "transition",
+                    "name": "pay",
+                    "guard": "amount > 0",
+                    "effect": "markPaid()",
+                    "source_id": "$st1",
+                    "target_id": "$st2"
+                },
+                {
+                    "op": "create_diagram",
+                    "ref_id": "$sm_d",
+                    "kind": "state-machine",
+                    "name": "L2_OrderStateMachine",
+                    "level": "L2",
+                    "owner_element_id": "$svc"
+                },
+                {
+                    "op": "add_node_presentation",
+                    "ref_id": "$smn1",
+                    "diagram_id": "$sm_d",
+                    "element_id": "$st1",
+                    "node_type": "state",
+                    "x": 80.0,
+                    "y": 80.0
+                },
+                {
+                    "op": "add_node_presentation",
+                    "ref_id": "$smn2",
+                    "diagram_id": "$sm_d",
+                    "element_id": "$st2",
+                    "node_type": "state",
+                    "x": 300.0,
+                    "y": 80.0
+                },
+                {
+                    "op": "add_edge_presentation",
+                    "diagram_id": "$sm_d",
+                    "relation_id": "$rel_tr",
+                    "kind": "transition",
+                    "source_node_id": "$smn1",
+                    "target_node_id": "$smn2",
+                    "label": "pay"
+                }
+            ]
+        }),
+    )
+    .unwrap();
+    let svc_id = batch["created_ids"]["$svc"].as_str().unwrap().to_string();
+
+    // 1. 按 requirement_id (FR-10) 查询灰盒契约包
+    let pack_by_req = call_tool(
+        "query_project",
+        &json!({ "path": p, "scope": "context_pack", "requirement_id": "FR-10" }),
+    )
+    .unwrap();
+    assert_eq!(pack_by_req["requirement"]["code"], "FR-10");
+    assert_eq!(pack_by_req["requirement"]["stakeholder"], "买家");
+    let els = pack_by_req["elements"].as_array().unwrap();
+    let svc_el = els.iter().find(|e| e["name"] == "OrderController").unwrap();
+    assert_eq!(svc_el["language"], "java");
+    assert_eq!(svc_el["module_root"], "src/main/java/com/demo/order");
+    assert_eq!(
+        svc_el["operations"][0]["endpoint"],
+        "POST /api/orders"
+    );
+    assert_eq!(
+        svc_el["operations"][0]["preconditions"],
+        json!(["cmd.items.size() > 0"])
+    );
+    assert_eq!(
+        pack_by_req["mapped_tables"][0]["name"],
+        "t_order"
+    );
+    assert_eq!(
+        pack_by_req["sequence_chains"][0]["messages"][0]["label"],
+        "save(order)"
+    );
+    assert_eq!(
+        pack_by_req["state_machines"][0]["transitions"][0]["guard"],
+        "amount > 0"
+    );
+
+    // 2. 按 element_id / query 查询模块契约包
+    let pack_by_el = call_tool(
+        "query_project",
+        &json!({ "path": p, "scope": "context_pack", "element_id": svc_id }),
+    )
+    .unwrap();
+    assert!(pack_by_el["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["name"] == "OrderRepository"));
+    assert_eq!(pack_by_el["related_requirements"][0]["code"], "FR-10");
+
+    let pack_by_q = call_tool(
+        "query_project",
+        &json!({ "path": p, "scope": "context_pack", "query": "billing" }),
+    )
+    .unwrap();
+    assert!(pack_by_q["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["name"] == "BillingController"));
+
+    // 3. 查询待语义富化清单 enrichment_todo
+    let todo = call_tool(
+        "query_project",
+        &json!({ "path": p, "scope": "enrichment_todo" }),
+    )
+    .unwrap();
+    let inferred_names: Vec<&str> = todo["inferred_elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].as_str().unwrap())
+        .collect();
+    assert!(inferred_names.contains(&"OrderRepository"));
+    assert!(inferred_names.contains(&"BillingController"));
+    let untraced_ops: Vec<&str> = todo["untraced_entrypoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["operation_name"].as_str())
+        .collect();
+    assert!(untraced_ops.contains(&"invoice"));
+    assert!(!untraced_ops.contains(&"createOrder"));
+    assert!(todo["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|pkg| pkg["name"] == "billing"));
+}
+
+#[test]
+fn sync_code_reverse_builds_new_and_updates_existing_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let java_dir = dir.path().join("src/main/java/com/demo/order");
+    let sql_dir = dir.path().join("sql");
+    std::fs::create_dir_all(&java_dir).unwrap();
+    std::fs::create_dir_all(&sql_dir).unwrap();
+
+    std::fs::write(
+        java_dir.join("OrderController.java"),
+        "package com.demo.order;\n\
+        public class OrderController {\n\
+            private OrderService orderService;\n\
+            public String createOrder(String req) { return \"ok\"; }\n\
+        }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        java_dir.join("OrderService.java"),
+        "package com.demo.order;\n\
+        public class OrderService {\n\
+            public void submit() {}\n\
+        }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        sql_dir.join("schema.sql"),
+        "CREATE TABLE t_order (\n\
+            id BIGINT PRIMARY KEY,\n\
+            order_no VARCHAR(64) NOT NULL\n\
+        );\n",
+    )
+    .unwrap();
+
+    let proj = dir.path().join("reversed.json");
+    let p = proj.to_str().unwrap();
+
+    // 1. 新建逆向工程模型
+    let rev_new = call_tool(
+        "sync_code",
+        &json!({
+            "path": p,
+            "src_dir": dir.path().join("src/main/java").to_str().unwrap(),
+            "sql_dir": sql_dir.to_str().unwrap(),
+            "mode": "reverse",
+            "base_package": "com.demo",
+            "project_name": "ReversedDemo",
+            "max_nodes_per_diagram": 20
+        }),
+    )
+    .unwrap();
+    assert_eq!(rev_new["mode"], "reverse");
+    assert!(rev_new["report"].is_object());
+    assert!(rev_new["issues_summary"]["issue_count"].as_u64().is_some());
+    assert!(proj.exists());
+
+    // 2. 已有项目增量逆向更新
+    let rev_update = call_tool(
+        "sync_code",
+        &json!({
+            "path": p,
+            "src_dir": dir.path().join("src/main/java").to_str().unwrap(),
+            "sql_dir": sql_dir.to_str().unwrap(),
+            "mode": "reverse",
+            "base_package": "com.demo"
+        }),
+    )
+    .unwrap();
+    assert_eq!(rev_update["mode"], "reverse");
+    assert!(rev_update["report"].is_object());
 }

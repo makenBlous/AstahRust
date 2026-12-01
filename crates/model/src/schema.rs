@@ -105,6 +105,12 @@ pub struct PackageNode {
     pub logical_name: Option<String>,
     #[serde(default)]
     pub parent_id: Option<String>,
+    /// 目标实现语言标识（如 `rust`、`java`、`typescript`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    /// 对应源码模块根目录相对路径。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module_root: Option<String>,
 }
 
 // ============================================================================
@@ -408,6 +414,18 @@ pub struct OperationDef {
     #[serde(default)]
     pub params: Vec<ParameterDef>,
     pub return_type: String,
+    /// 对外契约端点或入口签名（如 `POST /api/orders`、`cmd:place_order`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    /// 方法前置契约条件列表。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preconditions: Vec<String>,
+    /// 方法后置契约条件列表。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub postconditions: Vec<String>,
+    /// 方法级关联的需求 ID 列表（绑定 `RequirementSpec.id`）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requirement_ids: Vec<String>,
 }
 
 /// 物理/逻辑 ER 表字段定义。
@@ -471,6 +489,12 @@ pub struct SemanticElement {
     /// 多对多绑定 `RequirementSpec.id`。
     #[serde(default)]
     pub requirement_ids: Vec<String>,
+    /// 对应源码文件路径（相对工程根目录）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
+    /// 关联的持久化表/ER 实体元素 ID（指向 `SemanticElement.id`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mapped_table_id: Option<String>,
     #[serde(default)]
     pub tags: BTreeMap<String, String>,
     #[serde(default)]
@@ -499,6 +523,8 @@ impl SemanticElement {
             enum_literals: Vec::new(),
             state_behaviors: None,
             requirement_ids: Vec::new(),
+            source_path: None,
+            mapped_table_id: None,
             tags: BTreeMap::new(),
             agent_added: false,
         }

@@ -129,12 +129,16 @@ fn validation_rejects_package_cycles_and_diagram_cycles() {
         name: "A".into(),
         logical_name: None,
         parent_id: Some("pkg-b".into()),
+        language: None,
+        module_root: None,
     });
     doc.packages.push(PackageNode {
         id: "pkg-b".into(),
         name: "B".into(),
         logical_name: None,
         parent_id: Some("pkg-a".into()),
+        language: None,
+        module_root: None,
     });
 
     let mut d1 = DiagramDocument::empty("d1", DiagramKind::Class, "D1", DiagramLevel::L1);
@@ -251,6 +255,10 @@ fn parse_member_dsl_handles_attributes_operations_and_errors() {
                 },
             ],
             return_type: "Order".into(),
+            endpoint: None,
+            preconditions: vec![],
+            postconditions: vec![],
+            requirement_ids: vec![],
         })
     );
 
@@ -262,6 +270,10 @@ fn parse_member_dsl_handles_attributes_operations_and_errors() {
             logical_name: None,
             params: vec![],
             return_type: "void".into(),
+            endpoint: None,
+            preconditions: vec![],
+            postconditions: vec![],
+            requirement_ids: vec![],
         })
     );
 
@@ -493,6 +505,8 @@ fn build_sample_project() -> ProjectDocument {
         name: "domain".into(),
         logical_name: None,
         parent_id: None,
+        language: None,
+        module_root: None,
     });
     doc.source_documents.insert(
         "src1".into(),
@@ -630,4 +644,117 @@ fn build_sample_project() -> ProjectDocument {
     doc.diagrams.insert("d1".into(), d1);
     doc.diagrams.insert("d2".into(), d2);
     doc
+}
+
+#[test]
+fn v2_legacy_json_deserializes_with_default_contract_fields_and_validates() {
+    let legacy_json = r#"{
+        "schema_version": 2,
+        "id": "proj-legacy",
+        "name": "LegacyV2",
+        "next_seq": 10,
+        "packages": [
+            {
+                "id": "pkg-1",
+                "name": "domain"
+            }
+        ],
+        "elements": {
+            "el-1": {
+                "id": "el-1",
+                "kind": "class",
+                "name": "Order",
+                "package_id": "pkg-1",
+                "operations": [
+                    {
+                        "visibility": "public",
+                        "name": "submit",
+                        "return_type": "void"
+                    }
+                ]
+            }
+        }
+    }"#;
+
+    let doc: ProjectDocument =
+        serde_json::from_str(legacy_json).expect("legacy V2 JSON must deserialize cleanly");
+    assert_eq!(doc.packages[0].language, None);
+    assert_eq!(doc.packages[0].module_root, None);
+    let el = &doc.elements["el-1"];
+    assert_eq!(el.source_path, None);
+    assert_eq!(el.mapped_table_id, None);
+    let op = &el.operations[0];
+    assert_eq!(op.endpoint, None);
+    assert!(op.preconditions.is_empty());
+    assert!(op.postconditions.is_empty());
+    assert!(op.requirement_ids.is_empty());
+
+    assert!(doc.validate_invariants().is_ok());
+
+    // skip_serializing_if 确保空契约字段不污染旧结构 JSON 输出
+    let encoded = serde_json::to_string(&doc).expect("serialize doc");
+    assert!(!encoded.contains("language"));
+    assert!(!encoded.contains("module_root"));
+    assert!(!encoded.contains("endpoint"));
+    assert!(!encoded.contains("preconditions"));
+    assert!(!encoded.contains("postconditions"));
+    assert!(!encoded.contains("source_path"));
+    assert!(!encoded.contains("mapped_table_id"));
+}
+
+#[test]
+fn validation_checks_mapped_table_id_and_operation_requirement_ids() {
+    let mut doc = build_sample_project();
+    doc.packages[0].language = Some("rust".into());
+    doc.packages[0].module_root = Some("crates/order".into());
+
+    let tbl = SemanticElement::minimal("tbl-order", SemanticKind::Table, "t_order");
+    doc.elements.insert("tbl-order".into(), tbl);
+
+    let el1 = doc.elements.get_mut("el1").unwrap();
+    el1.source_path = Some("crates/order/src/order.rs".into());
+    el1.mapped_table_id = Some("tbl-order".into());
+    el1.operations.push(OperationDef {
+        visibility: Visibility::Public,
+        name: "placeOrder".into(),
+        logical_name: Some("下单".into()),
+        params: vec![],
+        return_type: "Result<OrderId>".into(),
+        endpoint: Some("POST /api/orders".into()),
+        preconditions: vec!["cart.items.len() > 0".into()],
+        postconditions: vec!["order.status == Created".into()],
+        requirement_ids: vec!["req1".into()],
+    });
+
+    assert!(doc.validate_invariants().is_ok());
+
+    // JSON roundtrip 验证契约字段完整保留
+    let raw = serde_json::to_string(&doc).unwrap();
+    let roundtrip: ProjectDocument = serde_json::from_str(&raw).unwrap();
+    assert_eq!(roundtrip.packages[0].language.as_deref(), Some("rust"));
+    assert_eq!(
+        roundtrip.packages[0].module_root.as_deref(),
+        Some("crates/order")
+    );
+    assert_eq!(
+        roundtrip.elements["el1"].mapped_table_id.as_deref(),
+        Some("tbl-order")
+    );
+    assert_eq!(
+        roundtrip.elements["el1"].operations[0].endpoint.as_deref(),
+        Some("POST /api/orders")
+    );
+
+    // 悬空 mapped_table_id 与悬空 op.requirement_ids 必须报错
+    let mut broken = doc.clone();
+    broken.elements.get_mut("el1").unwrap().mapped_table_id = Some("missing-tbl".into());
+    broken.elements.get_mut("el1").unwrap().operations[0]
+        .requirement_ids
+        .push("missing-op-req".into());
+
+    let errs = broken
+        .validate_invariants()
+        .expect_err("dangling mapped_table_id and op.requirement_ids must fail");
+    assert!(errs.iter().any(|e| e.contains("missing-tbl")));
+    assert!(errs.iter().any(|e| e.contains("missing-op-req")));
 }

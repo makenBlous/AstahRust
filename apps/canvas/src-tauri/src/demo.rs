@@ -137,42 +137,56 @@ fn build_order_center_demo() -> ProjectDocument {
             name: "01_业务上下文".to_string(),
             logical_name: None,
             parent_id: None,
+            language: None,
+            module_root: None,
         },
         PackageNode {
             id: "pkg-oc-02".to_string(),
             name: "02_用例模型".to_string(),
             logical_name: None,
             parent_id: None,
+            language: None,
+            module_root: None,
         },
         PackageNode {
             id: "pkg-oc-03".to_string(),
             name: "03_领域模型".to_string(),
             logical_name: None,
             parent_id: None,
+            language: None,
+            module_root: None,
         },
         PackageNode {
             id: "pkg-oc-03-domain".to_string(),
             name: "domain".to_string(),
             logical_name: Some("领域模型".to_string()),
             parent_id: Some("pkg-oc-03".to_string()),
+            language: None,
+            module_root: None,
         },
         PackageNode {
             id: "pkg-oc-03-lifecycle".to_string(),
             name: "lifecycle".to_string(),
             logical_name: Some("生命周期".to_string()),
             parent_id: Some("pkg-oc-03".to_string()),
+            language: None,
+            module_root: None,
         },
         PackageNode {
             id: "pkg-oc-04".to_string(),
             name: "04_数据存储".to_string(),
             logical_name: None,
             parent_id: None,
+            language: None,
+            module_root: None,
         },
         PackageNode {
             id: "pkg-oc-04-persistence".to_string(),
             name: "persistence".to_string(),
             logical_name: Some("持久化层".to_string()),
             parent_id: Some("pkg-oc-04".to_string()),
+            language: None,
+            module_root: None,
         },
     ];
 
@@ -362,6 +376,10 @@ fn build_order_center_demo() -> ProjectDocument {
             data_type: "Decimal".to_string(),
         }],
         return_type: "Decimal".to_string(),
+        endpoint: None,
+        preconditions: Vec::new(),
+        postconditions: Vec::new(),
+        requirement_ids: Vec::new(),
     }];
 
     let mut el_cls_policy_impl =
@@ -378,6 +396,10 @@ fn build_order_center_demo() -> ProjectDocument {
             data_type: "Decimal".to_string(),
         }],
         return_type: "Decimal".to_string(),
+        endpoint: None,
+        preconditions: Vec::new(),
+        postconditions: Vec::new(),
+        requirement_ids: Vec::new(),
     }];
 
     // Order 类故意缺 discountAmount 属性和 apportionDiscount 方法，供演示 [+ 补建到类]
@@ -424,6 +446,10 @@ fn build_order_center_demo() -> ProjectDocument {
             logical_name: None,
             params: vec![],
             return_type: "void".to_string(),
+            endpoint: None,
+            preconditions: Vec::new(),
+            postconditions: Vec::new(),
+            requirement_ids: Vec::new(),
         },
         OperationDef {
             visibility: Visibility::Public,
@@ -434,6 +460,10 @@ fn build_order_center_demo() -> ProjectDocument {
                 data_type: "String".to_string(),
             }],
             return_type: "void".to_string(),
+            endpoint: None,
+            preconditions: Vec::new(),
+            postconditions: Vec::new(),
+            requirement_ids: Vec::new(),
         },
     ];
 
@@ -497,6 +527,10 @@ fn build_order_center_demo() -> ProjectDocument {
                 data_type: "String".to_string(),
             }],
             return_type: "Order".to_string(),
+            endpoint: None,
+            preconditions: Vec::new(),
+            postconditions: Vec::new(),
+            requirement_ids: Vec::new(),
         },
         OperationDef {
             visibility: Visibility::Public,
@@ -504,6 +538,10 @@ fn build_order_center_demo() -> ProjectDocument {
             logical_name: None,
             params: vec![],
             return_type: "Int".to_string(),
+            endpoint: None,
+            preconditions: Vec::new(),
+            postconditions: Vec::new(),
+            requirement_ids: Vec::new(),
         },
     ];
 
@@ -1389,12 +1427,16 @@ fn build_smart_academic_demo() -> ProjectDocument {
             name: "01_选课用例".to_string(),
             logical_name: None,
             parent_id: None,
+            language: None,
+            module_root: None,
         },
         PackageNode {
             id: "pkg-sa-02".to_string(),
             name: "02_教务领域".to_string(),
             logical_name: None,
             parent_id: None,
+            language: None,
+            module_root: None,
         },
     ];
 
@@ -1508,6 +1550,10 @@ fn build_smart_academic_demo() -> ProjectDocument {
         logical_name: None,
         params: vec![],
         return_type: "bool".to_string(),
+        endpoint: None,
+        preconditions: Vec::new(),
+        postconditions: Vec::new(),
+        requirement_ids: Vec::new(),
     }];
 
     let mut el_cls_enroll =
@@ -1525,6 +1571,10 @@ fn build_smart_academic_demo() -> ProjectDocument {
         logical_name: None,
         params: vec![],
         return_type: "void".to_string(),
+        endpoint: None,
+        preconditions: Vec::new(),
+        postconditions: Vec::new(),
+        requirement_ids: Vec::new(),
     }];
 
     let mut el_svc_enroll =
@@ -1552,6 +1602,10 @@ fn build_smart_academic_demo() -> ProjectDocument {
             },
         ],
         return_type: "Enrollment".to_string(),
+        endpoint: None,
+        preconditions: Vec::new(),
+        postconditions: Vec::new(),
+        requirement_ids: Vec::new(),
     }];
 
     for el in [

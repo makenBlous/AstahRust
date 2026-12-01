@@ -206,12 +206,30 @@ pub fn validate_document_invariants(doc: &ProjectDocument) -> Result<(), Vec<Str
                 ));
             }
         }
+        if let Some(tid) = &el.mapped_table_id {
+            if !doc.elements.contains_key(tid) {
+                errors.push(format!(
+                    "SemanticElement `{}` 的 mapped_table_id 引用了不存在的 SemanticElement `{tid}`",
+                    el.id
+                ));
+            }
+        }
         for rid in &el.requirement_ids {
             if !doc.requirements.contains_key(rid) {
                 errors.push(format!(
                     "SemanticElement `{}` 引用了不存在的 RequirementSpec `{rid}`",
                     el.id
                 ));
+            }
+        }
+        for op in &el.operations {
+            for rid in &op.requirement_ids {
+                if !doc.requirements.contains_key(rid) {
+                    errors.push(format!(
+                        "SemanticElement `{}` 的方法 `{}` 引用了不存在的 RequirementSpec `{rid}`",
+                        el.id, op.name
+                    ));
+                }
             }
         }
     }

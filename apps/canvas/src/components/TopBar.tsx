@@ -82,8 +82,17 @@ export function TopBar({
       }
       setWsOpen(false);
     };
+    const handleKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        setWsOpen(false);
+      }
+    };
     window.addEventListener("mousedown", handleOutside);
-    return () => window.removeEventListener("mousedown", handleOutside);
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", handleOutside);
+      window.removeEventListener("keydown", handleKeyDown);
+    };
   }, [wsOpen]);
 
   const capsuleRect = capsuleRef.current?.getBoundingClientRect();

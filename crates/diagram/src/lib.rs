@@ -10,7 +10,9 @@ pub mod export;
 pub mod layout;
 
 pub use export::{export_mermaid, export_svg};
-pub use layout::{auto_layout_diagram, estimate_node_size};
+pub use layout::{
+    audit_diagram_geometry, auto_layout_diagram, estimate_node_size, DiagramGeometryAudit,
+};
 
 use astahrust_model::ProjectDocument;
 

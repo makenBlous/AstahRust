@@ -200,6 +200,24 @@ pub fn estimate_node_size(
             if title.trim().is_empty() || title == node.id {
                 return (48.0, 48.0);
             }
+            let lines_vec: Vec<&str> = title.lines().collect();
+            let max_line_w = lines_vec
+                .iter()
+                .map(|l| estimate_text_width(l, 8.2))
+                .fold(0.0_f64, f64::max);
+            // 流程图 Decision 或宽文本判断菱形按内接安全文本区估算宽高，确保文本居中不裁切
+            if kind == DiagramKind::Flowchart || max_line_w > 72.0 || lines_vec.len() > 1 {
+                let w = (max_line_w + 84.0).clamp(220.0, 320.0);
+                let inner_w = (w - 64.0).max(80.0);
+                let mut total_lines = 0usize;
+                for l in &lines_vec {
+                    let lw = estimate_text_width(l, 8.2);
+                    total_lines += ((lw / inner_w).ceil() as usize).max(1);
+                }
+                let lines = total_lines.max(lines_vec.len()).max(1);
+                let h = (lines as f64 * 18.0 + 52.0).clamp(80.0, 110.0);
+                return (w, h);
+            }
             let side = (title_w + 36.0).clamp(56.0, 160.0);
             return (side, 52.0);
         }
@@ -434,27 +452,34 @@ pub fn estimate_node_size(
                         | SemanticKind::Component
                         | SemanticKind::Artifact
                 );
-            let header_h = if has_stereo { 48.0 } else { 34.0 };
+            let has_sub_label = element
+                .logical_name
+                .as_deref()
+                .is_some_and(|ln| !ln.trim().is_empty() && ln != element.name);
+            let header_h = (if has_stereo { 48.0 } else { 34.0 })
+                + if has_sub_label { 14.0 } else { 0.0 };
             let attr_h = if node.view.show_attributes {
                 if attr_count == 0 {
-                    18.0
+                    24.0
                 } else {
-                    attr_count as f64 * 20.0 + 12.0
+                    attr_count as f64 * 21.0 + 16.0
                 }
             } else {
                 0.0
             };
-            let op_h = if node.view.show_operations {
+            let op_h = if element.kind == SemanticKind::Enum {
+                0.0
+            } else if node.view.show_operations {
                 if op_count == 0 {
-                    18.0
+                    24.0
                 } else {
-                    op_count as f64 * 20.0 + 12.0
+                    op_count as f64 * 21.0 + 16.0
                 }
             } else {
                 0.0
             };
-            let w = (max_line_w + 36.0).clamp(164.0, 460.0);
-            let h = (header_h + attr_h + op_h + 6.0).max(68.0);
+            let w = (max_line_w + 40.0).clamp(164.0, 480.0);
+            let h = (header_h + attr_h + op_h + 6.0).max(72.0);
             (w, h)
         }
         Some(SemanticKind::State) => {
@@ -542,9 +567,12 @@ pub fn estimate_node_size(
 }
 
 /// 估算表格式节点（`Table` / `ErDomain` / 带列 `ErEntity`）的确定性宽高。
+///
+/// 与前端 `PolymorphicNode.tsx` 1:1 对齐：表头固定按 `50.0px` 估算，PK/非 PK 双栏上下内边距共 `24.0px`，
+/// 每列行高 `24.5px`（空栏至少保留 `20.0px`），宽度结合 `PK/FK/NN/UQ` 徽标与数据类型估算。
 fn estimate_table_node_size(el: Option<&SemanticElement>, title_w: f64) -> (f64, f64) {
     let Some(element) = el else {
-        return ((title_w + 40.0).clamp(180.0, 320.0), 84.0);
+        return ((title_w + 44.0).clamp(196.0, 340.0), 114.0);
     };
     let phys_w = estimate_text_width(&element.name, 8.2);
     let logic_w = element
@@ -580,16 +608,33 @@ fn estimate_table_node_size(el: Option<&SemanticElement>, title_w: f64) -> (f64,
         if col.unique {
             line.push_str(" UQ");
         }
-        max_line_w = max_line_w.max(estimate_text_width(&line, 7.4));
+        let badge_count = [col.pk, col.fk, col.not_null, col.unique]
+            .into_iter()
+            .filter(|&b| b)
+            .count();
+        let row_w = estimate_text_width(&line, 7.4) + badge_count as f64 * 5.0;
+        max_line_w = max_line_w.max(row_w);
     }
-    let w = (max_line_w + 40.0).clamp(184.0, 440.0);
-    let rows = element.columns.len().max(1) as f64;
-    let header_h = if element.stereotypes.is_empty() {
-        36.0
+    let w = (max_line_w + 44.0).clamp(196.0, 480.0);
+    let pk_count = element.columns.iter().filter(|c| c.pk).count();
+    let non_pk_count = element.columns.len().saturating_sub(pk_count);
+    let pk_h = if pk_count == 0 {
+        20.0
     } else {
-        50.0
+        (pk_count as f64 * 24.5).max(20.0)
     };
-    let h = (header_h + rows * 22.0 + 14.0).max(76.0);
+    let non_pk_h = if non_pk_count == 0 {
+        20.0
+    } else {
+        (non_pk_count as f64 * 24.5).max(20.0)
+    };
+    let has_sub_label = element
+        .logical_name
+        .as_deref()
+        .is_some_and(|ln| !ln.trim().is_empty() && ln != element.name);
+    let header_h = 50.0 + if has_sub_label { 14.0 } else { 0.0 };
+    let compartments_pad = 24.0;
+    let h = (header_h + compartments_pad + pk_h + non_pk_h).max(114.0);
     (w, h)
 }
 
@@ -653,6 +698,9 @@ pub fn auto_layout_diagram(
         DiagramKind::DataFlow => layout_data_flow(diag, elements, preserve_pinned),
         DiagramKind::EntityRelationship => {
             layout_entity_relationship(diag, elements, preserve_pinned)
+        }
+        DiagramKind::Flowchart if is_guard_chain_flowchart(diag, elements) => {
+            layout_guard_chain_flowchart(diag, elements, preserve_pinned)
         }
         DiagramKind::Class
         | DiagramKind::Activity
@@ -2255,7 +2303,7 @@ fn layout_swimlane_partitioned(
         col_of.insert(u, col);
     }
 
-    // 3. 按 (layer, lane_col) 聚合，对同一泳道同层多节点做 2 列微折行，并统计每列最小安全宽度
+    // 3. 按 (layer, lane_col) 聚合；识别分叉 Decision（出度 >= 2 且带长守卫文字）并自适应撑宽泳道与层距
     let lane_count = lane_indices.len();
     let mut cell_subrows: BTreeMap<(usize, usize), Vec<Vec<usize>>> = BTreeMap::new();
     let mut col_content_w = vec![200.0_f64; lane_count];
@@ -2268,8 +2316,75 @@ fn layout_swimlane_partitioned(
         col_content_w[col] = col_content_w[col].max(title_w);
     }
 
+    let mut out_edges_by_node: BTreeMap<usize, Vec<(usize, f64)>> = BTreeMap::new();
+    let mut in_nodes_by_node: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for edge in &diag.edges {
+        let (Some(&u), Some(&v)) = (
+            id_to_idx.get(&edge.source_node_id),
+            id_to_idx.get(&edge.target_node_id),
+        ) else {
+            continue;
+        };
+        if u == v || lane_set.contains(&u) || lane_set.contains(&v) {
+            continue;
+        }
+        let guard_w = estimate_text_width(edge.label.trim(), 7.8);
+        out_edges_by_node.entry(u).or_default().push((v, guard_w));
+        in_nodes_by_node.entry(v).or_default().push(u);
+    }
+
+    let mut lane_has_wide_decision = vec![false; lane_count];
+    let mut lane_branch_gap = vec![36.0_f64; lane_count];
+    let mut col_extra_guard_pad = vec![0.0_f64; lane_count];
+    let mut layer_has_wide_branch = vec![false; max_layer + 1];
+
+    for &u in &non_lane_indices {
+        let el = diag.nodes[u]
+            .element_id
+            .as_deref()
+            .and_then(|id| elements.get(id));
+        let is_decision = matches!(
+            resolve_node_kind(el, &diag.nodes[u]),
+            Some(SemanticKind::Decision | SemanticKind::ChoiceState)
+        );
+        if !is_decision {
+            continue;
+        }
+        let Some(outs) = out_edges_by_node.get(&u) else {
+            continue;
+        };
+        if outs.len() < 2 {
+            continue;
+        }
+        let max_guard_w = outs.iter().map(|(_, gw)| *gw).fold(0.0_f64, f64::max);
+        if max_guard_w < 32.0 {
+            continue;
+        }
+        let d_col = col_of[&u];
+        let d_layer = layer_of.get(&u).copied().unwrap_or(0);
+        let needed_gap = (max_guard_w + 56.0).max(156.0);
+        lane_has_wide_decision[d_col] = true;
+        lane_branch_gap[d_col] = lane_branch_gap[d_col].max(needed_gap);
+        col_extra_guard_pad[d_col] =
+            col_extra_guard_pad[d_col].max((max_guard_w * 0.9).min(140.0));
+        layer_has_wide_branch[d_layer] = true;
+
+        let mut target_lane_counts: BTreeMap<usize, usize> = BTreeMap::new();
+        for &(v, _) in outs {
+            let t_col = col_of[&v];
+            let t_layer = layer_of.get(&v).copied().unwrap_or(0);
+            layer_has_wide_branch[t_layer] = true;
+            *target_lane_counts.entry(t_col).or_insert(0) += 1;
+        }
+        for (t_col, cnt) in target_lane_counts {
+            if cnt >= 2 {
+                lane_has_wide_decision[t_col] = true;
+                lane_branch_gap[t_col] = lane_branch_gap[t_col].max(needed_gap);
+            }
+        }
+    }
+
     let mut layer_subrow_count = vec![1usize; max_layer + 1];
-    let inner_gap = 36.0;
     for l in 0..=max_layer {
         for col in 0..lane_count {
             let mut items: Vec<usize> = non_lane_indices
@@ -2280,13 +2395,49 @@ fn layout_swimlane_partitioned(
             if items.is_empty() {
                 continue;
             }
-            items.sort();
-            let subrows: Vec<Vec<usize>> = items.chunks(2).map(|c| c.to_vec()).collect();
+            // 按跨泳道邻接列重心排序，减少分岔连线交叉
+            items.sort_by(|&a, &b| {
+                let bary = |node_idx: usize| -> f64 {
+                    let mut sum = 0.0;
+                    let mut cnt = 0usize;
+                    if let Some(ins) = in_nodes_by_node.get(&node_idx) {
+                        for &p in ins {
+                            sum += col_of[&p] as f64;
+                            cnt += 1;
+                        }
+                    }
+                    if let Some(outs) = out_edges_by_node.get(&node_idx) {
+                        for &(q, _) in outs {
+                            sum += col_of[&q] as f64;
+                            cnt += 1;
+                        }
+                    }
+                    if cnt == 0 {
+                        col as f64
+                    } else {
+                        sum / cnt as f64
+                    }
+                };
+                bary(a).total_cmp(&bary(b)).then_with(|| a.cmp(&b))
+            });
+
+            let chunk_size = if lane_has_wide_decision[col] && items.len() <= 3 {
+                3
+            } else {
+                2
+            };
+            let cell_gap = lane_branch_gap[col];
+            let subrows: Vec<Vec<usize>> = items.chunks(chunk_size).map(|c| c.to_vec()).collect();
             layer_subrow_count[l] = layer_subrow_count[l].max(subrows.len());
             for sr in &subrows {
                 let w_sum: f64 = sr.iter().map(|&u| diag.nodes[u].w).sum::<f64>()
-                    + inner_gap * (sr.len().saturating_sub(1) as f64);
-                col_content_w[col] = col_content_w[col].max(w_sum);
+                    + cell_gap * (sr.len().saturating_sub(1) as f64);
+                let single_guard_w = if sr.len() == 1 {
+                    diag.nodes[sr[0]].w + col_extra_guard_pad[col]
+                } else {
+                    0.0
+                };
+                col_content_w[col] = col_content_w[col].max(w_sum).max(single_guard_w);
             }
             cell_subrows.insert((l, col), subrows);
         }
@@ -2313,11 +2464,17 @@ fn layout_swimlane_partitioned(
     // 5. 自顶向下排布每一全局层的子节点坐标
     let mut target_pos: Vec<Option<(f64, f64)>> = vec![None; n_count];
     let mut cur_y = CANVAS_MARGIN_Y + CONTAINER_PAD_TOP + 26.0;
-    let row_v_gap = 58.0;
-    let subrow_v_gap = 36.0;
+    let subrow_v_gap = 42.0;
 
     for l in 0..=max_layer {
         let num_sr = layer_subrow_count[l];
+        let row_v_gap = if layer_has_wide_branch[l]
+            || (l + 1 <= max_layer && layer_has_wide_branch[l + 1])
+        {
+            96.0
+        } else {
+            58.0
+        };
         for sr_idx in 0..num_sr {
             let mut sr_max_h = 0.0f64;
             for col in 0..lane_count {
@@ -2327,13 +2484,14 @@ fn layout_swimlane_partitioned(
                 let Some(sr) = subrows.get(sr_idx) else {
                     continue;
                 };
+                let cell_gap = lane_branch_gap[col];
                 let row_w: f64 = sr.iter().map(|&u| diag.nodes[u].w).sum::<f64>()
-                    + inner_gap * (sr.len().saturating_sub(1) as f64);
+                    + cell_gap * (sr.len().saturating_sub(1) as f64);
                 let mut nx = lane_x[col] + (lane_w[col] - row_w) / 2.0;
                 for &u in sr {
                     target_pos[u] = Some((nx, cur_y));
                     sr_max_h = sr_max_h.max(diag.nodes[u].h);
-                    nx += diag.nodes[u].w + inner_gap;
+                    nx += diag.nodes[u].w + cell_gap;
                 }
             }
             if sr_max_h > 0.0 {
@@ -2987,6 +3145,853 @@ fn layout_entity_relationship(
     let _ = right_w;
     apply_positions_with_pinned_protection(diag, &target_pos, preserve_pinned);
     route_orthogonal_edges(diag, elements);
+}
+
+/// 提取节点列表中最长的有向简单 `Decision` 链（至少包含 1 个节点，若存在环则跳过已访问节点）。
+fn extract_longest_decision_chain(
+    decision_indices: &[usize],
+    decision_set: &BTreeSet<usize>,
+    out_edges: &BTreeMap<usize, Vec<(usize, usize)>>,
+) -> Vec<usize> {
+    let mut in_dec_deg: BTreeMap<usize, usize> = decision_indices.iter().map(|&d| (d, 0)).collect();
+    for &u in decision_indices {
+        if let Some(outs) = out_edges.get(&u) {
+            for &(_, v) in outs {
+                if decision_set.contains(&v) && u != v {
+                    *in_dec_deg.entry(v).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+
+    fn dfs_chain(
+        cur: usize,
+        decision_set: &BTreeSet<usize>,
+        out_edges: &BTreeMap<usize, Vec<(usize, usize)>>,
+        visited: &mut BTreeSet<usize>,
+        cur_path: &mut Vec<usize>,
+        best_path: &mut Vec<usize>,
+    ) {
+        if cur_path.len() > best_path.len() {
+            *best_path = cur_path.clone();
+        }
+        if let Some(outs) = out_edges.get(&cur) {
+            for &(_, nxt) in outs {
+                if decision_set.contains(&nxt) && !visited.contains(&nxt) {
+                    visited.insert(nxt);
+                    cur_path.push(nxt);
+                    dfs_chain(nxt, decision_set, out_edges, visited, cur_path, best_path);
+                    cur_path.pop();
+                    visited.remove(&nxt);
+                }
+            }
+        }
+    }
+
+    // 优先从零入度 Decision 起点搜索，确保主干链顺序符合从上到下判定流
+    let mut starts: Vec<usize> = decision_indices
+        .iter()
+        .copied()
+        .filter(|d| in_dec_deg.get(d).copied().unwrap_or(0) == 0)
+        .collect();
+    if starts.is_empty() {
+        starts = decision_indices.to_vec();
+    }
+
+    let mut best_path = Vec::new();
+    for start in starts {
+        let mut visited = BTreeSet::new();
+        visited.insert(start);
+        let mut cur_path = vec![start];
+        dfs_chain(
+            start,
+            decision_set,
+            out_edges,
+            &mut visited,
+            &mut cur_path,
+            &mut best_path,
+        );
+    }
+    best_path
+}
+
+/// 检测流程图是否命中「卫语句判定链」特征：
+/// 无泳道容器，存在 `>= 3` 个串联的 `Decision` 节点，且至少存在 1 个入度 `>= 3` 的 `FinalNode`。
+fn is_guard_chain_flowchart(
+    diag: &DiagramDocument,
+    elements: &BTreeMap<String, SemanticElement>,
+) -> bool {
+    if diag.kind != DiagramKind::Flowchart {
+        return false;
+    }
+    let has_swimlanes = diag.nodes.iter().any(|n| {
+        let el = n.element_id.as_deref().and_then(|id| elements.get(id));
+        resolve_node_kind(el, n) == Some(SemanticKind::Swimlane)
+    });
+    if has_swimlanes {
+        return false;
+    }
+
+    let id_to_idx: BTreeMap<&str, usize> = diag
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.id.as_str(), i))
+        .collect();
+
+    let mut decision_indices = Vec::new();
+    let mut final_set = BTreeSet::new();
+    for (i, n) in diag.nodes.iter().enumerate() {
+        let el = n.element_id.as_deref().and_then(|id| elements.get(id));
+        match resolve_node_kind(el, n) {
+            Some(SemanticKind::Decision) => decision_indices.push(i),
+            Some(SemanticKind::FinalNode | SemanticKind::FinalState) => {
+                final_set.insert(i);
+            }
+            _ => {}
+        }
+    }
+    if decision_indices.len() < 3 || final_set.is_empty() {
+        return false;
+    }
+
+    let decision_set: BTreeSet<usize> = decision_indices.iter().copied().collect();
+    let mut out_edges: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+    let mut final_in_counts: BTreeMap<usize, usize> = BTreeMap::new();
+    for (ei, edge) in diag.edges.iter().enumerate() {
+        let (Some(&u), Some(&v)) = (
+            id_to_idx.get(edge.source_node_id.as_str()),
+            id_to_idx.get(edge.target_node_id.as_str()),
+        ) else {
+            continue;
+        };
+        if u == v {
+            continue;
+        }
+        out_edges.entry(u).or_default().push((ei, v));
+        if final_set.contains(&v) {
+            *final_in_counts.entry(v).or_insert(0) += 1;
+        }
+    }
+
+    let has_converging_final = final_in_counts.values().any(|&cnt| cnt >= 3);
+    if !has_converging_final {
+        return false;
+    }
+
+    let longest_chain = extract_longest_decision_chain(&decision_indices, &decision_set, &out_edges);
+    longest_chain.len() >= 3
+}
+
+/// 卫语句判定链流程图专用对称分层布局：
+/// - 主轴链（`InitialNode` ➔ `Decision` 链 ➔ 主放行分支 ➔ `FinalNode`）沿同一 `center_x` 居中对齐，垂直直连；
+/// - 拦截/豁免旁路动作分列左右并与对应 `Decision` 垂直中心对齐、水平直连（净距 `>= 100px`）；
+/// - 旁路汇入 `FinalNode` 的连线按自上而下分配外侧独立阶梯轨道（`32 + track * 24`），保证 0 交叉/0 撞框/0 平行贴面。
+fn layout_guard_chain_flowchart(
+    diag: &mut DiagramDocument,
+    elements: &BTreeMap<String, SemanticElement>,
+    preserve_pinned: bool,
+) {
+    let n_count = diag.nodes.len();
+    let id_to_idx: BTreeMap<String, usize> = diag
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.id.clone(), i))
+        .collect();
+
+    let mut decision_indices = Vec::new();
+    let mut initial_indices = Vec::new();
+    let mut final_indices = Vec::new();
+    for (i, n) in diag.nodes.iter().enumerate() {
+        let el = n.element_id.as_deref().and_then(|id| elements.get(id));
+        match resolve_node_kind(el, n) {
+            Some(SemanticKind::Decision) => decision_indices.push(i),
+            Some(SemanticKind::InitialNode | SemanticKind::InitialState) => initial_indices.push(i),
+            Some(SemanticKind::FinalNode | SemanticKind::FinalState) => final_indices.push(i),
+            _ => {}
+        }
+    }
+
+    let decision_set: BTreeSet<usize> = decision_indices.iter().copied().collect();
+    let mut out_edges: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+    let mut in_edges: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+    for (ei, edge) in diag.edges.iter().enumerate() {
+        let (Some(&u), Some(&v)) = (
+            id_to_idx.get(&edge.source_node_id),
+            id_to_idx.get(&edge.target_node_id),
+        ) else {
+            continue;
+        };
+        if u == v {
+            continue;
+        }
+        out_edges.entry(u).or_default().push((ei, v));
+        in_edges.entry(v).or_default().push((ei, u));
+    }
+
+    let Some(spine_final) = final_indices
+        .iter()
+        .copied()
+        .max_by_key(|&fi| (in_edges.get(&fi).map(|v| v.len()).unwrap_or(0), usize::MAX - fi))
+    else {
+        layout_sugiyama(diag, elements, preserve_pinned);
+        return;
+    };
+
+    let decision_chain = extract_longest_decision_chain(&decision_indices, &decision_set, &out_edges);
+    if decision_chain.len() < 3 {
+        layout_sugiyama(diag, elements, preserve_pinned);
+        return;
+    }
+
+    let mut placed_set: BTreeSet<usize> = BTreeSet::new();
+    let mut spine_edges: BTreeSet<usize> = BTreeSet::new();
+
+    // 1. 提取主轴头部（InitialNode 及前置单步动作）
+    let mut pre_spine: Vec<usize> = Vec::new();
+    let mut cur_head = decision_chain[0];
+    for _ in 0..3 {
+        let Some(ins) = in_edges.get(&cur_head) else {
+            break;
+        };
+        let cand = ins
+            .iter()
+            .copied()
+            .filter(|&(_, u)| {
+                u != spine_final && !decision_set.contains(&u) && !pre_spine.contains(&u)
+            })
+            .max_by_key(|&(_, u)| initial_indices.contains(&u) as usize);
+        let Some((ei, prev_u)) = cand else {
+            break;
+        };
+        pre_spine.push(prev_u);
+        spine_edges.insert(ei);
+        cur_head = prev_u;
+        if initial_indices.contains(&prev_u) {
+            break;
+        }
+    }
+    pre_spine.reverse();
+    if pre_spine.is_empty() && !initial_indices.is_empty() {
+        pre_spine.push(initial_indices[0]);
+    }
+
+    // 统计前几级主干边的多数标签（用于末级判定区分放行分支与拦截旁路）
+    let mut spine_label_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for pair in decision_chain.windows(2) {
+        if let Some(outs) = out_edges.get(&pair[0]) {
+            if let Some((ei, _)) = outs.iter().find(|&&(_, v)| v == pair[1]) {
+                spine_edges.insert(*ei);
+                let lbl = diag.edges[*ei].label.trim();
+                if !lbl.is_empty() {
+                    *spine_label_counts.entry(lbl).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    let majority_spine_label: Option<String> = spine_label_counts
+        .into_iter()
+        .max_by_key(|&(_, c)| c)
+        .map(|(s, _)| s.to_string());
+
+    for &u in &pre_spine {
+        placed_set.insert(u);
+    }
+    for &d in &decision_chain {
+        placed_set.insert(d);
+    }
+    placed_set.insert(spine_final);
+
+    // 2. 提取主轴尾部（末级 Decision -> 主放行分支 -> spine_final）
+    let last_dec = *decision_chain.last().unwrap();
+    let mut post_spine: Vec<usize> = Vec::new();
+    if let Some(last_outs) = out_edges.get(&last_dec) {
+        if let Some(&(ei, _)) = last_outs.iter().find(|&&(_, v)| v == spine_final) {
+            spine_edges.insert(ei);
+        } else {
+            let score_pass_branch = |ei: usize, target: usize| -> i32 {
+                let lbl = diag.edges[ei].label.trim().to_ascii_lowercase();
+                let el = diag.nodes[target]
+                    .element_id
+                    .as_deref()
+                    .and_then(|id| elements.get(id));
+                let title = node_display_title(el, &diag.nodes[target]).to_ascii_lowercase();
+                let mut sc = 0i32;
+                let pass_kw = [
+                    "放行", "通过", "正常", "合法", "有效", "允许", "成功", "执行", "完成",
+                    "继续", "提交", "创建", "pass", "allow", "accept", "success", "normal",
+                    "proceed", "grant", "valid",
+                ];
+                let reject_kw = [
+                    "拦截", "拒绝", "失败", "异常", "无效", "错误", "阻断", "驳回", "终止",
+                    "退回", "超时", "豁免", "跳过", "降级", "reject", "deny", "block", "fail",
+                    "abort", "error", "invalid", "skip", "exempt",
+                ];
+                for kw in pass_kw {
+                    if lbl.contains(kw) || title.contains(kw) {
+                        sc += 4;
+                    }
+                }
+                for kw in reject_kw {
+                    if lbl.contains(kw) || title.contains(kw) {
+                        sc -= 5;
+                    }
+                }
+                if let Some(maj) = &majority_spine_label {
+                    if diag.edges[ei].label.trim() == maj {
+                        sc += 3;
+                    }
+                }
+                if out_edges
+                    .get(&target)
+                    .is_some_and(|v| v.iter().any(|&(_, nxt)| nxt == spine_final))
+                {
+                    sc += 1;
+                }
+                sc
+            };
+
+            let cand = last_outs
+                .iter()
+                .copied()
+                .filter(|&(_, v)| !placed_set.contains(&v))
+                .max_by(|&(ei_a, va), &(ei_b, vb)| {
+                    score_pass_branch(ei_a, va)
+                        .cmp(&score_pass_branch(ei_b, vb))
+                        .then_with(|| vb.cmp(&va))
+                });
+            if let Some((ei_first, mut cur_post)) = cand {
+                spine_edges.insert(ei_first);
+                for _ in 0..3 {
+                    if cur_post == spine_final || placed_set.contains(&cur_post) {
+                        break;
+                    }
+                    post_spine.push(cur_post);
+                    placed_set.insert(cur_post);
+                    let Some(outs) = out_edges.get(&cur_post) else {
+                        break;
+                    };
+                    if let Some(&(ei_fin, _)) = outs.iter().find(|&&(_, v)| v == spine_final) {
+                        spine_edges.insert(ei_fin);
+                        break;
+                    }
+                    if let Some(&(ei_nxt, nxt)) =
+                        outs.iter().find(|&&(_, v)| !placed_set.contains(&v))
+                    {
+                        spine_edges.insert(ei_nxt);
+                        cur_post = nxt;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut spine_nodes: Vec<usize> = Vec::new();
+    spine_nodes.extend(pre_spine);
+    spine_nodes.extend(decision_chain.iter().copied());
+    spine_nodes.extend(post_spine);
+    spine_nodes.push(spine_final);
+
+    // 3. 为每个 Decision 收集左右旁路动作链及直达 FinalNode 的旁路边
+    #[derive(Clone)]
+    struct SideBranch {
+        nodes: Vec<usize>,
+        branch_edges: Vec<usize>, // dec -> n0, n0 -> n1, ...
+        to_final_edge: Option<usize>,
+    }
+
+    let mut left_branches: BTreeMap<usize, SideBranch> = BTreeMap::new();
+    let mut right_branches: BTreeMap<usize, SideBranch> = BTreeMap::new();
+    let mut direct_bypasses: Vec<(usize, usize, bool)> = Vec::new(); // (dec_node, edge_idx, go_left)
+
+    for &d in &decision_chain {
+        let Some(outs) = out_edges.get(&d) else {
+            continue;
+        };
+        let mut side_outs: Vec<(usize, usize)> = outs
+            .iter()
+            .copied()
+            .filter(|&(ei, _)| !spine_edges.contains(&ei))
+            .collect();
+        side_outs.sort_by_key(|&(ei, _)| ei);
+
+        for (ei, target) in side_outs {
+            if target == spine_final {
+                let go_left = !left_branches.contains_key(&d);
+                direct_bypasses.push((d, ei, go_left));
+                continue;
+            }
+            if placed_set.contains(&target) {
+                continue;
+            }
+            let mut chain_nodes = Vec::new();
+            let mut chain_edges = vec![ei];
+            let mut to_final_edge = None;
+            let mut cur = target;
+            for _ in 0..3 {
+                if placed_set.contains(&cur) {
+                    break;
+                }
+                chain_nodes.push(cur);
+                placed_set.insert(cur);
+                let Some(c_outs) = out_edges.get(&cur) else {
+                    break;
+                };
+                if let Some(&(ei_fin, _)) = c_outs.iter().find(|&&(_, v)| v == spine_final) {
+                    to_final_edge = Some(ei_fin);
+                    break;
+                }
+                if let Some(&(ei_nxt, nxt)) =
+                    c_outs.iter().find(|&&(_, v)| !placed_set.contains(&v))
+                {
+                    chain_edges.push(ei_nxt);
+                    cur = nxt;
+                } else {
+                    break;
+                }
+            }
+            if !chain_nodes.is_empty() {
+                let sb = SideBranch {
+                    nodes: chain_nodes,
+                    branch_edges: chain_edges,
+                    to_final_edge,
+                };
+                if !left_branches.contains_key(&d) {
+                    left_branches.insert(d, sb);
+                } else if !right_branches.contains_key(&d) {
+                    right_branches.insert(d, sb);
+                }
+            }
+        }
+    }
+
+    // 4. 计算对称坐标表
+    let mut left_track_count = left_branches
+        .values()
+        .filter(|b| b.to_final_edge.is_some())
+        .count()
+        + direct_bypasses.iter().filter(|&&(_, _, l)| l).count();
+    let right_track_count = right_branches
+        .values()
+        .filter(|b| b.to_final_edge.is_some())
+        .count()
+        + direct_bypasses.iter().filter(|&&(_, _, l)| !l).count();
+    let has_left_nodes = !left_branches.is_empty();
+    if left_track_count == 0 && has_left_nodes {
+        left_track_count = 1;
+    }
+
+    let chain_total_w = |nodes: &[usize]| -> f64 {
+        nodes.iter().map(|&u| diag.nodes[u].w).sum::<f64>()
+            + 48.0 * (nodes.len().saturating_sub(1) as f64)
+    };
+    let max_spine_w = spine_nodes
+        .iter()
+        .map(|&u| diag.nodes[u].w)
+        .fold(120.0_f64, f64::max);
+    let max_left_w = left_branches
+        .values()
+        .map(|b| chain_total_w(&b.nodes))
+        .fold(0.0_f64, f64::max);
+
+    let side_gap = 120.0_f64; // >= 100px 净间隔以清晰容纳 是/否 文字
+    let left_track_pad = if left_track_count > 0 {
+        32.0 + (left_track_count.saturating_sub(1) as f64) * 24.0 + 24.0
+    } else {
+        0.0
+    };
+    let min_left = CANVAS_MARGIN_X + left_track_pad;
+    let left_col_right_x = min_left + max_left_w;
+    let center_x = if max_left_w > 0.0 || left_track_count > 0 {
+        left_col_right_x + side_gap + max_spine_w / 2.0
+    } else {
+        CANVAS_MARGIN_X + max_spine_w / 2.0 + 40.0
+    };
+    let right_col_left_x = center_x + max_spine_w / 2.0 + side_gap;
+
+    let mut row_heights = Vec::with_capacity(spine_nodes.len());
+    for &su in &spine_nodes {
+        let mut h = diag.nodes[su].h;
+        if let Some(lb) = left_branches.get(&su) {
+            for &u in &lb.nodes {
+                h = h.max(diag.nodes[u].h);
+            }
+        }
+        if let Some(rb) = right_branches.get(&su) {
+            for &u in &rb.nodes {
+                h = h.max(diag.nodes[u].h);
+            }
+        }
+        row_heights.push(h);
+    }
+
+    let max_lr = left_track_count.max(right_track_count);
+    let final_v_gap = 64.0_f64.max((max_lr as f64 / 2.0) * 24.0 + 48.0);
+    let normal_v_gap = 64.0_f64;
+
+    let mut row_cys = Vec::with_capacity(spine_nodes.len());
+    let mut cur_y = CANVAS_MARGIN_Y;
+    for (r, &rh) in row_heights.iter().enumerate() {
+        row_cys.push(cur_y + rh / 2.0);
+        let gap = if r + 2 == spine_nodes.len() {
+            final_v_gap
+        } else {
+            normal_v_gap
+        };
+        cur_y += rh + gap;
+    }
+
+    let mut target_pos: Vec<Option<(f64, f64)>> = vec![None; n_count];
+    for (r, &su) in spine_nodes.iter().enumerate() {
+        let cy = row_cys[r];
+        target_pos[su] = Some((center_x - diag.nodes[su].w / 2.0, cy - diag.nodes[su].h / 2.0));
+        if let Some(lb) = left_branches.get(&su) {
+            let mut rx = left_col_right_x;
+            for &u in &lb.nodes {
+                let x = rx - diag.nodes[u].w;
+                target_pos[u] = Some((x, cy - diag.nodes[u].h / 2.0));
+                rx = x - 48.0;
+            }
+        }
+        if let Some(rb) = right_branches.get(&su) {
+            let mut lx = right_col_left_x;
+            for &u in &rb.nodes {
+                target_pos[u] = Some((lx, cy - diag.nodes[u].h / 2.0));
+                lx += diag.nodes[u].w + 48.0;
+            }
+        }
+    }
+
+    // 放置未纳入卫语句主轴/旁路的辅助节点（如 Note / Text / 孤立节点）
+    let extra_nodes: Vec<usize> = (0..n_count).filter(|i| !placed_set.contains(i)).collect();
+    if !extra_nodes.is_empty() {
+        let extra_y = cur_y + (max_lr as f64 / 2.0) * 24.0 + 24.0;
+        let mut ex = min_left;
+        for u in extra_nodes {
+            target_pos[u] = Some((ex, extra_y));
+            ex += diag.nodes[u].w + 48.0;
+        }
+    }
+
+    apply_positions_with_pinned_protection(diag, &target_pos, preserve_pinned);
+
+    // 检查是否因 pinned 节点导致相对对齐被破坏；若被破坏则回退通用正交路由保证不穿模
+    let pinned_deviated = preserve_pinned
+        && diag.nodes.iter().enumerate().any(|(i, n)| {
+            n.pinned
+                && target_pos[i].is_some_and(|(tx, ty)| {
+                    (n.x - tx).abs() > 2.0 || (n.y - ty).abs() > 2.0
+                })
+        });
+    if pinned_deviated {
+        route_orthogonal_edges(diag, elements);
+        return;
+    }
+
+    // 5. 生成卫语句专属零交叉/零平行贴面精确折线 waypoints
+    let mut routed_edges: BTreeSet<usize> = BTreeSet::new();
+
+    // 5.1 主轴垂直相邻直连（2 点纯垂直）
+    for pair in spine_nodes.windows(2) {
+        let (u, v) = (pair[0], pair[1]);
+        if let Some(outs) = out_edges.get(&u) {
+            for &(ei, target) in outs {
+                if target == v {
+                    let nu = &diag.nodes[u];
+                    let nv = &diag.nodes[v];
+                    let cx = nu.x + nu.w / 2.0;
+                    diag.edges[ei].waypoints = vec![
+                        Point2D { x: cx, y: nu.y + nu.h },
+                        Point2D { x: cx, y: nv.y },
+                    ];
+                    routed_edges.insert(ei);
+                }
+            }
+        }
+    }
+
+    // 5.2 左右水平分支直连（2 点纯水平）
+    for (&d, lb) in &left_branches {
+        let mut prev = d;
+        for (pos, &u) in lb.nodes.iter().enumerate() {
+            let ei = lb.branch_edges[pos];
+            let np = &diag.nodes[prev];
+            let nu = &diag.nodes[u];
+            let cy = np.y + np.h / 2.0;
+            diag.edges[ei].waypoints = vec![
+                Point2D { x: np.x, y: cy },
+                Point2D { x: nu.x + nu.w, y: cy },
+            ];
+            routed_edges.insert(ei);
+            prev = u;
+        }
+    }
+    for (&d, rb) in &right_branches {
+        let mut prev = d;
+        for (pos, &u) in rb.nodes.iter().enumerate() {
+            let ei = rb.branch_edges[pos];
+            let np = &diag.nodes[prev];
+            let nu = &diag.nodes[u];
+            let cy = np.y + np.h / 2.0;
+            diag.edges[ei].waypoints = vec![
+                Point2D { x: np.x + np.w, y: cy },
+                Point2D { x: nu.x, y: cy },
+            ];
+            routed_edges.insert(ei);
+            prev = u;
+        }
+    }
+
+    // 5.3 汇入 FinalNode 的外侧独立阶梯轨道（自上而下有序排布，避免交叉与平行贴面）
+    struct OuterTrackJob {
+        edge_idx: usize,
+        exit_node: usize,
+    }
+
+    let mut left_jobs: Vec<OuterTrackJob> = Vec::new();
+    let mut right_jobs: Vec<OuterTrackJob> = Vec::new();
+
+    for &d in &decision_chain {
+        if let Some(lb) = left_branches.get(&d) {
+            if let (Some(ei), Some(&outer_u)) = (lb.to_final_edge, lb.nodes.last()) {
+                left_jobs.push(OuterTrackJob {
+                    edge_idx: ei,
+                    exit_node: outer_u,
+                });
+            }
+        }
+        if let Some(rb) = right_branches.get(&d) {
+            if let (Some(ei), Some(&outer_u)) = (rb.to_final_edge, rb.nodes.last()) {
+                right_jobs.push(OuterTrackJob {
+                    edge_idx: ei,
+                    exit_node: outer_u,
+                });
+            }
+        }
+    }
+    for &(d, ei, go_left) in &direct_bypasses {
+        let job = OuterTrackJob {
+            edge_idx: ei,
+            exit_node: d,
+        };
+        if go_left {
+            left_jobs.push(job);
+        } else {
+            right_jobs.push(job);
+        }
+    }
+
+    left_jobs.sort_by(|a, b| {
+        let ya = diag.nodes[a.exit_node].y + diag.nodes[a.exit_node].h / 2.0;
+        let yb = diag.nodes[b.exit_node].y + diag.nodes[b.exit_node].h / 2.0;
+        ya.total_cmp(&yb).then_with(|| a.edge_idx.cmp(&b.edge_idx))
+    });
+    right_jobs.sort_by(|a, b| {
+        let ya = diag.nodes[a.exit_node].y + diag.nodes[a.exit_node].h / 2.0;
+        let yb = diag.nodes[b.exit_node].y + diag.nodes[b.exit_node].h / 2.0;
+        ya.total_cmp(&yb).then_with(|| a.edge_idx.cmp(&b.edge_idx))
+    });
+
+    let fin = &diag.nodes[spine_final];
+    let final_rect: Rect = (fin.x, fin.y, fin.w, fin.h);
+    let final_cx = fin.x + fin.w / 2.0;
+    let final_cy = fin.y + fin.h / 2.0;
+
+    if !left_jobs.is_empty() {
+        let l_cnt = left_jobs.len();
+        let actual_min_left = left_jobs
+            .iter()
+            .map(|j| diag.nodes[j.exit_node].x)
+            .fold(f64::INFINITY, f64::min);
+        for (k, job) in left_jobs.iter().enumerate() {
+            // k=0（最上方）走最外侧轨道，k=l_cnt-1（最下方）走最内侧轨道 x = actual_min_left - 32
+            let outer_rank = l_cnt - 1 - k;
+            let track_x = actual_min_left - 32.0 - outer_rank as f64 * 24.0;
+            let ex_node = &diag.nodes[job.exit_node];
+            let exit_x = ex_node.x;
+            let exit_y = ex_node.y + ex_node.h / 2.0;
+
+            let pts = if l_cnt == 1 {
+                vec![
+                    Point2D { x: exit_x, y: exit_y },
+                    Point2D { x: track_x, y: exit_y },
+                    Point2D { x: track_x, y: final_cy },
+                    Point2D { x: final_rect.0, y: final_cy },
+                ]
+            } else if l_cnt == 2 {
+                // 最下方(k=1, 内轨)走上入点 final_cy-10，最上方(k=0, 外轨)走下入点 final_cy+10，间距 20px 且零交叉
+                let bus_y = if k == 0 {
+                    final_cy + 10.0
+                } else {
+                    final_cy - 10.0
+                };
+                vec![
+                    Point2D { x: exit_x, y: exit_y },
+                    Point2D { x: track_x, y: exit_y },
+                    Point2D { x: track_x, y: bus_y },
+                    Point2D { x: final_rect.0, y: bus_y },
+                ]
+            } else {
+                let bus_y =
+                    final_cy + (outer_rank as f64 - (l_cnt as f64 - 1.0) / 2.0) * 24.0;
+                let fan_x = final_rect.0 - 18.0;
+                let entry =
+                    clip_ray_to_rect_coords(final_cx, final_cy, fan_x, bus_y, final_rect);
+                vec![
+                    Point2D { x: exit_x, y: exit_y },
+                    Point2D { x: track_x, y: exit_y },
+                    Point2D { x: track_x, y: bus_y },
+                    Point2D { x: fan_x, y: bus_y },
+                    entry,
+                ]
+            };
+            diag.edges[job.edge_idx].waypoints = pts;
+            routed_edges.insert(job.edge_idx);
+        }
+    }
+
+    if !right_jobs.is_empty() {
+        let r_cnt = right_jobs.len();
+        let actual_max_right = right_jobs
+            .iter()
+            .map(|j| diag.nodes[j.exit_node].x + diag.nodes[j.exit_node].w)
+            .fold(f64::NEG_INFINITY, f64::max);
+        for (k, job) in right_jobs.iter().enumerate() {
+            let outer_rank = r_cnt - 1 - k;
+            let track_x = actual_max_right + 32.0 + outer_rank as f64 * 24.0;
+            let ex_node = &diag.nodes[job.exit_node];
+            let exit_x = ex_node.x + ex_node.w;
+            let exit_y = ex_node.y + ex_node.h / 2.0;
+
+            let pts = if r_cnt == 1 {
+                vec![
+                    Point2D { x: exit_x, y: exit_y },
+                    Point2D { x: track_x, y: exit_y },
+                    Point2D { x: track_x, y: final_cy },
+                    Point2D {
+                        x: final_rect.0 + final_rect.2,
+                        y: final_cy,
+                    },
+                ]
+            } else if r_cnt == 2 {
+                let bus_y = if k == 0 {
+                    final_cy + 10.0
+                } else {
+                    final_cy - 10.0
+                };
+                vec![
+                    Point2D { x: exit_x, y: exit_y },
+                    Point2D { x: track_x, y: exit_y },
+                    Point2D { x: track_x, y: bus_y },
+                    Point2D {
+                        x: final_rect.0 + final_rect.2,
+                        y: bus_y,
+                    },
+                ]
+            } else {
+                let bus_y =
+                    final_cy + (outer_rank as f64 - (r_cnt as f64 - 1.0) / 2.0) * 24.0;
+                let fan_x = final_rect.0 + final_rect.2 + 18.0;
+                let entry =
+                    clip_ray_to_rect_coords(final_cx, final_cy, fan_x, bus_y, final_rect);
+                vec![
+                    Point2D { x: exit_x, y: exit_y },
+                    Point2D { x: track_x, y: exit_y },
+                    Point2D { x: track_x, y: bus_y },
+                    Point2D { x: fan_x, y: bus_y },
+                    entry,
+                ]
+            };
+            diag.edges[job.edge_idx].waypoints = pts;
+            routed_edges.insert(job.edge_idx);
+        }
+    }
+
+    // 5.4 为其余未覆盖辅助边（如 NoteLink）补充简洁端点路径，避免干扰已布好的阶梯轨道
+    let mut routed_segs: Vec<(Point2D, Point2D)> = Vec::new();
+    for &ei in &routed_edges {
+        for w in diag.edges[ei].waypoints.windows(2) {
+            routed_segs.push((w[0], w[1]));
+        }
+    }
+    let all_rects: Vec<(String, Rect)> = diag
+        .nodes
+        .iter()
+        .map(|n| (n.id.clone(), (n.x, n.y, n.w, n.h)))
+        .collect();
+    for ei in 0..diag.edges.len() {
+        if routed_edges.contains(&ei) {
+            continue;
+        }
+        let edge = &diag.edges[ei];
+        if edge.source_node_id == edge.target_node_id {
+            diag.edges[ei].waypoints.clear();
+            continue;
+        }
+        let (Some(&su), Some(&tu)) = (
+            id_to_idx.get(&edge.source_node_id),
+            id_to_idx.get(&edge.target_node_id),
+        ) else {
+            continue;
+        };
+        let sr: Rect = (
+            diag.nodes[su].x,
+            diag.nodes[su].y,
+            diag.nodes[su].w,
+            diag.nodes[su].h,
+        );
+        let tr: Rect = (
+            diag.nodes[tu].x,
+            diag.nodes[tu].y,
+            diag.nodes[tu].w,
+            diag.nodes[tu].h,
+        );
+        let scx = sr.0 + sr.2 / 2.0;
+        let scy = sr.1 + sr.3 / 2.0;
+        let tcx = tr.0 + tr.2 / 2.0;
+        let tcy = tr.1 + tr.3 / 2.0;
+        if edge.style == EdgeRouteStyle::Straight {
+            let p0 = clip_ray_to_rect_coords(scx, scy, tcx, tcy, sr);
+            let p1 = clip_ray_to_rect_coords(tcx, tcy, scx, scy, tr);
+            diag.edges[ei].waypoints = vec![p0, p1];
+            continue;
+        }
+        let vc = tr.1 >= sr.1 + sr.3 - 4.0 || sr.1 >= tr.1 + tr.3 - 4.0;
+        let (sx, sy, tx, ty, mid) = if vc {
+            let sy = if tcy >= scy { sr.1 + sr.3 } else { sr.1 };
+            let ty = if tcy >= scy { tr.1 } else { tr.1 + tr.3 };
+            (scx, sy, tcx, ty, (sy + ty) / 2.0)
+        } else {
+            let sx = if tcx >= scx { sr.0 + sr.2 } else { sr.0 };
+            let tx = if tcx >= scx { tr.0 } else { tr.0 + tr.2 };
+            (sx, scy, tx, tcy, (sx + tx) / 2.0)
+        };
+        let plan = OrthoEdgePlan {
+            vertical_clear: vc,
+            sx,
+            sy,
+            tx,
+            ty,
+            mid_coord: mid,
+            track_idx: 0,
+        };
+        let pts = compute_orthogonal_waypoints(
+            &diag.edges[ei],
+            sr,
+            tr,
+            plan,
+            &all_rects,
+            &routed_segs,
+            true,
+        );
+        for w in pts.windows(2) {
+            routed_segs.push((w[0], w[1]));
+        }
+        diag.edges[ei].waypoints = pts;
+    }
 }
 
 /// 分支 5：Sugiyama 分层有向图布局（支持自底向上复合父容器与自适应网格折行）。
@@ -4240,11 +5245,18 @@ fn route_orthogonal_edges(
                 }
 
                 let num_tracks = track_intervals.len();
-                let half_span = ((num_tracks as f64 - 1.0) / 2.0) * TRACK_GAP;
-                let center_coord = if shared_hi - shared_lo >= half_span * 2.0 + 16.0 {
+                let avail_span = shared_hi - shared_lo;
+                let track_gap =
+                    if num_tracks > 1 && avail_span >= 34.0 + (num_tracks as f64 - 1.0) * 14.0 {
+                        ((avail_span - 34.0) / (num_tracks as f64 - 1.0)).min(TRACK_GAP)
+                    } else {
+                        TRACK_GAP
+                    };
+                let half_span = ((num_tracks as f64 - 1.0) / 2.0) * track_gap;
+                let center_coord = if avail_span >= half_span * 2.0 + 34.0 {
                     raw_center.clamp(
-                        shared_lo + 8.0 + half_span,
-                        shared_hi - 8.0 - half_span,
+                        shared_lo + 17.0 + half_span,
+                        shared_hi - 17.0 - half_span,
                     )
                 } else {
                     raw_center
@@ -4259,7 +5271,7 @@ fn route_orthogonal_edges(
                             let p = plans[&edge_idx];
                             let slot = perm[t_idx];
                             let mid = center_coord
-                                + (slot as f64 - (num_tracks as f64 - 1.0) / 2.0) * TRACK_GAP;
+                                + (slot as f64 - (num_tracks as f64 - 1.0) / 2.0) * track_gap;
                             if p.vertical_clear {
                                 vec![
                                     Point2D { x: p.sx, y: p.sy },
@@ -4314,7 +5326,7 @@ fn route_orthogonal_edges(
                 for (edge_idx, t_idx) in assigned_track {
                     let phys_slot = perm[t_idx];
                     if let Some(plan) = plans.get_mut(&edge_idx) {
-                        let offset = (phys_slot as f64 - (num_tracks as f64 - 1.0) / 2.0) * TRACK_GAP;
+                        let offset = (phys_slot as f64 - (num_tracks as f64 - 1.0) / 2.0) * track_gap;
                         plan.mid_coord = center_coord + offset;
                         plan.track_idx = phys_slot;
                     }
@@ -5055,6 +6067,216 @@ fn compute_orthogonal_waypoints(
     })
 }
 
+/// 图表确定性几何审计体检结果（供静态规则门禁与自动布局自测调用）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DiagramGeometryAudit {
+    /// 非容器且不互为父子的图元矩形真实重叠数（容差 `> 4.0px`）。
+    pub node_overlaps: usize,
+    /// 非自环且已有 2+ 点折线穿过非端点非容器节点内芯数量。
+    pub edge_node_pierces: usize,
+    /// 非自环、非时序、非时间波形图的边线段严格真交叉数量。
+    pub edge_crossings: usize,
+    /// 同方向平行线段间距 `< 12.0px` 且重叠长度 `> 20.0px` 的数量。
+    pub close_parallel_segments: usize,
+    /// 非容器、非纯注释节点数量。
+    pub core_node_count: usize,
+    /// 图表边总数。
+    pub edge_count: usize,
+}
+
+/// 判断两条二维线段是否在严格内点处产生真交叉（距离各自端点均 `> 1.0px`）。
+fn segments_strictly_intersect(a0: Point2D, a1: Point2D, b0: Point2D, b1: Point2D) -> bool {
+    let d1x = a1.x - a0.x;
+    let d1y = a1.y - a0.y;
+    let d2x = b1.x - b0.x;
+    let d2y = b1.y - b0.y;
+    let len_a = (d1x * d1x + d1y * d1y).sqrt();
+    let len_b = (d2x * d2x + d2y * d2y).sqrt();
+    if len_a < 2.0 || len_b < 2.0 {
+        return false;
+    }
+    let denom = d1x * d2y - d1y * d2x;
+    if denom.abs() < 1e-6 * len_a * len_b {
+        return false;
+    }
+    let dx = b0.x - a0.x;
+    let dy = b0.y - a0.y;
+    let t = (dx * d2y - dy * d2x) / denom;
+    let u = (dx * d1y - dy * d1x) / denom;
+    t * len_a > 1.0 && (1.0 - t) * len_a > 1.0 && u * len_b > 1.0 && (1.0 - u) * len_b > 1.0
+}
+
+/// 判断两条平行线段是否间距 `< 12.0px` 且投影重叠长度 `> 20.0px`。
+fn segments_close_parallel(a0: Point2D, a1: Point2D, b0: Point2D, b1: Point2D) -> bool {
+    let d1x = a1.x - a0.x;
+    let d1y = a1.y - a0.y;
+    let d2x = b1.x - b0.x;
+    let d2y = b1.y - b0.y;
+    let len_a = (d1x * d1x + d1y * d1y).sqrt();
+    let len_b = (d2x * d2x + d2y * d2y).sqrt();
+    if len_a <= 20.0 || len_b <= 20.0 {
+        return false;
+    }
+    let ua = (d1x / len_a, d1y / len_a);
+    let ub = (d2x / len_b, d2y / len_b);
+    let dot = (ua.0 * ub.0 + ua.1 * ub.1).abs();
+    if dot < 0.999 {
+        return false;
+    }
+    let perp0 = ((b0.x - a0.x) * (-ua.1) + (b0.y - a0.y) * ua.0).abs();
+    let perp1 = ((b1.x - a0.x) * (-ua.1) + (b1.y - a0.y) * ua.0).abs();
+    if perp0.max(perp1) >= 12.0 {
+        return false;
+    }
+    let pb0 = (b0.x - a0.x) * ua.0 + (b0.y - a0.y) * ua.1;
+    let pb1 = (b1.x - a0.x) * ua.0 + (b1.y - a0.y) * ua.1;
+    let overlap = len_a.min(pb0.max(pb1)) - 0.0_f64.max(pb0.min(pb1));
+    overlap > 20.0
+}
+
+/// 对图表执行确定性几何审计体检，返回重叠、穿芯、交叉与贴面冲突统计。
+pub fn audit_diagram_geometry(
+    diag: &DiagramDocument,
+    elements: &BTreeMap<String, SemanticElement>,
+) -> DiagramGeometryAudit {
+    let parent_ids: BTreeSet<&str> = diag
+        .nodes
+        .iter()
+        .filter_map(|n| n.parent_node_id.as_deref())
+        .collect();
+
+    let mut is_container = Vec::with_capacity(diag.nodes.len());
+    let mut is_timing_track = Vec::with_capacity(diag.nodes.len());
+    let mut core_node_count = 0usize;
+
+    for n in &diag.nodes {
+        let el = n.element_id.as_deref().and_then(|id| elements.get(id));
+        let kind = resolve_node_kind(el, n);
+        let container = is_container_node(el, n)
+            || is_combined_fragment(el, n)
+            || parent_ids.contains(n.id.as_str());
+        let timing_track = diag.kind == DiagramKind::Timing
+            && matches!(kind, Some(SemanticKind::Lifeline | SemanticKind::Actor));
+        let note_or_text = matches!(kind, Some(SemanticKind::Note | SemanticKind::Text));
+        if !container && !note_or_text {
+            core_node_count += 1;
+        }
+        is_container.push(container);
+        is_timing_track.push(timing_track);
+    }
+
+    // 1. 节点真实重叠数（非容器、不互为父子、宽高重叠均 > 4.0px）
+    let mut node_overlaps = 0usize;
+    for i in 0..diag.nodes.len() {
+        if is_container[i] {
+            continue;
+        }
+        let a = &diag.nodes[i];
+        for j in (i + 1)..diag.nodes.len() {
+            if is_container[j] {
+                continue;
+            }
+            let b = &diag.nodes[j];
+            if a.parent_node_id.as_deref() == Some(b.id.as_str())
+                || b.parent_node_id.as_deref() == Some(a.id.as_str())
+            {
+                continue;
+            }
+            let ox = (a.x + a.w).min(b.x + b.w) - a.x.max(b.x);
+            let oy = (a.y + a.h).min(b.y + b.h) - a.y.max(b.y);
+            if ox > 4.0 && oy > 4.0 {
+                node_overlaps += 1;
+            }
+        }
+    }
+
+    let node_rects: BTreeMap<&str, Rect> = diag
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), (n.x, n.y, n.w, n.h)))
+        .collect();
+
+    // 2. 非自环且已有 2+ 点折线穿过非端点非容器节点内芯数量
+    let mut edge_node_pierces = 0usize;
+    for edge in &diag.edges {
+        if edge.source_node_id == edge.target_node_id || edge.waypoints.len() < 2 {
+            continue;
+        }
+        for (idx, n) in diag.nodes.iter().enumerate() {
+            if is_container[idx]
+                || is_timing_track[idx]
+                || n.id == edge.source_node_id
+                || n.id == edge.target_node_id
+            {
+                continue;
+            }
+            let r: Rect = (n.x, n.y, n.w, n.h);
+            if edge
+                .waypoints
+                .windows(2)
+                .any(|w| segment_hits_rect_any_angle(w[0], w[1], r, -2.0))
+            {
+                edge_node_pierces += 1;
+            }
+        }
+    }
+
+    // 3. 边线段严格真交叉 & 同方向近距平行重叠线段检查
+    let is_seq_or_timing = matches!(diag.kind, DiagramKind::Sequence | DiagramKind::Timing);
+    let mut edge_polylines: Vec<Vec<Point2D>> = Vec::new();
+    for edge in &diag.edges {
+        if edge.source_node_id == edge.target_node_id {
+            continue;
+        }
+        if edge.waypoints.len() >= 2 {
+            edge_polylines.push(edge.waypoints.clone());
+        } else if !is_seq_or_timing {
+            if let (Some(&sr), Some(&tr)) = (
+                node_rects.get(edge.source_node_id.as_str()),
+                node_rects.get(edge.target_node_id.as_str()),
+            ) {
+                edge_polylines.push(vec![
+                    Point2D {
+                        x: sr.0 + sr.2 / 2.0,
+                        y: sr.1 + sr.3 / 2.0,
+                    },
+                    Point2D {
+                        x: tr.0 + tr.2 / 2.0,
+                        y: tr.1 + tr.3 / 2.0,
+                    },
+                ]);
+            }
+        }
+    }
+
+    let mut edge_crossings = 0usize;
+    let mut close_parallel_segments = 0usize;
+    for i in 0..edge_polylines.len() {
+        for j in (i + 1)..edge_polylines.len() {
+            for wa in edge_polylines[i].windows(2) {
+                for wb in edge_polylines[j].windows(2) {
+                    if !is_seq_or_timing && segments_strictly_intersect(wa[0], wa[1], wb[0], wb[1])
+                    {
+                        edge_crossings += 1;
+                    }
+                    if segments_close_parallel(wa[0], wa[1], wb[0], wb[1]) {
+                        close_parallel_segments += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    DiagramGeometryAudit {
+        node_overlaps,
+        edge_node_pierces,
+        edge_crossings,
+        close_parallel_segments,
+        core_node_count,
+        edge_count: diag.edges.len(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5491,5 +6713,329 @@ mod tests {
                 "Actor<->UseCase 直线不应穿透子用例椭圆"
             );
         }
+    }
+
+    #[test]
+    fn guard_chain_flowchart_five_gates_symmetric_zero_conflicts() {
+        let mut doc = ProjectDocument::new("p_guard", "GuardChainFlow", "");
+        doc.elements.insert(
+            "init".into(),
+            SemanticElement::minimal("init", SemanticKind::InitialNode, "开始"),
+        );
+        doc.elements.insert(
+            "fin".into(),
+            SemanticElement::minimal("fin", SemanticKind::FinalNode, "结束"),
+        );
+        doc.elements.insert(
+            "pass_act".into(),
+            SemanticElement::minimal("pass_act", SemanticKind::Action, "创建并提交核心订单"),
+        );
+
+        let gate_titles = [
+            "是否已完成实名认证？",
+            "账户状态是否正常未冻结？",
+            "风控反欺诈评分是否达标？",
+            "可用余额与信用额度是否充足？",
+            "并发限流令牌校验是否通过？",
+        ];
+        let reject_titles = [
+            "引导跳转实名认证页",
+            "返回账户冻结拦截提示",
+            "触发风控阻断并告警",
+            "提示余额不足引导充值",
+            "返回限流降级请稍后重试",
+        ];
+
+        for i in 0..5 {
+            doc.elements.insert(
+                format!("d{i}"),
+                SemanticElement::minimal(format!("d{i}"), SemanticKind::Decision, gate_titles[i]),
+            );
+            doc.elements.insert(
+                format!("r{i}"),
+                SemanticElement::minimal(format!("r{i}"), SemanticKind::Action, reject_titles[i]),
+            );
+        }
+
+        let mut diag =
+            DiagramDocument::empty("d_guard", DiagramKind::Flowchart, "5重门禁", DiagramLevel::L1);
+        // 故意错乱初始坐标
+        diag.nodes
+            .push(NodePresentation::for_element("n_init", "init", "initial_node", 300.0, 10.0));
+        diag.nodes
+            .push(NodePresentation::for_element("n_fin", "fin", "final_node", 10.0, 20.0));
+        diag.nodes
+            .push(NodePresentation::for_element("n_pass", "pass_act", "action", 500.0, 50.0));
+        for i in 0..5 {
+            diag.nodes.push(NodePresentation::for_element(
+                format!("nd{i}"),
+                format!("d{i}"),
+                "decision",
+                (i as f64) * 50.0,
+                (i as f64) * 30.0,
+            ));
+            diag.nodes.push(NodePresentation::for_element(
+                format!("nr{i}"),
+                format!("r{i}"),
+                "action",
+                20.0,
+                20.0,
+            ));
+        }
+
+        diag.edges
+            .push(mk_edge("e_init", RelationKind::ControlFlow, "n_init", "nd0", ""));
+        for i in 0..4 {
+            diag.edges.push(mk_edge(
+                &format!("e_spine_{i}"),
+                RelationKind::ControlFlow,
+                &format!("nd{i}"),
+                &format!("nd{}", i + 1),
+                "是",
+            ));
+        }
+        diag.edges.push(mk_edge(
+            "e_pass",
+            RelationKind::ControlFlow,
+            "nd4",
+            "n_pass",
+            "放行",
+        ));
+        diag.edges.push(mk_edge(
+            "e_pass_fin",
+            RelationKind::ControlFlow,
+            "n_pass",
+            "n_fin",
+            "",
+        ));
+        for i in 0..5 {
+            diag.edges.push(mk_edge(
+                &format!("e_rej_{i}"),
+                RelationKind::ControlFlow,
+                &format!("nd{i}"),
+                &format!("nr{i}"),
+                "否",
+            ));
+            diag.edges.push(mk_edge(
+                &format!("e_fin_{i}"),
+                RelationKind::ControlFlow,
+                &format!("nr{i}"),
+                "n_fin",
+                "",
+            ));
+        }
+
+        doc.diagrams.insert("d_guard".into(), diag);
+        auto_layout_diagram(&mut doc, "d_guard", false).unwrap();
+
+        let d = &doc.diagrams["d_guard"];
+        let audit = audit_diagram_geometry(d, &doc.elements);
+        assert_eq!(audit.node_overlaps, 0, "卫语句流程图不应有节点重叠: {audit:?}");
+        assert_eq!(audit.edge_node_pierces, 0, "卫语句流程图不应有连线穿芯: {audit:?}");
+        assert_eq!(audit.edge_crossings, 0, "卫语句流程图不应有连线交叉: {audit:?}");
+        assert_eq!(
+            audit.close_parallel_segments, 0,
+            "卫语句流程图不应有平行贴面线段: {audit:?}"
+        );
+
+        // 验证主干居中对齐与 Decision 宽度像素对齐
+        let nd0 = d.nodes.iter().find(|n| n.id == "nd0").unwrap();
+        let n_fin = d.nodes.iter().find(|n| n.id == "n_fin").unwrap();
+        let nr0 = d.nodes.iter().find(|n| n.id == "nr0").unwrap();
+        assert!(nd0.w >= 220.0 && nd0.h >= 80.0);
+        let spine_cx0 = nd0.x + nd0.w / 2.0;
+        let spine_cx_fin = n_fin.x + n_fin.w / 2.0;
+        assert!((spine_cx0 - spine_cx_fin).abs() < 1e-3);
+        assert!(nd0.x - (nr0.x + nr0.w) >= 100.0);
+    }
+
+    #[test]
+    fn swimlane_long_guard_decision_adaptive_width_zero_conflicts() {
+        let mut doc = ProjectDocument::new("p_sw_guard", "SwimlaneLongGuard", "");
+        doc.elements.insert(
+            "l1".into(),
+            SemanticElement::minimal("l1", SemanticKind::Swimlane, "风控审批域"),
+        );
+        doc.elements.insert(
+            "l2".into(),
+            SemanticElement::minimal("l2", SemanticKind::Swimlane, "清算执行域"),
+        );
+        doc.elements.insert(
+            "init".into(),
+            SemanticElement::minimal("init", SemanticKind::InitialNode, "开始"),
+        );
+        doc.elements.insert(
+            "dec".into(),
+            SemanticElement::minimal("dec", SemanticKind::Decision, "是否满足高额自动审批策略？"),
+        );
+        doc.elements.insert(
+            "act_fast".into(),
+            SemanticElement::minimal("act_fast", SemanticKind::Action, "自动直通放行"),
+        );
+        doc.elements.insert(
+            "act_manual".into(),
+            SemanticElement::minimal("act_manual", SemanticKind::Action, "转人工复核"),
+        );
+        doc.elements.insert(
+            "act_settle".into(),
+            SemanticElement::minimal("act_settle", SemanticKind::Action, "入账清算"),
+        );
+        doc.elements.insert(
+            "fin".into(),
+            SemanticElement::minimal("fin", SemanticKind::FinalNode, "结束"),
+        );
+
+        let mut diag =
+            DiagramDocument::empty("d_sw", DiagramKind::Activity, "长守卫泳道图", DiagramLevel::L1);
+        diag.nodes = vec![
+            NodePresentation::for_element("nl1", "l1", "swimlane", 0.0, 0.0),
+            NodePresentation::for_element("nl2", "l2", "swimlane", 0.0, 0.0),
+        ];
+        for (nid, eid, nt, lane) in [
+            ("n_init", "init", "initial_node", "nl1"),
+            ("n_dec", "dec", "decision", "nl1"),
+            ("n_fast", "act_fast", "action", "nl1"),
+            ("n_man", "act_manual", "action", "nl1"),
+            ("n_set", "act_settle", "action", "nl2"),
+            ("n_fin", "fin", "final_node", "nl2"),
+        ] {
+            let mut np = NodePresentation::for_element(nid, eid, nt, 0.0, 0.0);
+            np.parent_node_id = Some(lane.into());
+            diag.nodes.push(np);
+        }
+        diag.edges = vec![
+            mk_edge("e1", RelationKind::ControlFlow, "n_init", "n_dec", ""),
+            mk_edge(
+                "e2",
+                RelationKind::ControlFlow,
+                "n_dec",
+                "n_fast",
+                "[信用分>=750 且 无历史逾期]",
+            ),
+            mk_edge(
+                "e3",
+                RelationKind::ControlFlow,
+                "n_dec",
+                "n_man",
+                "[金额超限或触发风控规则]",
+            ),
+            mk_edge("e4", RelationKind::ControlFlow, "n_fast", "n_set", ""),
+            mk_edge("e5", RelationKind::ControlFlow, "n_man", "n_set", "复核通过"),
+            mk_edge("e6", RelationKind::ControlFlow, "n_set", "n_fin", ""),
+        ];
+        doc.diagrams.insert("d_sw".into(), diag);
+        auto_layout_diagram(&mut doc, "d_sw", false).unwrap();
+
+        let d = &doc.diagrams["d_sw"];
+        let audit = audit_diagram_geometry(d, &doc.elements);
+        assert_eq!(audit.node_overlaps, 0, "泳道图不应有节点重叠: {audit:?}");
+        assert_eq!(audit.edge_node_pierces, 0, "泳道图不应有连线穿芯: {audit:?}");
+
+        // 校验同泳道内分叉同层分支节点净水平间距 >= 150px 且泳道自适应撑宽包裹全部子节点
+        let n_fast = d.nodes.iter().find(|n| n.id == "n_fast").unwrap();
+        let n_man = d.nodes.iter().find(|n| n.id == "n_man").unwrap();
+        let h_gap = if n_fast.x < n_man.x {
+            n_man.x - (n_fast.x + n_fast.w)
+        } else {
+            n_fast.x - (n_man.x + n_man.w)
+        };
+        assert!(h_gap >= 150.0, "长守卫分岔同层水平净间距应 >= 150px，实际={h_gap}");
+        let nl1 = d.nodes.iter().find(|n| n.id == "nl1").unwrap();
+        assert!(nl1.w >= n_fast.w + n_man.w + 150.0);
+    }
+
+    #[test]
+    fn multi_column_physical_er_tables_pixel_aligned_zero_conflicts() {
+        let mut doc = ProjectDocument::new("p_er12", "PhysicalEr12Cols", "");
+        let mk_col = |name: &str, ln: &str, dt: &str, pk: bool, fk: bool| ColumnDef {
+            name: name.into(),
+            logical_name: Some(ln.into()),
+            data_type: dt.into(),
+            pk,
+            fk,
+            not_null: true,
+            unique: pk,
+            default_value: None,
+        };
+        let mut t_order = SemanticElement::minimal("t_order", SemanticKind::Table, "t_trade_order");
+        t_order.logical_name = Some("交易主订单表".into());
+        t_order.columns = (0..12)
+            .map(|i| {
+                if i == 0 {
+                    mk_col("order_id", "订单主键", "BIGINT", true, false)
+                } else {
+                    mk_col(
+                        &format!("col_attr_{i:02}"),
+                        &format!("业务字段{i}"),
+                        "VARCHAR(128)",
+                        false,
+                        i == 1,
+                    )
+                }
+            })
+            .collect();
+
+        let mut t_item = SemanticElement::minimal("t_item", SemanticKind::Table, "t_order_item");
+        t_item.logical_name = Some("订单明细表".into());
+        t_item.columns = (0..12)
+            .map(|i| {
+                if i == 0 {
+                    mk_col("item_id", "明细主键", "BIGINT", true, false)
+                } else {
+                    mk_col(
+                        &format!("item_col_{i:02}"),
+                        &format!("明细字段{i}"),
+                        "DECIMAL(18,4)",
+                        false,
+                        i == 1,
+                    )
+                }
+            })
+            .collect();
+
+        let mut t_pay = SemanticElement::minimal("t_pay", SemanticKind::Table, "t_payment_log");
+        t_pay.logical_name = Some("支付流水表".into());
+        t_pay.columns = (0..12)
+            .map(|i| {
+                if i == 0 {
+                    mk_col("pay_id", "支付主键", "BIGINT", true, false)
+                } else {
+                    mk_col(
+                        &format!("pay_col_{i:02}"),
+                        &format!("支付字段{i}"),
+                        "TIMESTAMP",
+                        false,
+                        i == 1,
+                    )
+                }
+            })
+            .collect();
+
+        doc.elements.insert("t_order".into(), t_order);
+        doc.elements.insert("t_item".into(), t_item);
+        doc.elements.insert("t_pay".into(), t_pay);
+
+        let mut diag =
+            DiagramDocument::empty("d_er12", DiagramKind::EntityRelationship, "物理ER", DiagramLevel::L2);
+        diag.nodes = vec![
+            NodePresentation::for_element("n_ord", "t_order", "table", 0.0, 0.0),
+            NodePresentation::for_element("n_itm", "t_item", "table", 0.0, 0.0),
+            NodePresentation::for_element("n_pay", "t_pay", "table", 0.0, 0.0),
+        ];
+        diag.edges = vec![
+            mk_edge("e_oi", RelationKind::ErIdentifying, "n_ord", "n_itm", "1..N"),
+            mk_edge("e_op", RelationKind::ErNonIdentifying, "n_ord", "n_pay", "1..N"),
+        ];
+        doc.diagrams.insert("d_er12".into(), diag);
+        auto_layout_diagram(&mut doc, "d_er12", false).unwrap();
+
+        let d = &doc.diagrams["d_er12"];
+        for n in &d.nodes {
+            // 12 列物理表：50 + 14(双名) + 24(双栏内边距) + 12 * 24.5 = 382px
+            assert!(n.h >= 360.0, "12 字段物理表高度应充足防止溢出压叠，实际={}", n.h);
+        }
+        let audit = audit_diagram_geometry(d, &doc.elements);
+        assert_eq!(audit.node_overlaps, 0, "多列 ER 图不应有表框重叠: {audit:?}");
+        assert_eq!(audit.edge_node_pierces, 0, "多列 ER 图不应有连线穿芯: {audit:?}");
     }
 }

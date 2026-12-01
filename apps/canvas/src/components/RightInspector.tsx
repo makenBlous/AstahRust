@@ -70,6 +70,28 @@ const COLOR_SWATCHES = [
   { key: "violet", label: "紫", bg: "var(--tint-violet-bg)", border: "var(--tint-violet-border)" },
 ];
 
+/** 保留并透传灰盒契约字段（source_path / mapped_table_id）的元素更新事务构造器 */
+function buildElementUpsertWithContracts(
+  element: SemanticElement,
+  patch: Partial<Omit<SemanticElement, "id" | "tags">>
+): BatchOp {
+  const base = buildUpsertElementOp(element, patch);
+  if (base.op === "upsert_element") {
+    return {
+      ...base,
+      source_path:
+        patch.source_path !== undefined
+          ? patch.source_path
+          : (element.source_path ?? null),
+      mapped_table_id:
+        patch.mapped_table_id !== undefined
+          ? patch.mapped_table_id
+          : (element.mapped_table_id ?? null),
+    };
+  }
+  return base;
+}
+
 export function RightInspector({
   hidden,
   project,
@@ -107,6 +129,7 @@ export function RightInspector({
   const [elCode, setElCode] = useState("");
   const [elStereo, setElStereo] = useState("");
   const [elDesc, setElDesc] = useState("");
+  const [elSourcePath, setElSourcePath] = useState("");
   const [memberDslInput, setMemberDslInput] = useState("");
 
   const [edgeLabel, setEdgeLabel] = useState("");
@@ -203,6 +226,7 @@ export function RightInspector({
       setElCode(selectedElement.code ?? "");
       setElStereo(selectedElement.stereotypes.join(", "));
       setElDesc(selectedElement.description);
+      setElSourcePath(selectedElement.source_path ?? "");
       setMemberDslInput("");
     }
   }, [
@@ -212,6 +236,7 @@ export function RightInspector({
     selectedElement?.code,
     elStereoJoined,
     selectedElement?.description,
+    selectedElement?.source_path,
   ]);
 
   useEffect(() => {
@@ -1672,7 +1697,7 @@ export function RightInspector({
       if (selectedPackage) {
         return (
           <div className="er-panel-section">
-            <div className="er-panel-banner">包命名空间编辑</div>
+            <div className="er-panel-banner">包命名空间与源码映射</div>
             <div className="field-group">
               <label className="field-label">物理名称 (英文)</label>
               <input
@@ -1689,13 +1714,15 @@ export function RightInspector({
                         name: trimmed,
                         logical_name: selectedPackage.logical_name ?? null,
                         parent_id: selectedPackage.parent_id ?? null,
+                        language: selectedPackage.language ?? null,
+                        module_root: selectedPackage.module_root ?? null,
                       },
                     ]);
                   }
                 }}
               />
             </div>
-            <div className="field-group" style={{ marginBottom: 2 }}>
+            <div className="field-group">
               <label className="field-label">逻辑名称 (中文)</label>
               <input
                 key={`pkg-log-${selectedPackage.id}-${selectedPackage.logical_name ?? ""}`}
@@ -1712,6 +1739,59 @@ export function RightInspector({
                         name: selectedPackage.name,
                         logical_name: nextLog,
                         parent_id: selectedPackage.parent_id ?? null,
+                        language: selectedPackage.language ?? null,
+                        module_root: selectedPackage.module_root ?? null,
+                      },
+                    ]);
+                  }
+                }}
+              />
+            </div>
+            <div className="field-group">
+              <label className="field-label">语言栈 (language)</label>
+              <input
+                key={`pkg-lang-${selectedPackage.id}-${selectedPackage.language ?? ""}`}
+                className="field-input"
+                defaultValue={selectedPackage.language ?? ""}
+                placeholder="如 java / rust / typescript"
+                onBlur={(e) => {
+                  const nextLang = e.target.value.trim() || null;
+                  if (nextLang !== (selectedPackage.language ?? null)) {
+                    void onCommitBatch(`更新包语言栈`, [
+                      {
+                        op: "upsert_package",
+                        id: selectedPackage.id,
+                        name: selectedPackage.name,
+                        logical_name: selectedPackage.logical_name ?? null,
+                        parent_id: selectedPackage.parent_id ?? null,
+                        language: nextLang,
+                        module_root: selectedPackage.module_root ?? null,
+                      },
+                    ]);
+                  }
+                }}
+              />
+            </div>
+            <div className="field-group" style={{ marginBottom: 2 }}>
+              <label className="field-label">模块根路径 (module_root)</label>
+              <input
+                key={`pkg-root-${selectedPackage.id}-${selectedPackage.module_root ?? ""}`}
+                className="field-input"
+                style={{ fontFamily: "var(--font-mono)", fontSize: 10.5 }}
+                defaultValue={selectedPackage.module_root ?? ""}
+                placeholder="如 src/main/java/com/acme/order"
+                onBlur={(e) => {
+                  const nextRoot = e.target.value.trim() || null;
+                  if (nextRoot !== (selectedPackage.module_root ?? null)) {
+                    void onCommitBatch(`更新包模块根路径`, [
+                      {
+                        op: "upsert_package",
+                        id: selectedPackage.id,
+                        name: selectedPackage.name,
+                        logical_name: selectedPackage.logical_name ?? null,
+                        parent_id: selectedPackage.parent_id ?? null,
+                        language: selectedPackage.language ?? null,
+                        module_root: nextRoot,
                       },
                     ]);
                   }
@@ -1872,6 +1952,17 @@ export function RightInspector({
         selectedElement.kind === "value_object" ||
         selectedElement.kind === "table" ||
         selectedElement.kind === "er_entity";
+
+      const supportsGreyBoxContract =
+        supportsMembers ||
+        selectedElement.kind === "enum" ||
+        selectedElement.kind === "component";
+
+      const candidateTables = Object.values(project.elements).filter(
+        (el) =>
+          el.id !== selectedElement.id &&
+          (el.kind === "table" || el.kind === "er_entity")
+      );
 
       return (
         <>
@@ -2078,7 +2169,7 @@ export function RightInspector({
               onBlur={() => {
                 if (elDesc !== selectedElement.description) {
                   void onCommitBatch(`更新 ${selectedElement.name} 描述`, [
-                    buildUpsertElementOp(selectedElement, {
+                    buildElementUpsertWithContracts(selectedElement, {
                       description: elDesc,
                     }),
                   ]);
@@ -2086,6 +2177,73 @@ export function RightInspector({
               }}
             />
           </div>
+
+          {supportsGreyBoxContract && (
+            <div className="inspector-contract-card">
+              <div className="er-panel-banner" style={{ marginBottom: 6 }}>
+                <span>灰盒代码契约</span>
+                {selectedElement.mapped_table_id && (
+                  <span className="inspector-contract-badge">
+                    表: {project.elements[selectedElement.mapped_table_id]?.name ?? selectedElement.mapped_table_id}
+                  </span>
+                )}
+              </div>
+              <div className="field-group" style={{ marginBottom: 6 }}>
+                <label className="field-label">源码路径 (source_path)</label>
+                <input
+                  className="field-input"
+                  style={{ fontFamily: "var(--font-mono)", fontSize: 10.5 }}
+                  value={elSourcePath}
+                  onChange={(e) => setElSourcePath(e.target.value)}
+                  placeholder="如 com/acme/order/OrderService.java"
+                  onBlur={() => {
+                    const nextPath = elSourcePath.trim() || null;
+                    if (nextPath !== (selectedElement.source_path ?? null)) {
+                      void onCommitBatch(`更新 ${selectedElement.name} 源码路径`, [
+                        buildElementUpsertWithContracts(selectedElement, {
+                          source_path: nextPath,
+                        }),
+                      ]);
+                    }
+                  }}
+                />
+              </div>
+              {!isTableOrErEntity && (
+                <div className="field-group" style={{ marginBottom: 0 }}>
+                  <label className="field-label">关联物理表 (mapped_table_id)</label>
+                  <select
+                    className="field-select"
+                    value={selectedElement.mapped_table_id ?? ""}
+                    onChange={(e) => {
+                      const nextTableId = e.target.value || null;
+                      if (nextTableId !== (selectedElement.mapped_table_id ?? null)) {
+                        void onCommitBatch(`关联物理表`, [
+                          buildElementUpsertWithContracts(selectedElement, {
+                            mapped_table_id: nextTableId,
+                          }),
+                        ]);
+                      }
+                    }}
+                  >
+                    <option value="">（未绑定物理表）</option>
+                    {selectedElement.mapped_table_id &&
+                      !candidateTables.some(
+                        (t) => t.id === selectedElement.mapped_table_id
+                      ) && (
+                        <option value={selectedElement.mapped_table_id}>
+                          {selectedElement.mapped_table_id}
+                        </option>
+                      )}
+                    {candidateTables.map((tbl) => (
+                      <option key={tbl.id} value={tbl.id}>
+                        {formatInlineBilingualName(tbl.name, tbl.logical_name, namingMode)} ({tbl.id})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* 成员列表 + DSL 快捷添加 */}
           {supportsMembers && (
@@ -2112,7 +2270,7 @@ export function RightInspector({
                           ? `pk_${selectedElement.columns.length + 1}`
                           : "id";
                         void onCommitBatch(`添加主键 ${pkName}`, [
-                          buildUpsertElementOp(selectedElement, {
+                          buildElementUpsertWithContracts(selectedElement, {
                             columns: [
                               ...selectedElement.columns,
                               {
@@ -2139,7 +2297,7 @@ export function RightInspector({
                       onClick={() => {
                         const colName = `col_${selectedElement.columns.length + 1}`;
                         void onCommitBatch(`添加字段 ${colName}`, [
-                          buildUpsertElementOp(selectedElement, {
+                          buildElementUpsertWithContracts(selectedElement, {
                             columns: [
                               ...selectedElement.columns,
                               {
@@ -2183,7 +2341,7 @@ export function RightInspector({
                         const op =
                           selectedElement.kind === "er_entity" &&
                           "Attribute" in parsed
-                            ? buildUpsertElementOp(selectedElement, {
+                            ? buildElementUpsertWithContracts(selectedElement, {
                                 columns: [
                                   ...selectedElement.columns,
                                   {
@@ -2222,7 +2380,7 @@ export function RightInspector({
                       const op =
                         selectedElement.kind === "er_entity" &&
                         "Attribute" in parsed
-                          ? buildUpsertElementOp(selectedElement, {
+                          ? buildElementUpsertWithContracts(selectedElement, {
                               columns: [
                                 ...selectedElement.columns,
                                 {
@@ -2293,7 +2451,7 @@ export function RightInspector({
                           title="切换主键 (PK)"
                           onClick={() =>
                             void onCommitBatch(`切换字段 ${col.name} 主键`, [
-                              buildUpsertElementOp(selectedElement, {
+                              buildElementUpsertWithContracts(selectedElement, {
                                 columns: selectedElement.columns.map((c, i) =>
                                   i === idx
                                     ? {
@@ -2314,7 +2472,7 @@ export function RightInspector({
                           title="删除字段"
                           onClick={() =>
                             void onCommitBatch(`删除字段 ${col.name}`, [
-                              buildUpsertElementOp(selectedElement, {
+                              buildElementUpsertWithContracts(selectedElement, {
                                 columns: selectedElement.columns.filter(
                                   (_, i) => i !== idx
                                 ),
@@ -2337,7 +2495,7 @@ export function RightInspector({
                           const trimmed = e.target.value.trim();
                           if (trimmed && trimmed !== col.name) {
                             void onCommitBatch(`更新字段物理名 ${trimmed}`, [
-                              buildUpsertElementOp(selectedElement, {
+                              buildElementUpsertWithContracts(selectedElement, {
                                 columns: selectedElement.columns.map((c, i) =>
                                   i === idx ? { ...c, name: trimmed } : c
                                 ),
@@ -2356,7 +2514,7 @@ export function RightInspector({
                           const nextLog = e.target.value.trim() || null;
                           if (nextLog !== (col.logical_name ?? null)) {
                             void onCommitBatch(`更新字段逻辑名`, [
-                              buildUpsertElementOp(selectedElement, {
+                              buildElementUpsertWithContracts(selectedElement, {
                                 columns: selectedElement.columns.map((c, i) =>
                                   i === idx ? { ...c, logical_name: nextLog } : c
                                 ),
@@ -2401,7 +2559,7 @@ export function RightInspector({
                           title="删除属性"
                           onClick={() =>
                             void onCommitBatch(`删除属性 ${attr.name}`, [
-                              buildUpsertElementOp(selectedElement, {
+                              buildElementUpsertWithContracts(selectedElement, {
                                 attributes: selectedElement.attributes.filter(
                                   (_, i) => i !== idx
                                 ),
@@ -2423,7 +2581,7 @@ export function RightInspector({
                             const trimmed = e.target.value.trim();
                             if (trimmed && trimmed !== attr.name) {
                               void onCommitBatch(`更新属性物理名 ${trimmed}`, [
-                                buildUpsertElementOp(selectedElement, {
+                                buildElementUpsertWithContracts(selectedElement, {
                                   attributes: selectedElement.attributes.map(
                                     (a, i) =>
                                       i === idx ? { ...a, name: trimmed } : a
@@ -2443,7 +2601,7 @@ export function RightInspector({
                             const nextLog = e.target.value.trim() || null;
                             if (nextLog !== (attr.logical_name ?? null)) {
                               void onCommitBatch(`更新属性逻辑名`, [
-                                buildUpsertElementOp(selectedElement, {
+                                buildElementUpsertWithContracts(selectedElement, {
                                   attributes: selectedElement.attributes.map(
                                     (a, i) =>
                                       i === idx
@@ -2458,94 +2616,140 @@ export function RightInspector({
                       </div>
                     </div>
                   ))}
-                  {selectedElement.operations.map((op, idx) => (
-                    <div
-                      key={`op-${op.name}-${op.logical_name ?? ""}-${idx}`}
-                      className="member-row-card"
-                      style={{ flexDirection: "column", alignItems: "stretch", gap: 4 }}
-                    >
+                  {selectedElement.operations.map((op, idx) => {
+                    const preCount = op.preconditions?.length ?? 0;
+                    const postCount = op.postconditions?.length ?? 0;
+                    const reqCount = op.requirement_ids?.length ?? 0;
+                    return (
                       <div
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 4,
-                        }}
+                        key={`op-${op.name}-${op.logical_name ?? ""}-${idx}`}
+                        className="member-row-card"
+                        style={{ flexDirection: "column", alignItems: "stretch", gap: 4 }}
                       >
-                        <span
+                        <div
                           style={{
-                            fontSize: 10,
-                            color: "var(--text-muted)",
-                            fontFamily: "var(--font-mono)",
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 4,
                           }}
                         >
-                          方法 · (): {op.return_type}
-                        </span>
-                        <button
-                          className="tab-close"
-                          title="删除方法"
-                          onClick={() =>
-                            void onCommitBatch(`删除方法 ${op.name}`, [
-                              buildUpsertElementOp(selectedElement, {
-                                operations: selectedElement.operations.filter(
-                                  (_, i) => i !== idx
-                                ),
-                              }),
-                            ])
-                          }
-                        >
-                          <Icon name="close" size={11} />
-                        </button>
-                      </div>
-                      <div className="field-row-2" style={{ marginBottom: 0 }}>
-                        <input
-                          className="field-input"
-                          style={{ height: 22, fontSize: 11 }}
-                          defaultValue={op.name}
-                          placeholder="物理名 (英文)"
-                          title="方法物理名称 (英文)"
-                          onBlur={(e) => {
-                            const trimmed = e.target.value.trim();
-                            if (trimmed && trimmed !== op.name) {
-                              void onCommitBatch(`更新方法物理名 ${trimmed}`, [
-                                buildUpsertElementOp(selectedElement, {
-                                  operations: selectedElement.operations.map(
-                                    (o, i) =>
-                                      i === idx ? { ...o, name: trimmed } : o
+                          <span
+                            style={{
+                              fontSize: 10,
+                              color: "var(--text-muted)",
+                              fontFamily: "var(--font-mono)",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            方法 · (): {op.return_type}
+                          </span>
+                          <button
+                            className="tab-close"
+                            title="删除方法"
+                            onClick={() =>
+                              void onCommitBatch(`删除方法 ${op.name}`, [
+                                buildElementUpsertWithContracts(selectedElement, {
+                                  operations: selectedElement.operations.filter(
+                                    (_, i) => i !== idx
                                   ),
                                 }),
-                              ]);
+                              ])
                             }
-                          }}
-                        />
-                        <input
-                          className="field-input"
-                          style={{ height: 22, fontSize: 11 }}
-                          defaultValue={op.logical_name ?? ""}
-                          placeholder="逻辑名 (中文)"
-                          title="方法逻辑名称 (中文)"
-                          onBlur={(e) => {
-                            const nextLog = e.target.value.trim() || null;
-                            if (nextLog !== (op.logical_name ?? null)) {
-                              void onCommitBatch(`更新方法逻辑名`, [
-                                buildUpsertElementOp(selectedElement, {
-                                  operations: selectedElement.operations.map(
-                                    (o, i) =>
-                                      i === idx
-                                        ? { ...o, logical_name: nextLog }
-                                        : o
-                                  ),
-                                }),
-                              ]);
-                            }
-                          }}
-                        />
+                          >
+                            <Icon name="close" size={11} />
+                          </button>
+                        </div>
+                        {(op.endpoint || preCount > 0 || postCount > 0 || reqCount > 0) && (
+                          <div
+                            style={{
+                              display: "flex",
+                              flexWrap: "wrap",
+                              alignItems: "center",
+                              gap: 4,
+                            }}
+                          >
+                            {op.endpoint && (
+                              <span className="inspector-contract-badge" title={`对外端点: ${op.endpoint}`}>
+                                {op.endpoint}
+                              </span>
+                            )}
+                            {reqCount > 0 && (
+                              <span
+                                className="ref-badge sub"
+                                style={{ fontSize: 9.5 }}
+                                title={op.requirement_ids?.join(", ")}
+                              >
+                                需求 {reqCount}
+                              </span>
+                            )}
+                            {preCount > 0 && (
+                              <span
+                                className="inspector-contract-meta"
+                                title={op.preconditions?.join("；")}
+                              >
+                                前置 {preCount}: {op.preconditions?.[0]}
+                              </span>
+                            )}
+                            {postCount > 0 && (
+                              <span
+                                className="inspector-contract-meta"
+                                title={op.postconditions?.join("；")}
+                              >
+                                后置 {postCount}: {op.postconditions?.[0]}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                        <div className="field-row-2" style={{ marginBottom: 0 }}>
+                          <input
+                            className="field-input"
+                            style={{ height: 22, fontSize: 11 }}
+                            defaultValue={op.name}
+                            placeholder="物理名 (英文)"
+                            title="方法物理名称 (英文)"
+                            onBlur={(e) => {
+                              const trimmed = e.target.value.trim();
+                              if (trimmed && trimmed !== op.name) {
+                                void onCommitBatch(`更新方法物理名 ${trimmed}`, [
+                                  buildElementUpsertWithContracts(selectedElement, {
+                                    operations: selectedElement.operations.map(
+                                      (o, i) =>
+                                        i === idx ? { ...o, name: trimmed } : o
+                                    ),
+                                  }),
+                                ]);
+                              }
+                            }}
+                          />
+                          <input
+                            className="field-input"
+                            style={{ height: 22, fontSize: 11 }}
+                            defaultValue={op.logical_name ?? ""}
+                            placeholder="逻辑名 (中文)"
+                            title="方法逻辑名称 (中文)"
+                            onBlur={(e) => {
+                              const nextLog = e.target.value.trim() || null;
+                              if (nextLog !== (op.logical_name ?? null)) {
+                                void onCommitBatch(`更新方法逻辑名`, [
+                                  buildElementUpsertWithContracts(selectedElement, {
+                                    operations: selectedElement.operations.map(
+                                      (o, i) =>
+                                        i === idx
+                                          ? { ...o, logical_name: nextLog }
+                                          : o
+                                    ),
+                                  }),
+                                ]);
+                              }
+                            }}
+                          />
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </>
               )}
             </>

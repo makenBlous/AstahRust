@@ -47,36 +47,48 @@ fn build_multi_package_sample_project() -> ProjectDocument {
         name: "03_domain".into(),
         logical_name: None,
         parent_id: None,
+        language: None,
+        module_root: None,
     };
     let pkg_order = PackageNode {
         id: "pkg-order".into(),
         name: "订单".into(),
         logical_name: None,
         parent_id: Some("pkg-domain".into()),
+        language: None,
+        module_root: None,
     };
     let pkg_app = PackageNode {
         id: "pkg-app".into(),
         name: "04_application".into(),
         logical_name: None,
         parent_id: None,
+        language: None,
+        module_root: None,
     };
     let pkg_port = PackageNode {
         id: "pkg-port".into(),
         name: "接口".into(),
         logical_name: None,
         parent_id: Some("pkg-app".into()),
+        language: None,
+        module_root: None,
     };
     let pkg_wms = PackageNode {
         id: "pkg-wms".into(),
         name: "仓储".into(),
         logical_name: None,
         parent_id: None,
+        language: None,
+        module_root: None,
     };
     let pkg_custom_zh = PackageNode {
         id: "pkg-custom-zh".into(),
         name: "温控告警策略".into(),
         logical_name: None,
         parent_id: None,
+        language: None,
+        module_root: None,
     };
     doc.packages.extend([
         pkg_domain,
@@ -157,6 +169,10 @@ fn build_multi_package_sample_project() -> ProjectDocument {
                 },
             ],
             return_type: "Bool".into(),
+            endpoint: None,
+            preconditions: Vec::new(),
+            postconditions: Vec::new(),
+            requirement_ids: Vec::new(),
         },
         OperationDef {
             visibility: Visibility::Public,
@@ -164,6 +180,10 @@ fn build_multi_package_sample_project() -> ProjectDocument {
             logical_name: None,
             params: Vec::new(),
             return_type: "String".into(),
+            endpoint: None,
+            preconditions: Vec::new(),
+            postconditions: Vec::new(),
+            requirement_ids: Vec::new(),
         },
     ];
     doc.elements.insert(el_port.id.clone(), el_port);
@@ -243,6 +263,10 @@ fn build_multi_package_sample_project() -> ProjectDocument {
             data_type: "Decimal".into(),
         }],
         return_type: "Money".into(),
+        endpoint: None,
+        preconditions: Vec::new(),
+        postconditions: Vec::new(),
+        requirement_ids: Vec::new(),
     }];
     doc.elements.insert(el_order.id.clone(), el_order);
 
@@ -256,6 +280,10 @@ fn build_multi_package_sample_project() -> ProjectDocument {
         logical_name: None,
         params: Vec::new(),
         return_type: "String".into(),
+        endpoint: None,
+        preconditions: Vec::new(),
+        postconditions: Vec::new(),
+        requirement_ids: Vec::new(),
     }];
     doc.elements.insert(el_abs.id.clone(), el_abs);
 
@@ -277,6 +305,10 @@ fn build_multi_package_sample_project() -> ProjectDocument {
             logical_name: None,
             params: Vec::new(),
             return_type: "String".into(),
+            endpoint: None,
+            preconditions: Vec::new(),
+            postconditions: Vec::new(),
+            requirement_ids: Vec::new(),
         },
         OperationDef {
             visibility: Visibility::Public,
@@ -287,6 +319,10 @@ fn build_multi_package_sample_project() -> ProjectDocument {
                 data_type: "Order".into(),
             }],
             return_type: "Void".into(),
+            endpoint: None,
+            preconditions: Vec::new(),
+            postconditions: Vec::new(),
+            requirement_ids: Vec::new(),
         },
     ];
     doc.elements.insert(el_svc.id.clone(), el_svc);

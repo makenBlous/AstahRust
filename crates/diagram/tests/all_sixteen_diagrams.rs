@@ -128,12 +128,16 @@ fn build_full_sixteen_project() -> ProjectDocument {
         name: "order-domain".into(),
         logical_name: None,
         parent_id: None,
+        language: None,
+        module_root: None,
     });
     doc.packages.push(PackageNode {
         id: "pkg_infra".into(),
         name: "order-infra".into(),
         logical_name: None,
         parent_id: Some("pkg_core".into()),
+        language: None,
+        module_root: None,
     });
 
     doc.requirements.insert(
@@ -204,6 +208,10 @@ fn build_full_sixteen_project() -> ProjectDocument {
             data_type: "Order".into(),
         }],
         return_type: "Result<()>".into(),
+        endpoint: None,
+        preconditions: Vec::new(),
+        postconditions: Vec::new(),
+        requirement_ids: Vec::new(),
     });
 
     let mut el_order = SemanticElement::minimal("el_cls_order", SemanticKind::Class, "Order");
@@ -223,6 +231,10 @@ fn build_full_sixteen_project() -> ProjectDocument {
         logical_name: None,
         params: Vec::new(),
         return_type: "bool".into(),
+        endpoint: None,
+        preconditions: Vec::new(),
+        postconditions: Vec::new(),
+        requirement_ids: Vec::new(),
     });
 
     let el_item = SemanticElement::minimal("el_cls_item", SemanticKind::Class, "OrderLineItem");

@@ -16,8 +16,8 @@ use astahrust_project::{
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::state::{
-    AppState, CodeSyncSessionResponse, NodeMoveUpdate, SessionSnapshot, SessionSummary,
-    WorkbenchSnapshot,
+    AppState, CodeSyncSessionResponse, NodeMoveUpdate, ReverseCodeSessionResponse,
+    SessionSnapshot, SessionSummary, WorkbenchSnapshot,
 };
 
 /// 启动或重置工作台：返回全部已打开会话摘要与当前激活会话完整快照。
@@ -245,6 +245,45 @@ fn sync_session_code_to_model(
     Ok(CodeSyncSessionResponse { snapshot, result })
 }
 
+/// 从本地 Java + SQL 源码目录四阶金字塔黑盒逆向建模为全新 V2 项目并激活会话。
+#[tauri::command]
+fn reverse_codebase_to_session(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    src_dir: String,
+    sql_dir: Option<String>,
+    project_name: Option<String>,
+    save_path: Option<String>,
+) -> Result<ReverseCodeSessionResponse, String> {
+    let trimmed_src = src_dir.trim();
+    if trimmed_src.is_empty() {
+        return Err("Java 源码根目录不能为空".to_string());
+    }
+    let sql_path = sql_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::Path::new);
+    let save_file_path = save_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::Path::new);
+
+    let (snapshot, report) = state.reverse_codebase_to_session(
+        std::path::Path::new(trimmed_src),
+        sql_path,
+        project_name,
+        save_file_path,
+    )?;
+    let _ = app.emit("validation-updated", &snapshot.issues);
+    let _ = app.emit("session-switched", &snapshot.session_id);
+    if let Ok(sessions) = state.list_sessions() {
+        let _ = app.emit("sessions-updated", &sessions);
+    }
+    Ok(ReverseCodeSessionResponse { snapshot, report })
+}
+
 /// Tauri 2 桌面应用主入口。
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -288,7 +327,8 @@ pub fn run() {
             export_session_diagram,
             export_session_code,
             inspect_session_code_drift,
-            sync_session_code_to_model
+            sync_session_code_to_model,
+            reverse_codebase_to_session
         ])
         .run(tauri::generate_context!())
         .expect("error while running AstahRust desktop application");

@@ -24,16 +24,16 @@ description: 当人给出与本工具无关的 Word 需求（.docx）、Markdown
 | :--- | :--- | :--- |
 | `extract_docx` | 解析 `.docx`/`.emmx` 文档，支持 `toc` 目录大纲、`section` 分章切片与全量条款提取 | `path`, `mode?` (`"full" \| "toc" \| "section"`), `section_query?`, `offset?`, `limit?`, `code_prefix?` |
 | `create_project` | 初始化空 `schema_version = 2` 项目 JSON（路径已存在时禁止覆盖） | `path`, `name`, `description?` |
-| `query_project` | 只读查询工程摘要、包、元素、关系、图表、源文档未拆解区间、词典、需求、追溯报告与架构总览 | `path`, `scope`, `diagram_id?`, `kind?`, `element_id?`, `requirement_id?`, `query?`, `offset?`, `limit?` |
+| `query_project` | 只读查询工程摘要、包、元素、关系、图表、源文档未拆解区间、词典、需求、追溯报告、架构总览、灰盒契约包与待富化清单 | `path`, `scope`, `diagram_id?`, `kind?`, `element_id?`, `requirement_id?`, `query?`, `offset?`, `limit?` |
 | `apply_batch` | **唯一写操作事务入口**（支持 `import_docx_source` 大文档入库、`set_clauses_ignored`、`$ref` 前向绑定、全量不变量校验与日志记录） | `path`, `summary`, `ops[]` |
 | `auto_layout` | 按图种执行确定性自动布局并原子保存，默认保护人类 `pinned` 坐标 | `path`, `diagram_id`, `preserve_pinned?` |
-| `validate_project` | 执行全量 10 类正反向静态规则校验并返回四级覆盖率漏斗指标 | `path` |
+| `validate_project` | 执行全量静态规则校验（含几何布局、建模反模式与四级覆盖率漏斗指标） | `path` |
 | `rollback_journal` | 回滚指定 `journal_id`（或最近一条事务）执行前的项目快照 | `path`, `journal_id?` |
 | `export_diagram` | 将图表导出为工程矢量 SVG 或标准 Mermaid 文本 | `path`, `diagram_id`, `format` (`"svg" \| "mermaid"`) |
 | `export_code` | 将定稿模型导出为纯净的代码模块目录与源码骨架（绝不生成 `pom.xml`/`build.gradle`/Spring 等构建或框架配置） | `path`, `out_dir`, `lang?` (`"java"`), `base_package?`, `package_ids?`, `include_er_entities?` |
-| `sync_code` | 审查代码与模型结构偏离（`check`）或原子反向同步结构变化至模型与架构图（`apply`） | `path`, `src_dir`, `mode?` (`"check" \| "apply"`), `lang?` (`"java"`), `base_package?`, `target_diagram_id?`, `include_er_entities?`, `auto_layout?` |
+| `sync_code` | 审查代码与模型结构偏离（`check`）、原子反向同步（`apply`）或 Java+SQL 全量黑盒逆向建模（`reverse`） | `path`, `src_dir`, `mode?` (`"check" \| "apply" \| "reverse"`), `lang?`, `base_package?`, `sql_dir?`, `project_name?`, `max_nodes_per_diagram?`, `target_diagram_id?`, `include_er_entities?`, `auto_layout?` |
 
-> **`query_project` 精确支持的 10 种 `scope`**：`summary`、`packages`、`elements`、`relations`、`diagram`、`sources`、`glossary`、`requirements`、`traceability`、`architecture_overview`。
+> **`query_project` 精确支持的 12 种 `scope`**：`summary`、`packages`、`elements`、`relations`、`diagram`、`sources`、`glossary`、`requirements`、`traceability`、`architecture_overview`、`context_pack`、`enrichment_todo`。
 >
 > **参数边界提示**：`sync_code` **没有** `package_ids` 参数且开启了 `additionalProperties: false`；需要按包范围导出时仅可在 `export_code` 中传入 `package_ids`。
 
@@ -124,13 +124,12 @@ description: 当人给出与本工具无关的 Word 需求（.docx）、Markdown
 3. **AC 印证与四级漏斗达标**：确保每条 `AcceptanceCriterion` 的 `verified_by_element_ids` 或 `verified_by_relation_ids` 已绑定，运行 `query_project(path, scope="traceability")` 核对四级漏斗指标与 4 列核对表，确保核心需求达 `full_loop` 且 `missing_ooad_members` 清零；
 4. **全量规则清零**：调用 `validate_project(path)`，确认 `error_count == 0` 且 10 类静态规则码归零；若有导出需要则调用 `export_diagram`。
 
-### 反向演进治理环（编码阶段架构把控）
+### 反向演进治理环与黑盒逆向 SOP（编码与存量代码治理）
 
-模型通过阶段 5 门禁后，进入「模型立法 ➔ 代码自治 ➔ 适应度显影 ➔ 专家读图裁决」的反向演进治理环（详见 `plugin/architecture-code-governance/SKILL.md`）：
-1. **纯净代码契约投影**：调用 `query_project(scope="architecture_overview")` 核对包分层与依赖拓扑，调用 `export_code` 输出纯净 Java 21 包目录与契约骨架（**绝不生成 `pom.xml`/`build.gradle`/Spring 等构建或框架配置**）；
-2. **局部实现自治与异常暴露**：开发或修 Bug 阶段允许在方法体内部实现算法，或因真实异常场景暴露而新增 `«exception»` 类、策略实现或签名微调；
-3. **适应度偏离审查与视觉显影**：调用 `sync_code(mode="check")` 扫描 `added_in_code`、`missing_in_code` 与 `signature_mismatches`；再调用 `sync_code(mode="apply")` 将结构变化原子同步回模型与类图（新增元素强制标记 `agent_added = true` 并记录 `journal_id`）；
-4. **人类专家读图裁决**：对照五大架构腐化审校准则——若属于合理领域演进则补绑 `requirement_ids` 纳入基线，若发现依赖方向违例、跨层穿透或破损契约则调用 `rollback_journal(path, journal_id)` **一键整批驳回**。
+模型通过阶段 5 门禁后，或面对既有黑盒代码仓时，按以下 SOP 执行治理（详见 `plugin/architecture-code-governance/SKILL.md`）：
+1. **黑盒代码逆向双阶段 SOP**：对既有 Java+SQL 仓调用 `sync_code(mode="reverse")` 生成分层灰盒工程 ➔ 调用 `query_project(scope="enrichment_todo")` 拉取待富化清单 ➔ 通过 `apply_batch` 补齐中文 `logical_name`、归纳 As-Is 现状需求并消除架构异味；
+2. **灰盒开发契约查询 SOP**：开发前优先调用 `query_project(scope="context_pack", requirement_id=...)` 或 `astahrust context-pack` 获取需求 AC、方法契约（`endpoint`、`preconditions`、`postconditions`）、`source_path` 与 `mapped_table_id` 物理表结构，**绝不瞎猜黑盒实现**；
+3. **纯净代码契约投影与偏离显影**：调用 `export_code` 输出纯净 Java 21 骨架（绝不生成构建/框架配置），编码后通过 `sync_code(mode="check" -> "apply", agent_added=true)` 显影漂移并由人类专家读图裁决（补绑 `requirement_ids` 吸纳或 `rollback_journal` 整批驳回）。
 
 ## Kruchten 4+1 视图与 C4 渐进缩放对齐表
 
@@ -184,6 +183,8 @@ description: 当人给出与本工具无关的 Word 需求（.docx）、Markdown
 - **严禁中英拼接命名**：`name` 必须保持纯英文物理标识符，中文业务名写入 `logical_name`，严禁 `"CareSubject (受照护人)"` 类拼接；UML/DB 关键字保持英文原样。
 - **严禁大杂烩单图**：必须严格执行父子图分层下钻（`owner_element_id` + `parent_diagram_id`）与单图认知负荷上限，严禁把全量用例、全量加工/存储或几十个流程节点塞入同一张图。
 - **严禁新建同名重复语义节点**：同一语义概念在不同图中必须复用同一个 `SemanticElement.id` 添加 `NodePresentation`。
+- **严禁瞎猜黑盒实现**：开发前必须优先通过 `query_project(scope="context_pack")` 或 `astahrust context-pack` 查询需求 AC、方法契约、`source_path` 与物理表结构。
 - **严禁破坏人类锁定版面**：除非人类明确要求全图重排，否则 `auto_layout` 必须保持 `preserve_pinned: true`。
 - **严禁越界生成构建配置**：`export_code` 只输出纯净代码模块结构，严禁混入 `pom.xml`、`build.gradle`、Spring XML/YAML 等项目构建配置或框架基础设施代码。
+- **静态图面质量红线**：每次改图后必须用 `validate_project` 自检全过，确保 **`LAY-OVERLAP-01` / `LAY-PIERCE-02` / `LAY-CROSS-03` / `MOD-DENSITY-01` / `UML-UC-01` / `UML-DEP-01`** 零告警。
 - **严禁跳过闭环自证**：交付前必须附带项目绝对路径、`validate_project` 问题统计与 `query_project(scope="traceability")` 四级覆盖率指标摘要，不得声称画布已自动打开。

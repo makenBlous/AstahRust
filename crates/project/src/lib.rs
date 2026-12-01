@@ -11,6 +11,7 @@
 pub mod batch;
 pub mod docx;
 pub mod java_code;
+pub mod reverse_code;
 pub mod rules;
 pub mod scaffold;
 pub mod store;
@@ -27,6 +28,10 @@ pub use docx::{
 pub use java_code::{
     export_java_modules, inspect_java_drift, sync_java_to_model, CodeDriftReport, DriftItem,
     ExportedJavaFile, JavaCodeOptions, JavaExportReport, JavaSyncResult,
+};
+pub use reverse_code::{
+    reverse_java_sql_into_project, reverse_java_sql_to_new_project, ArchitectureSmell,
+    ReverseCodeOptions, ReverseCodeReport,
 };
 pub use rules::validate_rules;
 pub use scaffold::{
