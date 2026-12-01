@@ -10,7 +10,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
+import {
+  computeBrowserArchitectureGap,
+  computeBrowserTraceability,
+} from "../store/workbenchHelpers";
 import type {
+  ArchitectureGapReport,
   BatchOp,
   CodeDriftReport,
   CodeSyncSessionResponse,
@@ -23,15 +28,14 @@ import type {
   ReverseCodeSessionResponse,
   ScaffoldPreview,
   ScaffoldSelection,
-  SemanticElement,
   SessionSnapshot,
   SessionSummary,
   TraceabilityReport,
-  TraceabilityRow,
-  TraceElementRef,
   ValidationIssue,
   WorkbenchSnapshot,
 } from "../types/model";
+
+export { computeBrowserArchitectureGap, computeBrowserTraceability };
 
 declare global {
   interface Window {
@@ -60,155 +64,12 @@ export function formatRpcError(error: unknown): string {
 
 /** 浏览器预览模式下依据项目 JSON 计算基础四级追溯视图，确保只读预览可完整查看需求与覆盖矩阵 */
 function buildPreviewTraceability(doc: ProjectDocument): TraceabilityReport {
-  const activeClauseIds = new Set<string>();
-  let totalClauses = 0;
-  for (const src of Object.values(doc.source_documents ?? {})) {
-    for (const c of src.clauses ?? []) {
-      totalClauses += 1;
-      if (!c.ignored) activeClauseIds.add(c.id);
-    }
-  }
+  return computeBrowserTraceability(doc);
+}
 
-  // 构建 element -> diagram_ids 反查表以及 requirement_id -> elements 索引
-  const diagramsByElement = new Map<string, string[]>();
-  for (const diag of Object.values(doc.diagrams ?? {})) {
-    for (const n of diag.nodes ?? []) {
-      if (!n.element_id) continue;
-      const list = diagramsByElement.get(n.element_id) ?? [];
-      if (!list.includes(diag.id)) list.push(diag.id);
-      diagramsByElement.set(n.element_id, list);
-    }
-  }
-  const elementsByReq = new Map<string, SemanticElement[]>();
-  for (const el of Object.values(doc.elements ?? {})) {
-    const reqSet = new Set<string>(el.requirement_ids ?? []);
-    for (const op of el.operations ?? []) {
-      for (const rid of op.requirement_ids ?? []) {
-        reqSet.add(rid);
-      }
-    }
-    for (const rid of reqSet) {
-      const list = elementsByReq.get(rid) ?? [];
-      list.push(el);
-      elementsByReq.set(rid, list);
-    }
-  }
-
-  const FLOW_KINDS = new Set([
-    "use_case",
-    "action",
-    "decision",
-    "process",
-    "state",
-    "lifeline",
-    "object_node",
-  ]);
-  const MODEL_DB_KINDS = new Set([
-    "class",
-    "interface",
-    "abstract_class",
-    "service",
-    "value_object",
-    "enum",
-    "table",
-    "er_entity",
-    "component",
-    "node",
-  ]);
-
-  const mappedClauses = new Set<string>();
-  const rows: TraceabilityRow[] = [];
-  let confirmed = 0;
-  let assumption = 0;
-  let question = 0;
-  let fullLoop = 0;
-  let shallow = 0;
-  let uncovered = 0;
-  let totalAc = 0;
-  let verifiedAc = 0;
-
-  for (const req of Object.values(doc.requirements ?? {})) {
-    for (const cid of req.source_clause_ids ?? []) {
-      if (activeClauseIds.has(cid)) mappedClauses.add(cid);
-    }
-    if (req.status === "confirmed") confirmed += 1;
-    else if (req.status === "assumption") assumption += 1;
-    else question += 1;
-
-    const acs = req.acceptance_criteria ?? [];
-    totalAc += acs.length;
-    let rowAcVerified = 0;
-    for (const ac of acs) {
-      if (
-        (ac.verified_by_element_ids?.length ?? 0) > 0 ||
-        (ac.verified_by_relation_ids?.length ?? 0) > 0
-      ) {
-        verifiedAc += 1;
-        rowAcVerified += 1;
-      }
-    }
-
-    const tracedEls = elementsByReq.get(req.id) ?? [];
-    const toRef = (el: SemanticElement): TraceElementRef => ({
-      element_id: el.id,
-      name: el.name,
-      kind: el.kind,
-      diagram_ids: diagramsByElement.get(el.id) ?? [],
-    });
-    const flowRefs = tracedEls
-      .filter((el) => FLOW_KINDS.has(el.kind))
-      .map(toRef);
-    const modelDbRefs = tracedEls
-      .filter((el) => MODEL_DB_KINDS.has(el.kind))
-      .map(toRef);
-    const anyCovered = tracedEls.length > 0;
-    const isFull =
-      req.category === "functional"
-        ? flowRefs.length > 0 && modelDbRefs.length > 0
-        : anyCovered;
-    if (isFull) fullLoop += 1;
-    else if (anyCovered) shallow += 1;
-    else uncovered += 1;
-
-    rows.push({
-      requirement_id: req.id,
-      code: req.code,
-      category: req.category,
-      priority: req.priority,
-      status: req.status,
-      title: req.title,
-      flow_elements: flowRefs,
-      model_db_elements: modelDbRefs,
-      missing_ooad_members: [],
-      ac_total: acs.length,
-      ac_verified: rowAcVerified,
-      conclusion: isFull ? "full_loop" : anyCovered ? "shallow" : "uncovered",
-    });
-  }
-
-  const totalReqs = rows.length;
-  const activeCount = activeClauseIds.size;
-  return {
-    metrics: {
-      total_clauses: totalClauses,
-      active_clauses: activeCount,
-      mapped_clauses: mappedClauses.size,
-      clause_decomposition_rate: activeCount > 0 ? mappedClauses.size / activeCount : 1,
-      total_requirements: totalReqs,
-      confirmed_requirements: confirmed,
-      assumption_requirements: assumption,
-      question_requirements: question,
-      requirement_confirmation_rate: totalReqs > 0 ? confirmed / totalReqs : 1,
-      full_loop_requirements: fullLoop,
-      shallow_requirements: shallow,
-      uncovered_requirements: uncovered,
-      deep_coverage_rate: totalReqs > 0 ? fullLoop / totalReqs : 1,
-      total_acceptance_criteria: totalAc,
-      verified_acceptance_criteria: verifiedAc,
-      ac_verification_rate: totalAc > 0 ? verifiedAc / totalAc : 1,
-    },
-    rows,
-  };
+/** 浏览器预览模式下依据项目 JSON 计算双空间架构差距分析报告 */
+function buildPreviewArchitectureGap(doc: ProjectDocument): ArchitectureGapReport {
+  return computeBrowserArchitectureGap(doc);
 }
 
 const browserPreviewSessions = new Map<string, SessionSnapshot>();
@@ -243,6 +104,7 @@ function buildBrowserEmptyDemoSnapshot(): SessionSnapshot {
     dirty: false,
     project: emptyDoc,
     traceability: buildPreviewTraceability(emptyDoc),
+    gap_report: buildPreviewArchitectureGap(emptyDoc),
     issues: [],
     external_update: false,
   };
@@ -309,6 +171,7 @@ async function initBrowserPreviewStore(): Promise<WorkbenchSnapshot> {
               dirty: false,
               project: item.project,
               traceability: buildPreviewTraceability(item.project),
+              gap_report: buildPreviewArchitectureGap(item.project),
               issues: [],
               external_update: false,
             });
@@ -572,19 +435,37 @@ export async function syncSessionCodeToModel(
   });
 }
 
-/** 扫描本地 Java + SQL 源码目录执行四阶金字塔黑盒逆向建模并激活新会话 */
-export async function reverseCodebaseToSession(
+/** 扫描本地 Java + SQL 源码目录执行四阶金字塔逆向建模并幂等合入当前激活会话的 `90_code_reality` 空间 */
+export async function reverseSessionCodebase(
+  sessionId: string,
   srcDir: string,
   sqlDir?: string | null,
-  projectName?: string | null,
-  savePath?: string | null
+  basePackage?: string | null,
+  autoBridge = true
 ): Promise<ReverseCodeSessionResponse> {
-  assertTauriForMutation("黑盒代码逆向建模");
-  return invoke<ReverseCodeSessionResponse>("reverse_codebase_to_session", {
+  assertTauriForMutation("代码现状逆向合入当前项目");
+  return invoke<ReverseCodeSessionResponse>("reverse_session_codebase", {
+    sessionId,
     srcDir,
     sqlDir: sqlDir?.trim() ? sqlDir.trim() : null,
-    projectName: projectName?.trim() ? projectName.trim() : null,
-    savePath: savePath?.trim() ? savePath.trim() : null,
+    basePackage: basePackage?.trim() ? basePackage.trim() : null,
+    autoBridge,
+  });
+}
+
+/** 一键纳管逆向代码空间的野生元素至正向设计空间（支持整批回滚） */
+export async function promoteShadowToDesign(
+  sessionId: string,
+  reversedElementIds: string[],
+  targetPackageId?: string | null,
+  createRequirement = true
+): Promise<SessionSnapshot> {
+  assertTauriForMutation("纳管野生代码进正向设计");
+  return invoke<SessionSnapshot>("promote_session_shadow_to_design", {
+    sessionId,
+    reversedElementIds,
+    targetPackageId: targetPackageId?.trim() ? targetPackageId.trim() : null,
+    createRequirement,
   });
 }
 

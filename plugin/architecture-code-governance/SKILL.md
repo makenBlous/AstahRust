@@ -143,18 +143,24 @@ description: Use when the human wants to export pure code modules from a validat
 }
 ```
 
-## 黑盒代码逆向与灰盒契约 SOP
+## 黑盒代码逆向、单项目双空间分析与灰盒契约 SOP
 
-### 1. 黑盒代码逆向双阶段 SOP
-接手既有黑盒源码仓（Java + SQL）时，严格按两阶段构建并富化灰盒模型：
-1. **阶段 A（结构逆向落图）**：调用 `sync_code(path, src_dir, mode="reverse", sql_dir?)`，自动完成 Flyway SQL 演进合并、Spring/MyBatis 语义解析、`InfraGlue`/`Mapper` 噪音折叠、业务子域聚类及 `L0 ➔ L1 ➔ L2` 金字塔图表生成，并检出 `architecture_smells`；
-2. **阶段 B（语义富化与债务清理）**：调用 `query_project(path, scope="enrichment_todo")` 拉取待补全中文名、待归纳需求及架构异味清单，通过 `apply_batch` 补齐包/类/方法/字段 `logical_name`、归纳 As-Is 现状需求并绑定 `requirement_ids`（以及 `source_path`、`mapped_table_id`、方法 `endpoint`/`preconditions`/`postconditions`），协同消除 `cyclic_domain` / `god_class` / `orphan_table` / `direct_controller_mapper` 等异味。
+### 1. 黑盒代码逆向与单项目双空间同构治理 SOP
+AstahRust 支持在同一项目工程（`ProjectDocument`）内共存**正向设计空间（`layer="design"`）**与**代码现状逆向空间（`90_code_reality`，`layer="reversed"`）**，并通过正向元素 `realized_by_ids` 建立跨空间落地桥接：
+1. **阶段 A（幂等结构逆向落图与自动桥接）**：对新建或已有正向设计项目调用 `sync_code(path, src_dir, mode="reverse", sql_dir?)`（或 CLI `astahrust reverse-code <project.json> --src ...`），自动完成 Flyway SQL 演进合并、Spring/MyBatis 语义解析、`InfraGlue`/`Mapper` 噪音折叠、业务子域聚类及 `L0 ➔ L1 ➔ L2` 金字塔图表生成；在已有项目上执行时会**幂等无损刷新 `90_code_reality` 空间**（保留已富化 `logical_name`、`requirement_ids` 与桥接关系，绝不篡改正向设计图表/包与当前打开焦点页），自动执行 `Design ↔ Reversed` 语义桥接，并附带 `gap_summary`；
+2. **阶段 B（双空间架构差距诊断）**：调用 `query_project(path, scope="gap_analysis")`（或 CLI `astahrust gap-analysis <project.json>`），核查三类核心差距：
+   - **设计未编码缺口（`unimplemented_designs`）**：已有正向契约但尚无对应逆向代码落地的设计类/接口/服务/表；
+   - **野生代码与子域聚合（`shadow_code_items` / `shadow_subdomains`）**：代码侧存在但尚未纳管回正向设计与需求基线的核心模块（可通过纳管流程转为设计元素并补建 `REQ-ASIS-xxx`）；
+   - **已映射契约偏离（`contract_drifts`）**：已建立 `realized_by_ids` 桥接的设计元素与真实代码实现之间存在的方法/字段/列缺失或显著规模落差；
+3. **阶段 C（语义富化与债务清理）**：调用 `query_project(path, scope="enrichment_todo")` 拉取待补全中文名、待归纳需求及架构异味清单，通过 `apply_batch`（`UpsertPackage.layer`、`UpsertElement.origin` / `realized_by_ids`）补齐包/类/方法/字段 `logical_name`、归纳 As-Is 现状需求并绑定 `requirement_ids`（以及 `source_path`、`mapped_table_id`、方法 `endpoint`/`preconditions`/`postconditions`），协同消除 `cyclic_domain` / `god_class` / `orphan_table` / `direct_controller_mapper` 等异味；
+4. **双空间静态校验与代码导出隔离**：`validate_project` 中 `DES-ORPHAN-01`、`UML-INT-02`、`DFD-BAL-01` 会自动跳过 `Reversed` 代码现状元素（但继续严格审计逆向图表的几何布局红线），`export_code` / `sync_code(check|apply)` 默认隔离 `90_code_reality` 空间，防止把现状代码误当成正向待生成契约。
 
 ### 2. 灰盒开发契约查询 SOP（严禁瞎猜黑盒实现）
 在修改任何代码或实现新需求前，**必须先查询灰盒契约包**，禁止直接盲猜黑盒实现或全仓瞎搜：
 - 通过 MCP 调用 `query_project(path, scope="context_pack", requirement_id="<需求ID或编号>")`（或按 `element_id` / `query` 检索）；
-- 或在终端执行 CLI：`astahrust context-pack --path <项目.json> --requirement <REQ_ID>`；
-- 直接基于返回的**需求验收标准（AC）、关联方法签名与 `endpoint`/`preconditions`/`postconditions`、`source_path` 定位及 `mapped_table_id` 对应物理表结构**开展精准编码。
+- 或在终端执行 CLI：`astahrust context-pack <项目.json> --req <REQ_ID>`；
+- 若正向设计元素已通过 `realized_by_ids` 桥接至 `Reversed` 元素，`context_pack` 会自动附带 `reversed_implementations` 详情（真实 `source_path`、HTTP `endpoints`、前置条件与方法摘要）；
+- 直接基于返回的**需求验收标准（AC）、关联方法签名与 `endpoint`/`preconditions`/`postconditions`、`source_path` 定位、`reversed_implementations` 及 `mapped_table_id` 对应物理表结构**开展精准编码。
 
 ## 绝对红线
 

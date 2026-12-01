@@ -10,6 +10,7 @@
 
 pub mod batch;
 pub mod docx;
+pub mod gap_analysis;
 pub mod java_code;
 pub mod reverse_code;
 pub mod rules;
@@ -25,11 +26,13 @@ pub use docx::{
     annotate_clause_pos, draft_requirements_from_clauses, draft_requirements_preview,
     extract_docx, extract_docx_with_prefix, slice_plain_text_clauses, DocxDocument, DocxSection,
 };
+pub use gap_analysis::{compute_architecture_gap, is_reversed_element, is_reversed_package};
 pub use java_code::{
     export_java_modules, inspect_java_drift, sync_java_to_model, CodeDriftReport, DriftItem,
     ExportedJavaFile, JavaCodeOptions, JavaExportReport, JavaSyncResult,
 };
 pub use reverse_code::{
+    auto_bridge_design_and_reversed, promote_shadow_elements_to_design,
     reverse_java_sql_into_project, reverse_java_sql_to_new_project, ArchitectureSmell,
     ReverseCodeOptions, ReverseCodeReport,
 };

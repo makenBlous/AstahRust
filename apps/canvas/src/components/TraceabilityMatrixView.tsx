@@ -167,6 +167,9 @@ export function TraceabilityMatrixView({
 
   const selectedReqId =
     selection.type === "requirement" ? selection.requirementId : null;
+  const showCodeLandingCol = rows.some(
+    (r) => r.code_status !== "not_reversed"
+  );
 
   return (
     <div className="matrix-view-shell">
@@ -358,6 +361,7 @@ export function TraceabilityMatrixView({
               <th>需求编号与双语标题</th>
               <th>关联设计元素与图元标签</th>
               <th>关联测试用例与 AC</th>
+              {showCodeLandingCol && <th>代码现状落地 (As-Is)</th>}
               <th>覆盖状态</th>
             </tr>
           </thead>
@@ -365,7 +369,7 @@ export function TraceabilityMatrixView({
             {filteredRows.length === 0 ? (
               <tr>
                 <td
-                  colSpan={4}
+                  colSpan={showCodeLandingCol ? 5 : 4}
                   style={{
                     textAlign: "center",
                     padding: 32,
@@ -649,7 +653,75 @@ export function TraceabilityMatrixView({
                       )}
                     </td>
 
-                    {/* 列 4：覆盖状态 */}
+                    {/* 列 4（可选）：代码现状落地 (As-Is) */}
+                    {showCodeLandingCol && (
+                      <td style={{ minWidth: 180 }}>
+                        <div className="matrix-code-landing-cell">
+                          <span
+                            className={`status-pill ${
+                              row.code_status === "landed"
+                                ? "ok"
+                                : row.code_status === "partial"
+                                  ? "warn"
+                                  : "danger"
+                            }`}
+                          >
+                            {row.code_status === "landed"
+                              ? "✓ 已落地"
+                              : row.code_status === "partial"
+                                ? "◐ 部分落地"
+                                : "○ 待编码"}
+                          </span>
+                          {row.code_elements.length > 0 && (
+                            <div className="matrix-cell-chips">
+                              {row.code_elements.map((elRef) => {
+                                const codeEl = project.elements[elRef.element_id];
+                                const codeDisplay = formatInlineBilingualName(
+                                  elRef.name,
+                                  codeEl?.logical_name,
+                                  namingMode
+                                );
+                                const firstDiagId = elRef.diagram_ids[0];
+                                return (
+                                  <button
+                                    key={elRef.element_id}
+                                    type="button"
+                                    className="trace-chip"
+                                    title={
+                                      firstDiagId
+                                        ? `点击打开逆向图「${project.diagrams[firstDiagId]?.name ?? firstDiagId}」并定位 ${codeDisplay}`
+                                        : `选中逆向元素 ${codeDisplay}`
+                                    }
+                                    onClick={(ev) => {
+                                      ev.stopPropagation();
+                                      if (firstDiagId) {
+                                        onActivateDiagram(
+                                          firstDiagId,
+                                          elRef.element_id
+                                        );
+                                      } else {
+                                        onSelect({
+                                          type: "element",
+                                          elementId: elRef.element_id,
+                                        });
+                                      }
+                                    }}
+                                  >
+                                    <Icon
+                                      name={iconNameForSemanticKind(elRef.kind)}
+                                      size={11}
+                                    />
+                                    <span>{codeDisplay}</span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      </td>
+                    )}
+
+                    {/* 列 5：覆盖状态 */}
                     <td style={{ whiteSpace: "nowrap" }}>
                       <div className="matrix-status-cell">
                         {row.conclusion === "full_loop" ? (

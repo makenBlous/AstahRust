@@ -26,7 +26,8 @@ import {
   pickOpenProjectJson,
   pickSaveProjectJson,
   previewScaffold,
-  reverseCodebaseToSession,
+  promoteShadowToDesign,
+  reverseSessionCodebase,
   rollbackSessionJournal,
   runSessionLayout,
   saveSessionAs,
@@ -184,7 +185,7 @@ export function App() {
   const [scaffoldOpen, setScaffoldOpen] = useState(false);
   const [codeGovernanceOpen, setCodeGovernanceOpen] = useState(false);
   const [codeGovernanceTab, setCodeGovernanceTab] =
-    useState<CodeGovernanceTab>("reverse");
+    useState<CodeGovernanceTab>("gap");
   const [createDiagramModalRequest, setCreateDiagramModalRequest] = useState<{
     nonce: number;
     ownerPackageId?: string | null;
@@ -747,53 +748,67 @@ export function App() {
     [snapshot, applySessionUpdate, showToast]
   );
 
-  const handleReverseCodebase = useCallback(
+  const handleReverseSessionCodebase = useCallback(
     async (
       srcDir: string,
       sqlDir?: string | null,
-      projectName?: string | null,
-      savePath?: string | null
+      basePackage?: string | null,
+      autoBridge = true
     ): Promise<ReverseCodeSessionResponse> => {
+      if (!snapshot) {
+        throw new Error("当前没有激活项目会话");
+      }
       setBusy(true);
       try {
-        const res = await reverseCodebaseToSession(
+        const res = await reverseSessionCodebase(
+          snapshot.session_id,
           srcDir,
           sqlDir,
-          projectName,
-          savePath
+          basePackage,
+          autoBridge
         );
-        const targetL0Id =
-          res.report.l0_diagram_ids[0] ??
-          res.report.generated_diagrams[0] ??
-          res.snapshot.project.active_diagram_id ??
-          null;
-        setActiveSessionId(res.snapshot.session_id);
-        setSnapshot(res.snapshot);
-        setTabsBySession((prev) => ({
-          ...prev,
-          [res.snapshot.session_id]: deriveOpenTabs(res.snapshot),
-        }));
-        setActiveTabBySession((prev) => ({
-          ...prev,
-          [res.snapshot.session_id]: targetL0Id ?? BUILTIN_REQ_VIEW_ID,
-        }));
-        setSelection({ type: "none" });
-        setActiveTool(null);
-        void listSessions()
-          .then(setSessions)
-          .catch(() => {});
+        applySessionUpdate(res.snapshot);
         showToast(
-          `已逆向生成「${res.report.project_name}」（${res.report.generated_diagrams.length} 张 L0/L1/L2 图表）`
+          `已刷新「${res.report.project_name}」代码现状层（自动桥接 ${res.report.bridged_design_count} 个设计元素 · ${res.report.generated_diagrams.length} 张逆向图）`
         );
         return res;
       } catch (err) {
-        showToast(`黑盒代码逆向失败: ${formatRpcError(err)}`);
+        showToast(`代码现状逆向失败: ${formatRpcError(err)}`);
         throw err;
       } finally {
         setBusy(false);
       }
     },
-    [showToast]
+    [snapshot, applySessionUpdate, showToast]
+  );
+
+  const handlePromoteShadowToDesign = useCallback(
+    async (
+      reversedElementIds: string[],
+      targetPackageId?: string | null,
+      createRequirement = true
+    ): Promise<SessionSnapshot> => {
+      if (!snapshot) {
+        throw new Error("当前没有激活项目会话");
+      }
+      setBusy(true);
+      try {
+        const nextSnap = await promoteShadowToDesign(
+          snapshot.session_id,
+          reversedElementIds,
+          targetPackageId,
+          createRequirement
+        );
+        applySessionUpdate(nextSnap);
+        return nextSnap;
+      } catch (err) {
+        showToast(`纳管野生代码失败: ${formatRpcError(err)}`);
+        throw err;
+      } finally {
+        setBusy(false);
+      }
+    },
+    [snapshot, applySessionUpdate, showToast]
   );
 
   // 订阅后端事件推送（外部 MCP 修改、校验刷新、原生桌面菜单）
@@ -879,7 +894,9 @@ export function App() {
         if (activeDiagram) void handleRunLayout(activeDiagram.id, false);
         break;
       case "agent:sync_code":
-        setCodeGovernanceTab("sync");
+        setCodeGovernanceTab(
+          snapshot?.gap_report.summary.has_reversed_layer ? "gap" : "export"
+        );
         setCodeGovernanceOpen(true);
         break;
       case "agent:open_mcp_info":
@@ -1073,19 +1090,19 @@ export function App() {
         detail: "由后端生成自包含矢量 SVG",
       },
       {
+        id: "code_gap",
+        label: "设计与现状差距分析 (Design ↔ As-Is)...",
+        detail: "检查设计落地率、未编码缺口、野生代码与已映射契约偏离",
+      },
+      {
         id: "code_reverse",
-        label: "黑盒代码逆向建模 (Java + SQL ➔ L0/L1/L2)...",
-        detail: "扫描本地 Java + SQL 仓自动逆向生成 L0➔L1➔L2 灰盒模型",
+        label: "挂载/刷新代码现状逆向 (90_code_reality)...",
+        detail: "扫描本地 Java + SQL 仓幂等合入当前项目并自动桥接设计元素",
       },
       {
         id: "code_export",
-        label: "导出纯净 Java 代码模块...",
-        detail: "生成零构建配置污染的纯 Java 21 包结构与源码",
-      },
-      {
-        id: "code_sync",
-        label: "代码现状审查与反向成图 (反黑盒)...",
-        detail: "检测源码与模型漂移并一键反向同步至架构类图",
+        label: "导出纯净 Java 代码模块与漂移同步...",
+        detail: "生成零构建配置污染的纯 Java 21 源码或检查局部结构漂移",
       },
       {
         id: "rollback",
@@ -1146,16 +1163,16 @@ export function App() {
         case "export_svg":
           void handleExportDiagram("svg");
           break;
+        case "code_gap":
+          setCodeGovernanceTab("gap");
+          setCodeGovernanceOpen(true);
+          break;
         case "code_reverse":
           setCodeGovernanceTab("reverse");
           setCodeGovernanceOpen(true);
           break;
         case "code_export":
           setCodeGovernanceTab("export");
-          setCodeGovernanceOpen(true);
-          break;
-        case "code_sync":
-          setCodeGovernanceTab("sync");
           setCodeGovernanceOpen(true);
           break;
         case "rollback":
@@ -1270,33 +1287,49 @@ export function App() {
         <div className="workbench-gov-strip">
           <div className="workbench-gov-strip-left">
             <span className="workbench-gov-tag">反黑盒代码治理</span>
-            <span className="workbench-gov-hint">
-              黑盒代码逆向 L0➔L1➔L2 灰盒模型 / 正向导出纯净 Java 21 模块 / 反向审查代码偏离并同步成图（支持 Ctrl+Z 回滚）
-            </span>
+            {snapshot.gap_report.summary.has_reversed_layer ? (
+              <span className="workbench-gov-live-pill">
+                设计落地{" "}
+                {Math.round(
+                  snapshot.gap_report.summary.design_realization_rate * 100
+                )}
+                % · 待编码{" "}
+                {snapshot.gap_report.summary.design_unimplemented_count} · 野生代码{" "}
+                {snapshot.gap_report.summary.reversed_shadow_count}
+              </span>
+            ) : (
+              <span className="workbench-gov-hint">
+                挂载代码现状 (90_code_reality) / 正逆向双空间差距分析 / 导出纯净 Java 21 模块（支持 Ctrl+Z 回滚）
+              </span>
+            )}
           </div>
           <div className="workbench-gov-strip-actions">
             <button
               type="button"
-              className="workbench-gov-btn primary"
+              className={`workbench-gov-btn${
+                snapshot.gap_report.summary.has_reversed_layer ? " primary" : ""
+              }`}
+              onClick={() => {
+                setCodeGovernanceTab("gap");
+                setCodeGovernanceOpen(true);
+              }}
+              title="查看正向设计与代码现状的四维差距分析及野生代码纳管"
+            >
+              <Icon name="class" size={12} />
+              <span>设计与现状差距分析</span>
+            </button>
+            <button
+              type="button"
+              className={`workbench-gov-btn${
+                !snapshot.gap_report.summary.has_reversed_layer ? " primary" : ""
+              }`}
               onClick={() => {
                 setCodeGovernanceTab("reverse");
                 setCodeGovernanceOpen(true);
               }}
-              title="从 Java + SQL 黑盒源码一键逆向生成 L0➔L1➔L2 灰盒模型"
+              title="扫描 Java + SQL 源码并幂等刷新当前项目的 90_code_reality 空间"
             >
-              <Icon name="class" size={12} />
-              <span>黑盒逆向建模</span>
-            </button>
-            <button
-              type="button"
-              className="workbench-gov-btn"
-              onClick={() => {
-                setCodeGovernanceTab("sync");
-                setCodeGovernanceOpen(true);
-              }}
-              title="扫描本地源码目录检测漂移并反向同步至架构类图"
-            >
-              <span>代码偏离审查与同步</span>
+              <span>刷新代码现状逆向</span>
             </button>
             <button
               type="button"
@@ -1305,7 +1338,7 @@ export function App() {
                 setCodeGovernanceTab("export");
                 setCodeGovernanceOpen(true);
               }}
-              title="导出零构建配置污染的纯净 Java 21 代码模块"
+              title="导出零构建配置污染的纯净 Java 21 代码模块或局部同步"
             >
               <span>导出 Java 模块</span>
             </button>
@@ -1481,6 +1514,10 @@ export function App() {
             }
           }}
           onCommitBatch={handleCommitBatchVoid}
+          onPromoteShadow={async (ids) => {
+            await handlePromoteShadowToDesign(ids, null, true);
+            showToast("已将野生代码纳管进正向设计，支持 Ctrl+Z 回滚");
+          }}
           onNotify={showToast}
         />
       </main>
@@ -1520,10 +1557,14 @@ export function App() {
         open={codeGovernanceOpen}
         initialTab={codeGovernanceTab}
         project={project}
+        gapReport={snapshot.gap_report}
         busy={busy}
         onClose={() => setCodeGovernanceOpen(false)}
-        onReverseCodebase={handleReverseCodebase}
-        onOpenDiagram={(diagramId) => activateTab(diagramId)}
+        onReverseSessionCodebase={handleReverseSessionCodebase}
+        onPromoteShadow={handlePromoteShadowToDesign}
+        onOpenDiagram={(diagramId, highlightElementId) =>
+          activateTab(diagramId, highlightElementId)
+        }
         onExportCode={handleExportCode}
         onInspectDrift={handleInspectCodeDrift}
         onSyncCodeToModel={handleSyncCodeToModel}

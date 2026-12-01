@@ -24,7 +24,7 @@ description: 当人给出与本工具无关的 Word 需求（.docx）、Markdown
 | :--- | :--- | :--- |
 | `extract_docx` | 解析 `.docx`/`.emmx` 文档，支持 `toc` 目录大纲、`section` 分章切片与全量条款提取 | `path`, `mode?` (`"full" \| "toc" \| "section"`), `section_query?`, `offset?`, `limit?`, `code_prefix?` |
 | `create_project` | 初始化空 `schema_version = 2` 项目 JSON（路径已存在时禁止覆盖） | `path`, `name`, `description?` |
-| `query_project` | 只读查询工程摘要、包、元素、关系、图表、源文档未拆解区间、词典、需求、追溯报告、架构总览、灰盒契约包与待富化清单 | `path`, `scope`, `diagram_id?`, `kind?`, `element_id?`, `requirement_id?`, `query?`, `offset?`, `limit?` |
+| `query_project` | 只读查询工程摘要、包、元素、关系、图表、源文档未拆解区间、词典、需求、追溯报告、架构总览、灰盒契约包、待富化清单与双空间架构差距分析 | `path`, `scope`, `diagram_id?`, `kind?`, `element_id?`, `requirement_id?`, `query?`, `offset?`, `limit?` |
 | `apply_batch` | **唯一写操作事务入口**（支持 `import_docx_source` 大文档入库、`set_clauses_ignored`、`$ref` 前向绑定、全量不变量校验与日志记录） | `path`, `summary`, `ops[]` |
 | `auto_layout` | 按图种执行确定性自动布局并原子保存，默认保护人类 `pinned` 坐标 | `path`, `diagram_id`, `preserve_pinned?` |
 | `validate_project` | 执行全量静态规则校验（含几何布局、建模反模式与四级覆盖率漏斗指标） | `path` |
@@ -33,7 +33,7 @@ description: 当人给出与本工具无关的 Word 需求（.docx）、Markdown
 | `export_code` | 将定稿模型导出为纯净的代码模块目录与源码骨架（绝不生成 `pom.xml`/`build.gradle`/Spring 等构建或框架配置） | `path`, `out_dir`, `lang?` (`"java"`), `base_package?`, `package_ids?`, `include_er_entities?` |
 | `sync_code` | 审查代码与模型结构偏离（`check`）、原子反向同步（`apply`）或 Java+SQL 全量黑盒逆向建模（`reverse`） | `path`, `src_dir`, `mode?` (`"check" \| "apply" \| "reverse"`), `lang?`, `base_package?`, `sql_dir?`, `project_name?`, `max_nodes_per_diagram?`, `target_diagram_id?`, `include_er_entities?`, `auto_layout?` |
 
-> **`query_project` 精确支持的 12 种 `scope`**：`summary`、`packages`、`elements`、`relations`、`diagram`、`sources`、`glossary`、`requirements`、`traceability`、`architecture_overview`、`context_pack`、`enrichment_todo`。
+> **`query_project` 精确支持的 13 种 `scope`**：`summary`、`packages`、`elements`、`relations`、`diagram`、`sources`、`glossary`、`requirements`、`traceability`、`architecture_overview`、`context_pack`、`enrichment_todo`、`gap_analysis`。
 >
 > **参数边界提示**：`sync_code` **没有** `package_ids` 参数且开启了 `additionalProperties: false`；需要按包范围导出时仅可在 `export_code` 中传入 `package_ids`。
 
@@ -127,8 +127,8 @@ description: 当人给出与本工具无关的 Word 需求（.docx）、Markdown
 ### 反向演进治理环与黑盒逆向 SOP（编码与存量代码治理）
 
 模型通过阶段 5 门禁后，或面对既有黑盒代码仓时，按以下 SOP 执行治理（详见 `plugin/architecture-code-governance/SKILL.md`）：
-1. **黑盒代码逆向双阶段 SOP**：对既有 Java+SQL 仓调用 `sync_code(mode="reverse")` 生成分层灰盒工程 ➔ 调用 `query_project(scope="enrichment_todo")` 拉取待富化清单 ➔ 通过 `apply_batch` 补齐中文 `logical_name`、归纳 As-Is 现状需求并消除架构异味；
-2. **灰盒开发契约查询 SOP**：开发前优先调用 `query_project(scope="context_pack", requirement_id=...)` 或 `astahrust context-pack` 获取需求 AC、方法契约（`endpoint`、`preconditions`、`postconditions`）、`source_path` 与 `mapped_table_id` 物理表结构，**绝不瞎猜黑盒实现**；
+1. **黑盒代码逆向与单项目双空间 SOP**：对新建或既有设计项目调用 `sync_code(mode="reverse")` 生成/幂等刷新 `90_code_reality`（`layer="reversed"`）分层空间，自动保留已富化逻辑名、需求绑定与 `realized_by_ids` 桥接 ➔ 调用 `query_project(scope="gap_analysis")` 审查未编码设计、野生代码与契约偏离 ➔ 调用 `query_project(scope="enrichment_todo")` 拉取待富化清单 ➔ 通过 `apply_batch` 补齐中文 `logical_name`、归纳 As-Is 现状需求并消除架构异味；
+2. **灰盒开发契约查询 SOP**：开发前优先调用 `query_project(scope="context_pack", requirement_id=...)` 或 `astahrust context-pack <项目.json> --req <REQ_ID>` 获取需求 AC、方法契约（`endpoint`、`preconditions`、`postconditions`）、已桥接的 `reversed_implementations`、`source_path` 与 `mapped_table_id` 物理表结构，**绝不瞎猜黑盒实现**；
 3. **纯净代码契约投影与偏离显影**：调用 `export_code` 输出纯净 Java 21 骨架（绝不生成构建/框架配置），编码后通过 `sync_code(mode="check" -> "apply", agent_added=true)` 显影漂移并由人类专家读图裁决（补绑 `requirement_ids` 吸纳或 `rollback_journal` 整批驳回）。
 
 ## Kruchten 4+1 视图与 C4 渐进缩放对齐表

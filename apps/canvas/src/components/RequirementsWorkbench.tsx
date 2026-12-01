@@ -920,197 +920,254 @@ export function RequirementsWorkbench({
           </div>
         </div>
       ) : (
-        /* 子视图 2：② 需求 ➔ 设计覆盖核对（4 列清爽核对表） */
-        <>
-          <div className="matrix-toolbar">
-            <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
-              核对每条专业需求是否已完整落入「业务与流程设计」与「领域模型与数据表」
-            </span>
-            <div className="matrix-filter-group">
-              <button
-                className={`matrix-filter-btn${matrixFilter === "all" ? " active" : ""}`}
-                onClick={() => setMatrixFilter("all")}
-              >
-                全部 ({rows.length})
-              </button>
-              <button
-                className={`matrix-filter-btn${matrixFilter === "incomplete" ? " active" : ""}`}
-                onClick={() => setMatrixFilter("incomplete")}
-              >
-                仅看未完成项 ({pendingCount})
-              </button>
-            </div>
-          </div>
+        /* 子视图 2：② 需求 ➔ 设计覆盖核对（清爽核对表，双空间时增设代码现状落地列） */
+        (() => {
+          const showCodeLandingCol = rows.some(
+            (r) => r.code_status !== "not_reversed"
+          );
+          return (
+            <>
+              <div className="matrix-toolbar">
+                <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                  核对每条专业需求是否已完整落入「业务与流程设计」与「领域模型与数据表」
+                  {showCodeLandingCol ? "及「代码现状落地 (As-Is)」" : ""}
+                </span>
+                <div className="matrix-filter-group">
+                  <button
+                    className={`matrix-filter-btn${matrixFilter === "all" ? " active" : ""}`}
+                    onClick={() => setMatrixFilter("all")}
+                  >
+                    全部 ({rows.length})
+                  </button>
+                  <button
+                    className={`matrix-filter-btn${matrixFilter === "incomplete" ? " active" : ""}`}
+                    onClick={() => setMatrixFilter("incomplete")}
+                  >
+                    仅看未完成项 ({pendingCount})
+                  </button>
+                </div>
+              </div>
 
-          <div className="matrix-scroll">
-            <table className="trace-matrix-table">
-              <thead>
-                <tr>
-                  <th>专业需求</th>
-                  <th>业务与流程设计</th>
-                  <th>领域模型与数据表</th>
-                  <th>覆盖状态</th>
-                </tr>
-              </thead>
-              <tbody>
-                {filteredMatrixRows.length === 0 ? (
-                  <tr>
-                    <td
-                      colSpan={4}
-                      style={{
-                        textAlign: "center",
-                        padding: 24,
-                        color: "var(--text-muted)",
-                      }}
-                    >
-                      当前筛选条件下无匹配需求项
-                    </td>
-                  </tr>
-                ) : (
-                  filteredMatrixRows.map((row) => {
-                    const req = project.requirements[row.requirement_id];
-                    const isPending = row.status !== "confirmed";
-                    return (
-                      <tr
-                        key={row.requirement_id}
-                        onClick={() => onSelectRequirement(row.requirement_id)}
-                        style={{ cursor: "pointer" }}
-                      >
-                        <td style={{ minWidth: 220 }}>
-                          <div
-                            style={{
-                              display: "flex",
-                              alignItems: "center",
-                              gap: 6,
-                            }}
-                          >
-                            <span
-                              className={`req-code-badge ${categoryBadgeClass(row.category)}`}
-                            >
-                              {row.code}
-                            </span>
-                            <span style={{ fontWeight: 600 }}>{row.title}</span>
-                          </div>
-                          {isPending && req?.gap_note && (
-                            <div
-                              style={{
-                                marginTop: 4,
-                                fontSize: 11,
-                                color: "var(--status-warn)",
-                              }}
-                            >
-                              💡 {req.gap_note}
-                            </div>
-                          )}
-                        </td>
-
-                        <td>
-                          {row.flow_elements.length === 0 ? (
-                            <span style={{ color: "var(--text-muted)" }}>-</span>
-                          ) : (
-                            <div className="matrix-cell-chips">
-                              {row.flow_elements.map((elRef) => (
-                                <button
-                                  key={elRef.element_id}
-                                  className="trace-chip"
-                                  onClick={(ev) => {
-                                    ev.stopPropagation();
-                                    if (elRef.diagram_ids[0]) {
-                                      onJumpToDiagram(
-                                        elRef.diagram_ids[0],
-                                        elRef.element_id
-                                      );
-                                    }
-                                  }}
-                                >
-                                  <Icon
-                                    name={iconNameForSemanticKind(elRef.kind)}
-                                    size={11}
-                                  />
-                                  <span>{elRef.name}</span>
-                                </button>
-                              ))}
-                            </div>
-                          )}
-                        </td>
-
-                        <td>
-                          {row.model_db_elements.length === 0 ? (
-                            <span style={{ color: "var(--text-muted)" }}>-</span>
-                          ) : (
-                            <div className="matrix-cell-chips">
-                              {row.model_db_elements.map((elRef) => (
-                                <button
-                                  key={elRef.element_id}
-                                  className="trace-chip"
-                                  onClick={(ev) => {
-                                    ev.stopPropagation();
-                                    if (elRef.diagram_ids[0]) {
-                                      onJumpToDiagram(
-                                        elRef.diagram_ids[0],
-                                        elRef.element_id
-                                      );
-                                    }
-                                  }}
-                                >
-                                  <Icon
-                                    name={iconNameForSemanticKind(elRef.kind)}
-                                    size={11}
-                                  />
-                                  <span>{elRef.name}</span>
-                                </button>
-                              ))}
-                            </div>
-                          )}
-                        </td>
-
-                        <td style={{ whiteSpace: "nowrap" }}>
-                          {row.conclusion === "full_loop" ? (
-                            <span className="status-pill ok">✓ 已完整覆盖</span>
-                          ) : isPending ? (
-                            <div
-                              style={{
-                                display: "inline-flex",
-                                alignItems: "center",
-                                gap: 6,
-                              }}
-                            >
-                              <span className="status-pill warn">
-                                ❓ 待确认细节
-                              </span>
-                              <button
-                                className="qe-btn"
-                                disabled={busy}
-                                onClick={(ev) => {
-                                  ev.stopPropagation();
-                                  void onCommitBatch(`确认需求 ${row.code}`, [
-                                    {
-                                      op: "confirm_requirement",
-                                      id: row.requirement_id,
-                                      resolved_note: "已人工拍板确认",
-                                    },
-                                  ]);
-                                }}
-                              >
-                                确认
-                              </button>
-                            </div>
-                          ) : row.conclusion === "shallow" ? (
-                            <span className="status-pill warn">
-                              ⚠ 缺模型或成员 ({row.missing_ooad_members.length})
-                            </span>
-                          ) : (
-                            <span className="status-pill danger">✗ 尚未设计</span>
-                          )}
+              <div className="matrix-scroll">
+                <table className="trace-matrix-table">
+                  <thead>
+                    <tr>
+                      <th>专业需求</th>
+                      <th>业务与流程设计</th>
+                      <th>领域模型与数据表</th>
+                      {showCodeLandingCol && <th>代码现状落地 (As-Is)</th>}
+                      <th>覆盖状态</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredMatrixRows.length === 0 ? (
+                      <tr>
+                        <td
+                          colSpan={showCodeLandingCol ? 5 : 4}
+                          style={{
+                            textAlign: "center",
+                            padding: 24,
+                            color: "var(--text-muted)",
+                          }}
+                        >
+                          当前筛选条件下无匹配需求项
                         </td>
                       </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
-        </>
+                    ) : (
+                      filteredMatrixRows.map((row) => {
+                        const req = project.requirements[row.requirement_id];
+                        const isPending = row.status !== "confirmed";
+                        return (
+                          <tr
+                            key={row.requirement_id}
+                            onClick={() => onSelectRequirement(row.requirement_id)}
+                            style={{ cursor: "pointer" }}
+                          >
+                            <td style={{ minWidth: 220 }}>
+                              <div
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  gap: 6,
+                                }}
+                              >
+                                <span
+                                  className={`req-code-badge ${categoryBadgeClass(row.category)}`}
+                                >
+                                  {row.code}
+                                </span>
+                                <span style={{ fontWeight: 600 }}>{row.title}</span>
+                              </div>
+                              {isPending && req?.gap_note && (
+                                <div
+                                  style={{
+                                    marginTop: 4,
+                                    fontSize: 11,
+                                    color: "var(--status-warn)",
+                                  }}
+                                >
+                                  💡 {req.gap_note}
+                                </div>
+                              )}
+                            </td>
+
+                            <td>
+                              {row.flow_elements.length === 0 ? (
+                                <span style={{ color: "var(--text-muted)" }}>-</span>
+                              ) : (
+                                <div className="matrix-cell-chips">
+                                  {row.flow_elements.map((elRef) => (
+                                    <button
+                                      key={elRef.element_id}
+                                      className="trace-chip"
+                                      onClick={(ev) => {
+                                        ev.stopPropagation();
+                                        if (elRef.diagram_ids[0]) {
+                                          onJumpToDiagram(
+                                            elRef.diagram_ids[0],
+                                            elRef.element_id
+                                          );
+                                        }
+                                      }}
+                                    >
+                                      <Icon
+                                        name={iconNameForSemanticKind(elRef.kind)}
+                                        size={11}
+                                      />
+                                      <span>{elRef.name}</span>
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+                            </td>
+
+                            <td>
+                              {row.model_db_elements.length === 0 ? (
+                                <span style={{ color: "var(--text-muted)" }}>-</span>
+                              ) : (
+                                <div className="matrix-cell-chips">
+                                  {row.model_db_elements.map((elRef) => (
+                                    <button
+                                      key={elRef.element_id}
+                                      className="trace-chip"
+                                      onClick={(ev) => {
+                                        ev.stopPropagation();
+                                        if (elRef.diagram_ids[0]) {
+                                          onJumpToDiagram(
+                                            elRef.diagram_ids[0],
+                                            elRef.element_id
+                                          );
+                                        }
+                                      }}
+                                    >
+                                      <Icon
+                                        name={iconNameForSemanticKind(elRef.kind)}
+                                        size={11}
+                                      />
+                                      <span>{elRef.name}</span>
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+                            </td>
+
+                            {showCodeLandingCol && (
+                              <td>
+                                <div className="matrix-code-landing-cell">
+                                  <span
+                                    className={`status-pill ${
+                                      row.code_status === "landed"
+                                        ? "ok"
+                                        : row.code_status === "partial"
+                                          ? "warn"
+                                          : "danger"
+                                    }`}
+                                  >
+                                    {row.code_status === "landed"
+                                      ? "✓ 已落地"
+                                      : row.code_status === "partial"
+                                        ? "◐ 部分落地"
+                                        : "○ 待编码"}
+                                  </span>
+                                  {row.code_elements.length > 0 && (
+                                    <div className="matrix-cell-chips">
+                                      {row.code_elements.map((elRef) => (
+                                        <button
+                                          key={elRef.element_id}
+                                          type="button"
+                                          className="trace-chip"
+                                          onClick={(ev) => {
+                                            ev.stopPropagation();
+                                            if (elRef.diagram_ids[0]) {
+                                              onJumpToDiagram(
+                                                elRef.diagram_ids[0],
+                                                elRef.element_id
+                                              );
+                                            }
+                                          }}
+                                        >
+                                          <Icon
+                                            name={iconNameForSemanticKind(elRef.kind)}
+                                            size={11}
+                                          />
+                                          <span>{elRef.name}</span>
+                                        </button>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+                              </td>
+                            )}
+
+                            <td style={{ whiteSpace: "nowrap" }}>
+                              {row.conclusion === "full_loop" ? (
+                                <span className="status-pill ok">✓ 已完整覆盖</span>
+                              ) : isPending ? (
+                                <div
+                                  style={{
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    gap: 6,
+                                  }}
+                                >
+                                  <span className="status-pill warn">
+                                    ❓ 待确认细节
+                                  </span>
+                                  <button
+                                    className="qe-btn"
+                                    disabled={busy}
+                                    onClick={(ev) => {
+                                      ev.stopPropagation();
+                                      void onCommitBatch(`确认需求 ${row.code}`, [
+                                        {
+                                          op: "confirm_requirement",
+                                          id: row.requirement_id,
+                                          resolved_note: "已人工拍板确认",
+                                        },
+                                      ]);
+                                    }}
+                                  >
+                                    确认
+                                  </button>
+                                </div>
+                              ) : row.conclusion === "shallow" ? (
+                                <span className="status-pill warn">
+                                  ⚠ 缺模型或成员 ({row.missing_ooad_members.length})
+                                </span>
+                              ) : (
+                                <span className="status-pill danger">✗ 尚未设计</span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          );
+        })()
       )}
     </div>
   );

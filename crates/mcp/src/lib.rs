@@ -19,10 +19,11 @@ use astahrust_model::{
     RequirementStatus, SemanticKind, ValidationSeverity, Visibility,
 };
 use astahrust_project::{
-    apply_batch, compute_traceability, create_project, export_java_modules,
-    extract_docx_with_prefix, inspect_java_drift, load_project, reverse_java_sql_into_project,
-    reverse_java_sql_to_new_project, rollback_journal, save_project_atomic, sync_java_to_model,
-    validate_rules, BatchOp, JavaCodeOptions, ProjectError, ReverseCodeOptions,
+    apply_batch, compute_architecture_gap, compute_traceability, create_project,
+    export_java_modules, extract_docx_with_prefix, inspect_java_drift, is_reversed_element,
+    load_project, reverse_java_sql_into_project, reverse_java_sql_to_new_project, rollback_journal,
+    save_project_atomic, sync_java_to_model, validate_rules, BatchOp, JavaCodeOptions,
+    ProjectError, ReverseCodeOptions,
 };
 use serde_json::{json, Value};
 
@@ -524,6 +525,7 @@ fn query_project_doc(
         "architecture_overview" => Ok(build_architecture_overview(doc)),
         "context_pack" => build_context_pack(doc, requirement_id, element_id, query, limit),
         "enrichment_todo" => Ok(build_enrichment_todo(doc, query, offset, limit)),
+        "gap_analysis" => serde_json::to_value(compute_architecture_gap(doc)).map_err(|e| e.to_string()),
         other => Err(format!("不支持的查询 scope `{other}`")),
     }
 }
@@ -669,6 +671,7 @@ fn handle_sync_code(args: &Value) -> Result<Value, String> {
             base_package,
             project_name,
             max_nodes_per_diagram,
+            auto_bridge: true,
         };
         let (doc, report) = if path.exists() {
             let mut doc = load_project(&path).map_err(project_err)?;
@@ -679,6 +682,7 @@ fn handle_sync_code(args: &Value) -> Result<Value, String> {
             reverse_java_sql_to_new_project(&src_dir, &rev_opts).map_err(project_err)?
         };
         let sha256 = save_project_atomic(&path, &doc).map_err(project_err)?;
+        let gap_summary = compute_architecture_gap(&doc).summary;
         let issues = validate_rules(&doc);
         let error_count = issues
             .iter()
@@ -696,6 +700,7 @@ fn handle_sync_code(args: &Value) -> Result<Value, String> {
             "mode": "reverse",
             "path": path_text(args),
             "report": report,
+            "gap_summary": gap_summary,
             "issues_summary": {
                 "issue_count": issues.len(),
                 "error_count": error_count,
@@ -1124,6 +1129,49 @@ fn build_context_pack(
             .package_id
             .as_deref()
             .map(|pid| resolve_pkg_qualified_path(&pkg_map, pid));
+        let reversed_implementations: Vec<Value> = el
+            .realized_by_ids
+            .iter()
+            .filter_map(|rid| doc.elements.get(rid))
+            .filter(|rev| is_reversed_element(doc, rev))
+            .map(|rev| {
+                let endpoints: Vec<Value> = rev
+                    .operations
+                    .iter()
+                    .filter_map(|op| {
+                        op.endpoint.as_ref().map(|ep| {
+                            json!({
+                                "operation": op.name,
+                                "endpoint": ep,
+                                "preconditions": op.preconditions,
+                            })
+                        })
+                    })
+                    .collect();
+                let operations_summary: Vec<Value> = rev
+                    .operations
+                    .iter()
+                    .map(|op| {
+                        json!({
+                            "name": op.name,
+                            "logical_name": op.logical_name,
+                            "return_type": op.return_type,
+                            "endpoint": op.endpoint,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "id": rev.id,
+                    "name": rev.name,
+                    "logical_name": rev.logical_name,
+                    "kind": rev.kind,
+                    "source_path": rev.source_path,
+                    "mapped_table_id": rev.mapped_table_id,
+                    "endpoints": endpoints,
+                    "operations_summary": operations_summary,
+                })
+            })
+            .collect();
         elements_json.push(json!({
             "id": el.id,
             "kind": el.kind,
@@ -1133,6 +1181,9 @@ fn build_context_pack(
             "package_path": package_path,
             "language": pkg.and_then(|p| p.language.clone()),
             "module_root": pkg.and_then(|p| p.module_root.clone()),
+            "origin": el.origin,
+            "realized_by_ids": el.realized_by_ids,
+            "reversed_implementations": reversed_implementations,
             "stereotypes": el.stereotypes,
             "description": el.description,
             "source_path": el.source_path,
@@ -1827,7 +1878,7 @@ fn tool_specs() -> Vec<Value> {
         ),
         tool(
             "query_project",
-            "按 scope 只读查询 V2 项目工程信息（summary / packages / elements / relations / diagram / sources / glossary / requirements / traceability / architecture_overview / context_pack / enrichment_todo）。",
+            "按 scope 只读查询 V2 项目工程信息（summary / packages / elements / relations / diagram / sources / glossary / requirements / traceability / architecture_overview / context_pack / enrichment_todo / gap_analysis）。",
             json!({
                 "type": "object",
                 "properties": {
@@ -1846,7 +1897,8 @@ fn tool_specs() -> Vec<Value> {
                             "traceability",
                             "architecture_overview",
                             "context_pack",
-                            "enrichment_todo"
+                            "enrichment_todo",
+                            "gap_analysis"
                         ],
                         "description": "查询范围。"
                     },

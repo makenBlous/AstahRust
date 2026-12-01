@@ -164,6 +164,13 @@ impl ProjectDocument {
             }
         }
 
+        for other in self.elements.values_mut() {
+            other.realized_by_ids.retain(|rid| rid != element_id);
+            if other.mapped_table_id.as_deref() == Some(element_id) {
+                other.mapped_table_id = None;
+            }
+        }
+
         true
     }
 }

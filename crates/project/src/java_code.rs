@@ -321,7 +321,7 @@ fn collect_exportable_elements<'a>(
         .filter(|el| is_exportable_kind(el.kind, opts.include_er_entities))
         .filter(|el| {
             if !filter_pkg {
-                return true;
+                return !crate::gap_analysis::is_reversed_element(doc, el);
             }
             el.package_id
                 .as_ref()
@@ -3241,6 +3241,9 @@ fn build_sync_ops(
     // 1. 包映射与按需创建
     let mut pkg_ref_by_java_pkg: HashMap<String, String> = HashMap::new();
     for pkg in &doc.packages {
+        if opts.package_ids.is_empty() && crate::gap_analysis::is_reversed_package(doc, pkg) {
+            continue;
+        }
         let mapped = resolve_element_package(doc, Some(&pkg.id), opts);
         pkg_ref_by_java_pkg
             .entry(mapped)
@@ -3275,6 +3278,7 @@ fn build_sync_ops(
                     parent_id: parent_ref.clone(),
                     language: None,
                     module_root: None,
+                    layer: None,
                 });
                 pkg_ref_by_java_pkg.insert(acc_path.clone(), ref_id.clone());
                 parent_ref = Some(ref_id);
@@ -3394,6 +3398,8 @@ fn build_sync_ops(
                     requirement_ids: existing_el.requirement_ids.clone(),
                     source_path: existing_el.source_path.clone(),
                     mapped_table_id: existing_el.mapped_table_id.clone(),
+                    origin: existing_el.origin,
+                    realized_by_ids: None,
                     agent_added: existing_el.agent_added,
                 });
                 added_or_updated_el_refs.insert(existing_el.id.clone());
@@ -3448,6 +3454,8 @@ fn build_sync_ops(
                 requirement_ids: Vec::new(),
                 source_path: None,
                 mapped_table_id: None,
+                origin: None,
+                realized_by_ids: None,
                 agent_added: true,
             });
             fqn_to_el_ref.insert(fqn, (ref_id.clone(), sem_kind));

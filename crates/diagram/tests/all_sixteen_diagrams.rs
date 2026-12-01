@@ -130,6 +130,7 @@ fn build_full_sixteen_project() -> ProjectDocument {
         parent_id: None,
         language: None,
         module_root: None,
+        layer: None,
     });
     doc.packages.push(PackageNode {
         id: "pkg_infra".into(),
@@ -138,6 +139,7 @@ fn build_full_sixteen_project() -> ProjectDocument {
         parent_id: Some("pkg_core".into()),
         language: None,
         module_root: None,
+        layer: None,
     });
 
     doc.requirements.insert(

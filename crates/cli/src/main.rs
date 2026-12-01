@@ -8,7 +8,8 @@
 //! - `docx`：解析 `.docx` 文档输出结构化章节、Markdown 与条款切片 JSON；
 //! - `export-code`：从项目模型导出纯 Java 源码包目录；
 //! - `sync-code`：检测或反向同步 Java 代码变更回项目模型与类图；
-//! - `reverse-code`：从 Java + SQL 代码库黑盒逆向生成或更新项目工程模型；
+//! - `reverse-code`：从 Java + SQL 代码库黑盒逆向生成或增量刷新项目 `90_code_reality` 空间；
+//! - `gap-analysis`：计算正向设计空间与逆向代码现状之间的架构差距报告；
 //! - `context-pack`：提取单任务可执行灰盒开发契约包 JSON。
 
 use std::env;
@@ -18,9 +19,10 @@ use std::process::ExitCode;
 use astahrust_diagram::{auto_layout_diagram, export_mermaid, export_svg};
 use astahrust_model::ValidationSeverity;
 use astahrust_project::{
-    compute_traceability, export_java_modules, extract_docx, inspect_java_drift, load_project,
-    reverse_java_sql_into_project, reverse_java_sql_to_new_project, save_project_atomic,
-    sync_java_to_model, validate_rules, JavaCodeOptions, ReverseCodeOptions,
+    compute_architecture_gap, compute_traceability, export_java_modules, extract_docx,
+    inspect_java_drift, load_project, reverse_java_sql_into_project,
+    reverse_java_sql_to_new_project, save_project_atomic, sync_java_to_model, validate_rules,
+    JavaCodeOptions, ReverseCodeOptions,
 };
 use serde_json::json;
 
@@ -184,6 +186,22 @@ fn run_cli(args: &[String]) -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        "gap-analysis" => {
+            if args.len() != 2 {
+                eprintln!("用法: astahrust gap-analysis <project.json>");
+                return ExitCode::from(2);
+            }
+            match execute_gap_analysis(Path::new(&args[1])) {
+                Ok(output) => {
+                    println!("{output}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("{err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         "context-pack" => match parse_context_pack_args(&args[1..]) {
             Ok((path, req, element, query)) => {
                 match execute_context_pack(
@@ -227,6 +245,7 @@ fn print_usage() {
           astahrust export-code <project.json> --out <dir> [--base-package <pkg>] [--package <ids>] [--include-er]\n  \
           astahrust sync-code <project.json> --src <dir> [--base-package <pkg>] [--package <ids>] [--target-diagram <id>] [--apply]\n  \
           astahrust reverse-code <project.json> --src <java_dir> [--sql <sql_dir>] [--base-package <pkg>] [--name <title>] [--max-nodes <n>]\n  \
+          astahrust gap-analysis <project.json>\n  \
           astahrust context-pack <project.json> [--req <REQ_CODE_OR_ID>] [--element <EL_ID>] [--query <PKG_OR_KW>]"
     );
 }
@@ -683,6 +702,7 @@ fn parse_reverse_code_args(rest: &[String]) -> Result<(String, String, ReverseCo
         base_package: base_package.filter(|s| !s.trim().is_empty()),
         project_name: project_name.filter(|s| !s.trim().is_empty()),
         max_nodes_per_diagram,
+        auto_bridge: true,
     };
     Ok((path, src, opts))
 }
@@ -701,6 +721,7 @@ fn execute_reverse_code(
         reverse_java_sql_to_new_project(src_dir, opts).map_err(|e| e.to_string())?
     };
     let sha256 = save_project_atomic(path, &doc).map_err(|e| e.to_string())?;
+    let gap_summary = compute_architecture_gap(&doc).summary;
     let issues = validate_rules(&doc);
     let error_count = issues
         .iter()
@@ -716,6 +737,7 @@ fn execute_reverse_code(
         .count();
     let payload = json!({
         "report": report,
+        "gap_summary": gap_summary,
         "issues_summary": {
             "issue_count": issues.len(),
             "error_count": error_count,
@@ -726,6 +748,12 @@ fn execute_reverse_code(
         "sha256": sha256,
     });
     serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())
+}
+
+fn execute_gap_analysis(path: &Path) -> Result<String, String> {
+    let doc = load_project(path).map_err(|e| e.to_string())?;
+    let report = compute_architecture_gap(&doc);
+    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())
 }
 
 fn parse_context_pack_args(
@@ -887,6 +915,8 @@ mod tests {
                     requirement_ids: Vec::new(),
                     source_path: None,
                     mapped_table_id: None,
+                    origin: None,
+                    realized_by_ids: None,
                     agent_added: true,
                 },
                 BatchOp::CreateDiagram {
@@ -1028,6 +1058,7 @@ mod tests {
                     parent_id: None,
                     language: None,
                     module_root: None,
+                    layer: None,
                 },
                 BatchOp::UpsertElement {
                     ref_id: Some("$c1".into()),
@@ -1047,6 +1078,8 @@ mod tests {
                     requirement_ids: Vec::new(),
                     source_path: None,
                     mapped_table_id: None,
+                    origin: None,
+                    realized_by_ids: None,
                     agent_added: false,
                 },
                 BatchOp::CreateDiagram {
@@ -1149,6 +1182,7 @@ mod tests {
                     parent_id: None,
                     language: None,
                     module_root: None,
+                    layer: None,
                 },
                 BatchOp::UpsertPackage {
                     ref_id: Some("$p2".into()),
@@ -1158,6 +1192,7 @@ mod tests {
                     parent_id: None,
                     language: None,
                     module_root: None,
+                    layer: None,
                 },
                 BatchOp::UpsertElement {
                     ref_id: Some("$c1".into()),
@@ -1177,6 +1212,8 @@ mod tests {
                     requirement_ids: Vec::new(),
                     source_path: None,
                     mapped_table_id: None,
+                    origin: None,
+                    realized_by_ids: None,
                     agent_added: false,
                 },
                 BatchOp::UpsertElement {
@@ -1197,6 +1234,8 @@ mod tests {
                     requirement_ids: Vec::new(),
                     source_path: None,
                     mapped_table_id: None,
+                    origin: None,
+                    realized_by_ids: None,
                     agent_added: false,
                 },
             ],
@@ -1293,6 +1332,7 @@ mod tests {
             base_package: Some("com.clirev".into()),
             project_name: Some("CliRevDemo".into()),
             max_nodes_per_diagram: Some(20),
+            auto_bridge: true,
         };
         let rev_out = execute_reverse_code(
             &rev_proj,
@@ -1302,6 +1342,12 @@ mod tests {
         .unwrap();
         let rev_val: Value = serde_json::from_str(&rev_out).unwrap();
         assert!(rev_val["report"].is_object());
+        assert!(rev_val["gap_summary"].is_object());
+        assert_eq!(rev_val["gap_summary"]["has_reversed_layer"], true);
         assert!(rev_proj.exists());
+
+        let gap_out = execute_gap_analysis(&rev_proj).unwrap();
+        let gap_val: Value = serde_json::from_str(&gap_out).unwrap();
+        assert_eq!(gap_val["summary"]["has_reversed_layer"], true);
     }
 }

@@ -18,6 +18,9 @@ import {
   buildUpsertElementOp,
   buildUpsertRequirementOp,
   formatInlineBilingualName,
+  hasReversedLayer,
+  isReversedCoreKind,
+  isReversedElement,
   normalizeInspectorTab,
   resolveInspectorMode,
   type InspectorTabKey,
@@ -59,6 +62,7 @@ export interface RightInspectorProps {
   onJumpToDiagram: (diagramId: string, elementId?: string | null) => void;
   onJumpToReqClause: (clauseId: string) => void;
   onCommitBatch: (summary: string, ops: BatchOp[]) => Promise<void>;
+  onPromoteShadow?: (reversedElementIds: string[]) => Promise<void>;
   onNotify: (msg: string) => void;
 }
 
@@ -70,26 +74,12 @@ const COLOR_SWATCHES = [
   { key: "violet", label: "紫", bg: "var(--tint-violet-bg)", border: "var(--tint-violet-border)" },
 ];
 
-/** 保留并透传灰盒契约字段（source_path / mapped_table_id）的元素更新事务构造器 */
+/** 保留并透传灰盒契约与双空间桥接字段的元素更新事务构造器 */
 function buildElementUpsertWithContracts(
   element: SemanticElement,
   patch: Partial<Omit<SemanticElement, "id" | "tags">>
 ): BatchOp {
-  const base = buildUpsertElementOp(element, patch);
-  if (base.op === "upsert_element") {
-    return {
-      ...base,
-      source_path:
-        patch.source_path !== undefined
-          ? patch.source_path
-          : (element.source_path ?? null),
-      mapped_table_id:
-        patch.mapped_table_id !== undefined
-          ? patch.mapped_table_id
-          : (element.mapped_table_id ?? null),
-    };
-  }
-  return base;
+  return buildUpsertElementOp(element, patch);
 }
 
 export function RightInspector({
@@ -108,6 +98,7 @@ export function RightInspector({
   onJumpToDiagram,
   onJumpToReqClause,
   onCommitBatch,
+  onPromoteShadow,
   onNotify,
 }: RightInspectorProps) {
   const [collapsed, setCollapsed] = useState(false);
@@ -1963,9 +1954,129 @@ export function RightInspector({
           el.id !== selectedElement.id &&
           (el.kind === "table" || el.kind === "er_entity")
       );
+      const isRevEl = isReversedElement(project, selectedElement);
+      const hasReversed = hasReversedLayer(project);
+      const realizedIds = selectedElement.realized_by_ids ?? [];
+      const reversedCoreCandidates =
+        !isRevEl && hasReversed
+          ? Object.values(project.elements)
+              .filter(
+                (el) =>
+                  el.id !== selectedElement.id &&
+                  isReversedElement(project, el) &&
+                  isReversedCoreKind(el.kind) &&
+                  el.tags?.folded_noise !== "true" &&
+                  !realizedIds.includes(el.id)
+              )
+              .sort((a, b) => a.name.localeCompare(b.name))
+          : [];
+      const bridgedDesignElements = isRevEl
+        ? Object.values(project.elements).filter(
+            (el) =>
+              !isReversedElement(project, el) &&
+              (el.realized_by_ids ?? []).includes(selectedElement.id)
+          )
+        : [];
+      const isShadowCodeEl =
+        isRevEl &&
+        bridgedDesignElements.length === 0 &&
+        selectedElement.requirement_ids.length === 0 &&
+        !selectedElement.operations.some(
+          (op) => (op.requirement_ids?.length ?? 0) > 0
+        );
 
       return (
         <>
+          {isRevEl && (
+            <div className="inspector-contract-card" style={{ marginBottom: 8 }}>
+              <div
+                className="er-panel-banner"
+                style={{ marginBottom: 6, justifyContent: "space-between" }}
+              >
+                <span className="asis-pill">As-Is 代码现状</span>
+                {selectedElement.source_path && (
+                  <span
+                    className="code-gov-mono-muted"
+                    title={selectedElement.source_path}
+                    style={{
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                      maxWidth: 145,
+                    }}
+                  >
+                    {selectedElement.source_path}
+                  </span>
+                )}
+              </div>
+
+              <div className="field-label" style={{ marginBottom: 4 }}>
+                归属正向设计 ({bridgedDesignElements.length})
+              </div>
+              {bridgedDesignElements.length > 0 ? (
+                <div className="bridge-chip-list">
+                  {bridgedDesignElements.map((desEl) => {
+                    const desDiags = elemDiagIndex[desEl.id] ?? [];
+                    return (
+                      <button
+                        key={desEl.id}
+                        type="button"
+                        className="trace-chip"
+                        title={
+                          desDiags[0]
+                            ? `跳回正向设计图「${project.diagrams[desDiags[0]]?.name ?? desDiags[0]}」`
+                            : "该正向设计元素尚未投影到画布"
+                        }
+                        onClick={() => {
+                          if (desDiags[0]) {
+                            onJumpToDiagram(desDiags[0], desEl.id);
+                          } else {
+                            onNotify("该正向设计元素尚未投影至画布");
+                          }
+                        }}
+                      >
+                        <span>
+                          {formatInlineBilingualName(
+                            desEl.name,
+                            desEl.logical_name,
+                            namingMode
+                          )}
+                        </span>
+                        <span className="ref-badge">{desEl.kind}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : isShadowCodeEl ? (
+                <div
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 6,
+                    marginTop: 2,
+                  }}
+                >
+                  <span className="status-pill warn">
+                    野生代码（尚未归属正向设计或需求）
+                  </span>
+                  {onPromoteShadow && (
+                    <button
+                      type="button"
+                      className="tx-action-btn primary"
+                      disabled={busy}
+                      onClick={() => void onPromoteShadow([selectedElement.id])}
+                    >
+                      一键纳管进设计
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                  已关联 {selectedElement.requirement_ids.length} 条需求（未绑定正向元素）
+                </div>
+              )}
+            </div>
+          )}
           {isErEntity && (
             <div className="er-panel-section">
               <div className="er-panel-banner">
@@ -2177,6 +2288,129 @@ export function RightInspector({
               }}
             />
           </div>
+
+          {!isRevEl && (hasReversed || realizedIds.length > 0) && (
+            <div className="inspector-contract-card">
+              <div className="er-panel-banner" style={{ marginBottom: 6 }}>
+                <span>代码现状实现桥接 (realized_by_ids)</span>
+                <span className="ref-badge">{realizedIds.length}</span>
+              </div>
+
+              {realizedIds.length === 0 ? (
+                <div
+                  style={{
+                    fontSize: 11,
+                    color: "var(--text-muted)",
+                    marginBottom: 6,
+                  }}
+                >
+                  尚未桥接到代码现状实现元素
+                </div>
+              ) : (
+                <div className="bridge-chip-list" style={{ marginBottom: 6 }}>
+                  {realizedIds.map((rid) => {
+                    const revEl = project.elements[rid];
+                    const revDiags = elemDiagIndex[rid] ?? [];
+                    return (
+                      <div key={rid} className="bridge-chip-item">
+                        <button
+                          type="button"
+                          className="trace-chip"
+                          style={{ flex: 1, justifyContent: "space-between" }}
+                          title={
+                            revDiags[0]
+                              ? `跳转至现状图「${project.diagrams[revDiags[0]]?.name ?? revDiags[0]}」`
+                              : "该逆向元素尚未投影到画布"
+                          }
+                          onClick={() => {
+                            if (revDiags[0]) {
+                              onJumpToDiagram(revDiags[0], rid);
+                            } else {
+                              onNotify("该逆向元素尚未投影至画布");
+                            }
+                          }}
+                        >
+                          <span
+                            style={{
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {revEl
+                              ? formatInlineBilingualName(
+                                  revEl.name,
+                                  revEl.logical_name,
+                                  namingMode
+                                )
+                              : rid}
+                          </span>
+                          <span className="asis-pill">As-Is</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="tab-close"
+                          disabled={busy}
+                          title="解除代码实现桥接"
+                          onClick={() => {
+                            const nextIds = realizedIds.filter(
+                              (id) => id !== rid
+                            );
+                            void onCommitBatch(
+                              `解除 ${selectedElement.name} 的代码实现桥接`,
+                              [
+                                buildElementUpsertWithContracts(
+                                  selectedElement,
+                                  { realized_by_ids: nextIds }
+                                ),
+                              ]
+                            );
+                          }}
+                        >
+                          <Icon name="close" size={11} />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {reversedCoreCandidates.length > 0 && (
+                <select
+                  className="field-select"
+                  value=""
+                  disabled={busy}
+                  onChange={(e) => {
+                    const nextRid = e.target.value;
+                    if (!nextRid) return;
+                    const nextIds = Array.from(
+                      new Set([...realizedIds, nextRid])
+                    );
+                    void onCommitBatch(
+                      `桥接 ${selectedElement.name} 到逆向代码元素`,
+                      [
+                        buildElementUpsertWithContracts(selectedElement, {
+                          realized_by_ids: nextIds,
+                        }),
+                      ]
+                    );
+                  }}
+                >
+                  <option value="">+ 下拉绑定逆向层核心元素...</option>
+                  {reversedCoreCandidates.map((cand) => (
+                    <option key={cand.id} value={cand.id}>
+                      {formatInlineBilingualName(
+                        cand.name,
+                        cand.logical_name,
+                        namingMode
+                      )}{" "}
+                      [{cand.kind}]
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+          )}
 
           {supportsGreyBoxContract && (
             <div className="inspector-contract-card">

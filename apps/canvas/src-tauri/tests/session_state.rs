@@ -12,8 +12,15 @@ use std::path::PathBuf;
 
 use astahrust_app::demo::build_demo_projects;
 use astahrust_app::state::{AppState, NodeMoveUpdate};
-use astahrust_model::{DiagramKind, DiagramLevel, JournalActor, RequirementStatus, TraceabilityConclusion};
-use astahrust_project::{apply_batch, BatchOp, JavaCodeOptions, ScaffoldSelection};
+use astahrust_model::{
+    CodeLandingStatus, DiagramKind, DiagramLevel, JournalActor, ModelLayer, OperationDef,
+    ParameterDef, RequirementCategory, RequirementPriority, RequirementStatus, SemanticKind,
+    TraceabilityConclusion, ValidationSeverity, Visibility,
+};
+use astahrust_project::{
+    apply_batch, is_reversed_element, is_reversed_package, BatchOp, JavaCodeOptions,
+    ScaffoldSelection,
+};
 use tempfile::tempdir;
 
 #[test]
@@ -150,6 +157,8 @@ fn self_write_is_suppressed_and_external_write_is_detected() {
                 requirement_ids: vec![],
                 source_path: None,
                 mapped_table_id: None,
+                origin: None,
+                realized_by_ids: None,
                 agent_added: false,
             }],
         )
@@ -188,6 +197,8 @@ fn self_write_is_suppressed_and_external_write_is_detected() {
             requirement_ids: vec![],
             source_path: None,
             mapped_table_id: None,
+            origin: None,
+            realized_by_ids: None,
             agent_added: true,
         }],
     )
@@ -382,8 +393,52 @@ fn anban_real_project_opens_exports_all_22_diagrams_and_checks_java_sync() {
         .expect("桌面端加载安伴真实工程失败");
     let sid = wb.active_session_id;
 
-    assert!(wb.active.issues.is_empty(), "应零校验问题，实际: {:?}", wb.active.issues);
-    assert_eq!(wb.active.project.diagrams.len(), 31, "应包含 31 张业务分层图");
+    let error_issues: Vec<_> = wb
+        .active
+        .issues
+        .iter()
+        .filter(|i| i.severity == ValidationSeverity::Error)
+        .collect();
+    assert!(error_issues.is_empty(), "应零 Error 校验问题，实际: {:?}", error_issues);
+    let design_issues: Vec<_> = wb
+        .active
+        .issues
+        .iter()
+        .filter(|i| {
+            if i.severity == ValidationSeverity::Info {
+                return false;
+            }
+            if let Some(did) = i.diagram_id.as_deref() {
+                if let Some(diag) = wb.active.project.diagrams.get(did) {
+                    if let Some(pid) = diag.owner_package_id.as_deref() {
+                        if let Some(pkg) = wb.active.project.packages.iter().find(|p| p.id == pid) {
+                            if is_reversed_package(&wb.active.project, pkg) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(eid) = i.element_id.as_deref() {
+                if let Some(el) = wb.active.project.elements.get(eid) {
+                    if is_reversed_element(&wb.active.project, el) {
+                        return false;
+                    }
+                }
+            }
+            true
+        })
+        .collect();
+    assert!(
+        design_issues.is_empty(),
+        "正向设计部分应零 Error/Warning 校验问题，实际: {:?}",
+        design_issues
+    );
+    assert!(
+        wb.active.project.diagrams.len() >= 31,
+        "应至少包含 31 张业务分层图，实际: {}",
+        wb.active.project.diagrams.len()
+    );
     assert_eq!(wb.active.project.requirements.len(), 145, "应包含 145 条细粒度确认态需求");
 
     let kinds: BTreeSet<DiagramKind> = wb
@@ -404,6 +459,11 @@ fn anban_real_project_opens_exports_all_22_diagrams_and_checks_java_sync() {
     assert!((m.ac_verification_rate - 1.0).abs() < 1e-6);
 
     for (did, diag) in &wb.active.project.diagrams {
+        let is_rev_diag = diag
+            .owner_package_id
+            .as_deref()
+            .and_then(|pid| wb.active.project.packages.iter().find(|p| p.id == pid))
+            .is_some_and(|pkg| is_reversed_package(&wb.active.project, pkg));
         let svg = state
             .export_diagram(&sid, did, "svg")
             .unwrap_or_else(|e| panic!("导出 `{}` SVG 失败: {e}", diag.name));
@@ -412,7 +472,7 @@ fn anban_real_project_opens_exports_all_22_diagrams_and_checks_java_sync() {
             .export_diagram(&sid, did, "mermaid")
             .unwrap_or_else(|e| panic!("导出 `{}` Mermaid 失败: {e}", diag.name));
         assert!(!mmd.trim().is_empty(), "{} Mermaid 为空", diag.name);
-        if diag.kind == DiagramKind::Sequence {
+        if !is_rev_diag && diag.kind == DiagramKind::Sequence {
             assert!(
                 mmd.contains("->>") || mmd.contains("-->>") || mmd.contains("-)"),
                 "时序图 `{}` Mermaid 应包含完整消息流，实际:\n{mmd}",
@@ -470,7 +530,11 @@ fn with_demos_and_examples_auto_mounts_anban_first() {
                 .is_some_and(|p| p.contains("anban-smart-care"))
         })
         .expect("应自动挂载 anban-smart-care 实战测试项目");
-    assert_eq!(anban_summary.diagram_count, 31, "安伴实战测试项目应包含 31 张图");
+    assert!(
+        anban_summary.diagram_count >= 31,
+        "安伴实战测试项目应至少包含 31 张图，实际: {}",
+        anban_summary.diagram_count
+    );
     let wb_anban = state
         .switch_session(&anban_summary.session_id)
         .expect("切换至 anban-smart-care 失败");
@@ -483,8 +547,9 @@ fn with_demos_and_examples_auto_mounts_anban_first() {
 }
 
 #[test]
-fn reverse_codebase_to_session_creates_active_l0_session_and_persists() {
+fn reverse_session_codebase_merges_idempotently_and_computes_gap_and_promotion() {
     let dir = tempdir().expect("创建临时目录失败");
+    let proj_path = dir.path().join("dual-space-demo.json");
     let java_dir = dir.path().join("src/main/java/com/demo/order");
     let sql_dir = dir.path().join("src/main/resources/db/migration");
     std::fs::create_dir_all(&java_dir).expect("创建 Java 目录失败");
@@ -515,42 +580,334 @@ fn reverse_codebase_to_session_creates_active_l0_session_and_persists() {
     .expect("写入 OrderController.java 失败");
 
     let state = AppState::with_demos();
-    let save_path = dir.path().join("reversed-demo.json");
+    let wb_init = state
+        .create_project_file(&proj_path.to_string_lossy(), "DualSpaceOrder", "双空间验证工程")
+        .expect("创建初始项目失败");
+    let sid = wb_init.active_session_id.clone();
+    let initial_session_count = wb_init.sessions.len();
+
+    // 预置正向设计空间：2 条需求 + 2 个设计服务（OrderService 已实现但缺方法 cancelOrder；CouponService 未编码）+ 1 张正向类图
+    let design_snap = state
+        .apply_batch(
+            &sid,
+            JournalActor::Human,
+            "预置正向设计模型",
+            vec![
+                BatchOp::UpsertPackage {
+                    ref_id: Some("$pkg_des".to_string()),
+                    id: Some("pkg-design-order".to_string()),
+                    name: "01_domain".to_string(),
+                    logical_name: Some("订单领域正向设计".to_string()),
+                    parent_id: None,
+                    language: Some("java".to_string()),
+                    module_root: None,
+                    layer: Some(ModelLayer::Design),
+                },
+                BatchOp::UpsertRequirement {
+                    ref_id: None,
+                    id: Some("req-fr-01".to_string()),
+                    code: "FR-01".to_string(),
+                    category: RequirementCategory::Functional,
+                    priority: RequirementPriority::P0,
+                    status: RequirementStatus::Confirmed,
+                    title: "订单创建与取消".to_string(),
+                    description: "支持创建并取消订单".to_string(),
+                    probe_dimension: None,
+                    gap_note: None,
+                    source_clause_ids: vec![],
+                    acceptance_criteria: vec![],
+                    ooad: Default::default(),
+                    stakeholder: None,
+                },
+                BatchOp::UpsertRequirement {
+                    ref_id: None,
+                    id: Some("req-fr-02".to_string()),
+                    code: "FR-02".to_string(),
+                    category: RequirementCategory::Functional,
+                    priority: RequirementPriority::P1,
+                    status: RequirementStatus::Confirmed,
+                    title: "优惠券核销".to_string(),
+                    description: "核销下单优惠券".to_string(),
+                    probe_dimension: None,
+                    gap_note: None,
+                    source_clause_ids: vec![],
+                    acceptance_criteria: vec![],
+                    ooad: Default::default(),
+                    stakeholder: None,
+                },
+                BatchOp::UpsertElement {
+                    ref_id: None,
+                    id: Some("el-design-order-svc".to_string()),
+                    kind: SemanticKind::Service,
+                    name: "OrderService".to_string(),
+                    logical_name: Some("订单服务".to_string()),
+                    package_id: Some("pkg-design-order".to_string()),
+                    code: None,
+                    stereotypes: vec!["service".to_string()],
+                    description: "正向设计的订单服务契约".to_string(),
+                    attributes: vec![],
+                    operations: vec![
+                        OperationDef {
+                            visibility: Visibility::Public,
+                            name: "createOrder".to_string(),
+                            logical_name: Some("创建订单".to_string()),
+                            params: vec![ParameterDef {
+                                name: "orderNo".to_string(),
+                                data_type: "String".to_string(),
+                            }],
+                            return_type: "OrderEntity".to_string(),
+                            endpoint: None,
+                            preconditions: vec![],
+                            postconditions: vec![],
+                            requirement_ids: vec!["req-fr-01".to_string()],
+                        },
+                        OperationDef {
+                            visibility: Visibility::Public,
+                            name: "cancelOrder".to_string(),
+                            logical_name: Some("取消订单".to_string()),
+                            params: vec![],
+                            return_type: "void".to_string(),
+                            endpoint: None,
+                            preconditions: vec![],
+                            postconditions: vec![],
+                            requirement_ids: vec!["req-fr-01".to_string()],
+                        },
+                    ],
+                    columns: vec![],
+                    enum_literals: vec![],
+                    state_behaviors: None,
+                    requirement_ids: vec!["req-fr-01".to_string()],
+                    source_path: None,
+                    mapped_table_id: None,
+                    origin: Some(ModelLayer::Design),
+                    realized_by_ids: None,
+                    agent_added: false,
+                },
+                BatchOp::UpsertElement {
+                    ref_id: None,
+                    id: Some("el-design-coupon-svc".to_string()),
+                    kind: SemanticKind::Service,
+                    name: "CouponService".to_string(),
+                    logical_name: Some("优惠券服务".to_string()),
+                    package_id: Some("pkg-design-order".to_string()),
+                    code: None,
+                    stereotypes: vec!["service".to_string()],
+                    description: "尚未编码实现的优惠券服务".to_string(),
+                    attributes: vec![],
+                    operations: vec![OperationDef {
+                        visibility: Visibility::Public,
+                        name: "redeemCoupon".to_string(),
+                        logical_name: Some("核销优惠券".to_string()),
+                        params: vec![],
+                        return_type: "void".to_string(),
+                        endpoint: None,
+                        preconditions: vec![],
+                        postconditions: vec![],
+                        requirement_ids: vec!["req-fr-02".to_string()],
+                    }],
+                    columns: vec![],
+                    enum_literals: vec![],
+                    state_behaviors: None,
+                    requirement_ids: vec!["req-fr-02".to_string()],
+                    source_path: None,
+                    mapped_table_id: None,
+                    origin: Some(ModelLayer::Design),
+                    realized_by_ids: None,
+                    agent_added: false,
+                },
+                BatchOp::CreateDiagram {
+                    ref_id: None,
+                    id: Some("diag-design-cls".to_string()),
+                    kind: DiagramKind::Class,
+                    name: "L1_OrderDesign".to_string(),
+                    logical_name: Some("订单正向设计类图".to_string()),
+                    level: DiagramLevel::L1,
+                    owner_package_id: Some("pkg-design-order".to_string()),
+                    owner_element_id: None,
+                    parent_diagram_id: None,
+                    agent_added: false,
+                },
+                BatchOp::AddNodePresentation {
+                    ref_id: None,
+                    id: Some("nd-design-order".to_string()),
+                    diagram_id: "diag-design-cls".to_string(),
+                    element_id: Some("el-design-order-svc".to_string()),
+                    custom_title: None,
+                    custom_guard: None,
+                    custom_else: None,
+                    node_type: "class".to_string(),
+                    x: 100.0,
+                    y: 100.0,
+                    w: Some(220.0),
+                    h: Some(120.0),
+                    pinned: true,
+                    parent_node_id: None,
+                    view: None,
+                },
+            ],
+        )
+        .expect("预置正向设计失败");
+    assert!(!design_snap.gap_report.summary.has_reversed_layer);
+
     let src_root = dir.path().join("src/main/java");
 
-    // 1. 测试带 save_path 的逆向建模会话创建与激活
-    let (snap, report) = state
-        .reverse_codebase_to_session(
-            &src_root,
-            Some(&sql_dir),
-            Some("DemoOrderReverse".to_string()),
-            Some(&save_path),
-        )
-        .expect("reverse_codebase_to_session 失败");
+    // 1. 首次逆向合入当前会话（不新建分裂项目）
+    let (snap1, report1) = state
+        .reverse_session_codebase(&sid, &src_root, Some(&sql_dir), None, true)
+        .expect("reverse_session_codebase 首次合入失败");
 
-    assert!(save_path.exists(), "指定 save_path 后应原子落盘");
-    assert!(!snap.dirty);
-    assert_eq!(snap.project.name, "DemoOrderReverse");
-    assert_eq!(report.scanned_java_files, 3);
-    assert_eq!(report.scanned_sql_files, 1);
-    assert!(report.table_count >= 1);
-    assert!(!report.l0_diagram_ids.is_empty(), "逆向报告应包含 L0 全景图 ID");
+    assert_eq!(snap1.session_id, sid, "应合入当前会话而不创建新会话");
+    assert!(!snap1.dirty, "磁盘项目合入后应自动落盘");
+    assert_eq!(
+        state.list_sessions().unwrap().len(),
+        initial_session_count,
+        "工作台会话数量不应增加"
+    );
     assert!(
-        snap.project.validate_invariants().is_ok(),
-        "逆向生成的项目应通过领域不变量校验: {:?}",
-        snap.project.validate_invariants().err()
+        snap1.project.diagrams.contains_key("diag-design-cls"),
+        "原有正向设计图必须完整保留"
+    );
+    assert!(
+        snap1.project.elements.contains_key("el-design-order-svc")
+            && snap1.project.elements.contains_key("el-design-coupon-svc"),
+        "原有正向设计元素必须完整保留"
+    );
+    assert_eq!(report1.scanned_java_files, 3);
+    assert_eq!(report1.scanned_sql_files, 1);
+    assert!(report1.bridged_design_count >= 1, "应自动桥接 OrderService");
+    assert!(snap1.project.validate_invariants().is_ok());
+
+    // 验证四维差距分析结果
+    assert!(snap1.gap_report.summary.has_reversed_layer);
+    assert_eq!(snap1.gap_report.summary.design_codable_total, 2);
+    assert_eq!(snap1.gap_report.summary.design_realized_count, 1);
+    assert_eq!(snap1.gap_report.summary.design_unimplemented_count, 1);
+    assert!(
+        snap1
+            .gap_report
+            .unimplemented_designs
+            .iter()
+            .any(|g| g.design_element_id == "el-design-coupon-svc"),
+        "CouponService 应被识别为设计未编码缺口"
+    );
+    assert!(
+        snap1.gap_report.contract_drifts.iter().any(|d| {
+            d.design_element_id == "el-design-order-svc"
+                && d.missing_in_code.iter().any(|m| m.contains("cancelOrder"))
+        }),
+        "OrderService 应检出 cancelOrder 契约偏离"
+    );
+    let ctrl_shadow_1 = snap1
+        .gap_report
+        .shadow_code_items
+        .iter()
+        .find(|s| s.name == "OrderController")
+        .expect("OrderController 应被识别为野生代码");
+    assert_eq!(ctrl_shadow_1.name, "OrderController");
+
+    // 验证双空间追溯状态
+    let fr01_row = snap1
+        .traceability
+        .rows
+        .iter()
+        .find(|r| r.code == "FR-01")
+        .unwrap();
+    assert_eq!(fr01_row.code_status, CodeLandingStatus::Landed);
+    let fr02_row = snap1
+        .traceability
+        .rows
+        .iter()
+        .find(|r| r.code == "FR-02")
+        .unwrap();
+    assert_eq!(fr02_row.code_status, CodeLandingStatus::Unimplemented);
+
+    // 2. 幂等重扫：图表数量、元素数量与桥接关系保持稳定
+    let (snap2, _report2) = state
+        .reverse_session_codebase(&sid, &src_root, Some(&sql_dir), None, true)
+        .expect("reverse_session_codebase 二次幂等重扫失败");
+    assert_eq!(snap2.project.diagrams.len(), snap1.project.diagrams.len());
+    assert_eq!(snap2.project.elements.len(), snap1.project.elements.len());
+    let rev1_names: Vec<&str> = snap1.project.elements["el-design-order-svc"]
+        .realized_by_ids
+        .iter()
+        .map(|id| snap1.project.elements[id].name.as_str())
+        .collect();
+    let rev2_names: Vec<&str> = snap2.project.elements["el-design-order-svc"]
+        .realized_by_ids
+        .iter()
+        .map(|id| snap2.project.elements[id].name.as_str())
+        .collect();
+    assert_eq!(rev2_names, rev1_names, "幂等重扫后桥接目标名称与数量应保持一致");
+
+    let ctrl_shadow = snap2
+        .gap_report
+        .shadow_code_items
+        .iter()
+        .find(|s| s.name == "OrderController")
+        .expect("幂等重扫后 OrderController 仍应位于野生代码列表")
+        .clone();
+
+    // 3. 一键纳管野生元素 OrderController 进正向设计，并生成基线需求 REQ-ASIS-001
+    let promoted = state
+        .promote_session_shadow_to_design(
+            &sid,
+            vec![ctrl_shadow.reversed_element_id.clone()],
+            None,
+            true,
+        )
+        .expect("promote_session_shadow_to_design 失败");
+    assert!(
+        !promoted
+            .gap_report
+            .shadow_code_items
+            .iter()
+            .any(|s| s.reversed_element_id == ctrl_shadow.reversed_element_id),
+        "纳管后 OrderController 不应再出现在野生代码列表"
+    );
+    assert!(
+        promoted.project.elements.values().any(|el| {
+            el.origin == Some(ModelLayer::Design)
+                && el.name == "OrderController"
+                && el.realized_by_ids.contains(&ctrl_shadow.reversed_element_id)
+        }),
+        "正向设计层应出现纳管后的 OrderController 且桥接至原逆向元素"
+    );
+    assert!(
+        promoted
+            .project
+            .requirements
+            .values()
+            .any(|r| r.code == "REQ-ASIS-001"),
+        "应自动生成 REQ-ASIS-001 需求基线"
     );
 
-    let wb = state.bootstrap_workbench().expect("bootstrap 失败");
-    assert_eq!(wb.active_session_id, snap.session_id);
-    assert_eq!(wb.sessions.len(), 4);
+    // 4. rollback_journal 整批回滚纳管操作
+    let rolled_back = state
+        .rollback_journal(&sid, None)
+        .expect("rollback_journal 回滚纳管失败");
+    assert!(
+        rolled_back
+            .gap_report
+            .shadow_code_items
+            .iter()
+            .any(|s| s.reversed_element_id == ctrl_shadow.reversed_element_id),
+        "回滚后 OrderController 应恢复为野生代码"
+    );
+    assert!(
+        !rolled_back
+            .project
+            .requirements
+            .values()
+            .any(|r| r.code == "REQ-ASIS-001"),
+        "回滚后 REQ-ASIS-001 应被撤销"
+    );
 
-    // 2. 测试不传 save_path 的内存会话挂载
+    // 5. 内存演示会话合入逆向层时置 dirty = true
     let (mem_snap, mem_report) = state
-        .reverse_codebase_to_session(&src_root, None, None, None)
-        .expect("内存逆向会话创建失败");
+        .reverse_session_codebase("order-center", &src_root, None, None, true)
+        .expect("内存演示会话合入逆向层失败");
     assert!(mem_snap.dirty);
     assert!(mem_snap.file_path.is_none());
     assert_eq!(mem_report.scanned_java_files, 3);
-    assert_ne!(mem_snap.session_id, snap.session_id);
+    assert!(mem_snap.gap_report.summary.has_reversed_layer);
 }

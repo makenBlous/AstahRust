@@ -167,6 +167,8 @@ fn apply_batch_ref_transaction_is_atomic_and_supports_rollback() {
             requirement_ids: vec![],
             source_path: None,
             mapped_table_id: None,
+            origin: None,
+            realized_by_ids: None,
             agent_added: true,
         },
         BatchOp::CreateDiagram {
@@ -195,6 +197,7 @@ fn apply_batch_ref_transaction_is_atomic_and_supports_rollback() {
             parent_id: None,
             language: None,
             module_root: None,
+            layer: None,
         },
         BatchOp::UpsertElement {
             ref_id: Some("$svc".into()),
@@ -214,6 +217,8 @@ fn apply_batch_ref_transaction_is_atomic_and_supports_rollback() {
             requirement_ids: vec![],
             source_path: None,
             mapped_table_id: None,
+            origin: None,
+            realized_by_ids: None,
             agent_added: true,
         },
         BatchOp::UpsertElement {
@@ -234,6 +239,8 @@ fn apply_batch_ref_transaction_is_atomic_and_supports_rollback() {
             requirement_ids: vec![],
             source_path: None,
             mapped_table_id: None,
+            origin: None,
+            realized_by_ids: None,
             agent_added: true,
         },
         BatchOp::CreateDiagram {
@@ -399,6 +406,8 @@ fn traceability_rules_provision_ooad_and_three_stage_scaffold() {
                 requirement_ids: vec!["$fr1".into()],
                 source_path: None,
                 mapped_table_id: None,
+                origin: None,
+                realized_by_ids: None,
                 agent_added: true,
             },
             BatchOp::UpsertElement {
@@ -419,6 +428,8 @@ fn traceability_rules_provision_ooad_and_three_stage_scaffold() {
                 requirement_ids: vec![],
                 source_path: None,
                 mapped_table_id: None,
+                origin: None,
+                realized_by_ids: None,
                 agent_added: true,
             },
             BatchOp::UpsertElement {
@@ -439,6 +450,8 @@ fn traceability_rules_provision_ooad_and_three_stage_scaffold() {
                 requirement_ids: vec![],
                 source_path: None,
                 mapped_table_id: None,
+                origin: None,
+                realized_by_ids: None,
                 agent_added: true,
             },
             BatchOp::UpsertElement {
@@ -459,6 +472,8 @@ fn traceability_rules_provision_ooad_and_three_stage_scaffold() {
                 requirement_ids: vec!["$fr1".into()],
                 source_path: None,
                 mapped_table_id: None,
+                origin: None,
+                realized_by_ids: None,
                 agent_added: true,
             },
             BatchOp::UpsertElement {
@@ -488,6 +503,8 @@ fn traceability_rules_provision_ooad_and_three_stage_scaffold() {
                 requirement_ids: vec!["$fr1".into()],
                 source_path: None,
                 mapped_table_id: None,
+                origin: None,
+                realized_by_ids: None,
                 agent_added: true,
             },
         ],
@@ -624,6 +641,8 @@ fn edge_handles_persistence_reconnect_null_clear_and_relation_sync() {
             requirement_ids: vec![],
             source_path: None,
             mapped_table_id: None,
+            origin: None,
+            realized_by_ids: None,
             agent_added: true,
         },
         BatchOp::UpsertElement {
@@ -644,6 +663,8 @@ fn edge_handles_persistence_reconnect_null_clear_and_relation_sync() {
             requirement_ids: vec![],
             source_path: None,
             mapped_table_id: None,
+            origin: None,
+            realized_by_ids: None,
             agent_added: true,
         },
         BatchOp::UpsertElement {
@@ -664,6 +685,8 @@ fn edge_handles_persistence_reconnect_null_clear_and_relation_sync() {
             requirement_ids: vec![],
             source_path: None,
             mapped_table_id: None,
+            origin: None,
+            realized_by_ids: None,
             agent_added: true,
         },
         BatchOp::UpsertRelation {
@@ -886,6 +909,8 @@ fn conceptual_er_traceability_and_scaffold_sequence_bounds() {
                 requirement_ids: vec!["$r1".into()],
                 source_path: None,
                 mapped_table_id: None,
+                origin: None,
+                realized_by_ids: None,
                 agent_added: true,
             },
             BatchOp::UpsertElement {
@@ -906,6 +931,8 @@ fn conceptual_er_traceability_and_scaffold_sequence_bounds() {
                 requirement_ids: vec!["$r1".into()],
                 source_path: None,
                 mapped_table_id: None,
+                origin: None,
+                realized_by_ids: None,
                 agent_added: true,
             },
             BatchOp::UpsertElement {
@@ -926,6 +953,8 @@ fn conceptual_er_traceability_and_scaffold_sequence_bounds() {
                 requirement_ids: vec!["$r1".into()],
                 source_path: None,
                 mapped_table_id: None,
+                origin: None,
+                realized_by_ids: None,
                 agent_added: true,
             },
             BatchOp::UpsertElement {
@@ -946,6 +975,8 @@ fn conceptual_er_traceability_and_scaffold_sequence_bounds() {
                 requirement_ids: vec!["$r1".into()],
                 source_path: None,
                 mapped_table_id: None,
+                origin: None,
+                realized_by_ids: None,
                 agent_added: true,
             },
             BatchOp::CreateDiagram {
@@ -1093,6 +1124,7 @@ fn batch_contract_fields_ref_resolution_and_cascade_cleanup() {
                 parent_id: None,
                 language: Some("rust".into()),
                 module_root: Some("crates/order".into()),
+                layer: None,
             },
             BatchOp::UpsertRequirement {
                 ref_id: Some("$req1".into()),
@@ -1144,6 +1176,8 @@ fn batch_contract_fields_ref_resolution_and_cascade_cleanup() {
                 requirement_ids: vec![],
                 source_path: None,
                 mapped_table_id: None,
+                origin: None,
+                realized_by_ids: None,
                 agent_added: true,
             },
             BatchOp::UpsertElement {
@@ -1174,6 +1208,8 @@ fn batch_contract_fields_ref_resolution_and_cascade_cleanup() {
                 requirement_ids: vec![],
                 source_path: Some("crates/order/src/order.rs".into()),
                 mapped_table_id: Some("$tbl".into()),
+                origin: None,
+                realized_by_ids: None,
                 agent_added: true,
             },
         ],
@@ -1217,6 +1253,7 @@ fn batch_contract_fields_ref_resolution_and_cascade_cleanup() {
             parent_id: None,
             language: None,
             module_root: None,
+            layer: None,
         }],
     )
     .unwrap();
@@ -1317,6 +1354,8 @@ fn traceability_counts_operation_level_requirement_ids() {
                 requirement_ids: vec![], // 仅通过 op.requirement_ids 关联
                 source_path: None,
                 mapped_table_id: None,
+                origin: None,
+                realized_by_ids: None,
                 agent_added: true,
             },
             BatchOp::UpsertElement {
@@ -1347,6 +1386,8 @@ fn traceability_counts_operation_level_requirement_ids() {
                 requirement_ids: vec![], // 仅通过 op.requirement_ids 关联
                 source_path: None,
                 mapped_table_id: None,
+                origin: None,
+                realized_by_ids: None,
                 agent_added: true,
             },
             BatchOp::CreateDiagram {
@@ -1391,4 +1432,155 @@ fn traceability_counts_operation_level_requirement_ids() {
     assert_eq!(row.model_db_elements[0].name, "OrderAppService");
     assert!(row.missing_ooad_members.is_empty());
     assert_eq!(row.conclusion, TraceabilityConclusion::FullLoop);
+}
+
+#[test]
+fn batch_dual_space_layer_origin_realized_by_preservation_and_delete_cascade() {
+    let mut doc = ProjectDocument::new("proj-dual-batch", "DualBatch", "");
+
+    let res = apply_batch_in_memory(
+        &mut doc,
+        JournalActor::Agent,
+        "create design and reversed elements with $ref realized_by_ids",
+        vec![
+            BatchOp::UpsertPackage {
+                ref_id: Some("$pkg_des".into()),
+                id: None,
+                name: "03_domain".into(),
+                logical_name: Some("设计域".into()),
+                parent_id: None,
+                language: None,
+                module_root: None,
+                layer: Some(astahrust_model::ModelLayer::Design),
+            },
+            BatchOp::UpsertPackage {
+                ref_id: Some("$pkg_rev".into()),
+                id: None,
+                name: "90_code_reality".into(),
+                logical_name: Some("代码现状".into()),
+                parent_id: None,
+                language: Some("java".into()),
+                module_root: None,
+                layer: Some(astahrust_model::ModelLayer::Reversed),
+            },
+            BatchOp::UpsertElement {
+                ref_id: Some("$el_rev".into()),
+                id: None,
+                kind: SemanticKind::Service,
+                name: "RealOrderService".into(),
+                logical_name: None,
+                package_id: Some("$pkg_rev".into()),
+                code: None,
+                stereotypes: vec![],
+                description: String::new(),
+                attributes: vec![],
+                operations: vec![],
+                columns: vec![],
+                enum_literals: vec![],
+                state_behaviors: None,
+                requirement_ids: vec![],
+                source_path: Some("src/main/java/RealOrderService.java".into()),
+                mapped_table_id: None,
+                origin: Some(astahrust_model::ModelLayer::Reversed),
+                realized_by_ids: None,
+                agent_added: false,
+            },
+            BatchOp::UpsertElement {
+                ref_id: Some("$el_des".into()),
+                id: None,
+                kind: SemanticKind::Service,
+                name: "OrderService".into(),
+                logical_name: Some("订单服务".into()),
+                package_id: Some("$pkg_des".into()),
+                code: None,
+                stereotypes: vec![],
+                description: String::new(),
+                attributes: vec![],
+                operations: vec![],
+                columns: vec![],
+                enum_literals: vec![],
+                state_behaviors: None,
+                requirement_ids: vec![],
+                source_path: None,
+                mapped_table_id: None,
+                origin: Some(astahrust_model::ModelLayer::Design),
+                realized_by_ids: Some(vec!["$el_rev".into()]),
+                agent_added: true,
+            },
+        ],
+    )
+    .unwrap();
+
+    let pkg_des_id = res.created_ids["$pkg_des"].clone();
+    let el_des_id = res.created_ids["$el_des"].clone();
+    let el_rev_id = res.created_ids["$el_rev"].clone();
+
+    assert_eq!(doc.packages[0].layer, Some(astahrust_model::ModelLayer::Design));
+    assert_eq!(doc.packages[1].layer, Some(astahrust_model::ModelLayer::Reversed));
+    assert_eq!(
+        doc.elements[&el_des_id].realized_by_ids,
+        vec![el_rev_id.clone()]
+    );
+
+    // 再次更新不传 layer / origin / realized_by_ids (None) 时保留原值
+    apply_batch_in_memory(
+        &mut doc,
+        JournalActor::Human,
+        "update without layer/origin/realized_by_ids preserves them",
+        vec![
+            BatchOp::UpsertPackage {
+                ref_id: None,
+                id: Some(pkg_des_id.clone()),
+                name: "03_domain_v2".into(),
+                logical_name: None,
+                parent_id: None,
+                language: None,
+                module_root: None,
+                layer: None,
+            },
+            BatchOp::UpsertElement {
+                ref_id: None,
+                id: Some(el_des_id.clone()),
+                kind: SemanticKind::Service,
+                name: "OrderServiceV2".into(),
+                logical_name: None,
+                package_id: Some(pkg_des_id),
+                code: None,
+                stereotypes: vec![],
+                description: String::new(),
+                attributes: vec![],
+                operations: vec![],
+                columns: vec![],
+                enum_literals: vec![],
+                state_behaviors: None,
+                requirement_ids: vec![],
+                source_path: None,
+                mapped_table_id: None,
+                origin: None,
+                realized_by_ids: None,
+                agent_added: true,
+            },
+        ],
+    )
+    .unwrap();
+    assert_eq!(doc.packages[0].layer, Some(astahrust_model::ModelLayer::Design));
+    assert_eq!(
+        doc.elements[&el_des_id].origin,
+        Some(astahrust_model::ModelLayer::Design)
+    );
+    assert_eq!(
+        doc.elements[&el_des_id].realized_by_ids,
+        vec![el_rev_id.clone()]
+    );
+
+    // DeleteElement 级联清理其他元素的 realized_by_ids
+    apply_batch_in_memory(
+        &mut doc,
+        JournalActor::Human,
+        "delete reversed element cascades realized_by_ids",
+        vec![BatchOp::DeleteElement { id: el_rev_id }],
+    )
+    .unwrap();
+    assert!(doc.elements[&el_des_id].realized_by_ids.is_empty());
+    doc.validate_invariants().unwrap();
 }

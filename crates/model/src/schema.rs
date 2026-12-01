@@ -95,6 +95,16 @@ impl ProjectDocument {
     }
 }
 
+/// 模型空间分层标识（正向设计层 `Design` / 逆向现状层 `Reversed`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelLayer {
+    /// 正向架构设计空间。
+    Design,
+    /// 代码现状逆向空间（As-Is）。
+    Reversed,
+}
+
 /// 多级包命名空间节点。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackageNode {
@@ -111,6 +121,9 @@ pub struct PackageNode {
     /// 对应源码模块根目录相对路径。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub module_root: Option<String>,
+    /// 模型空间分层标识（未指定时默认归属正向设计空间）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<ModelLayer>,
 }
 
 // ============================================================================
@@ -495,6 +508,12 @@ pub struct SemanticElement {
     /// 关联的持久化表/ER 实体元素 ID（指向 `SemanticElement.id`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mapped_table_id: Option<String>,
+    /// 元素起源分层（正向设计 `Design` / 逆向现状 `Reversed`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<ModelLayer>,
+    /// 正向设计元素映射到的逆向代码元素 ID 列表（`Design -> Reversed` 落地桥接）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub realized_by_ids: Vec<String>,
     #[serde(default)]
     pub tags: BTreeMap<String, String>,
     #[serde(default)]
@@ -525,6 +544,8 @@ impl SemanticElement {
             requirement_ids: Vec::new(),
             source_path: None,
             mapped_table_id: None,
+            origin: None,
+            realized_by_ids: Vec::new(),
             tags: BTreeMap::new(),
             agent_added: false,
         }
@@ -989,6 +1010,21 @@ pub enum TraceabilityConclusion {
     Uncovered,
 }
 
+/// 需求对应的代码落地状态（只读诊断，不落盘）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CodeLandingStatus {
+    /// 项目尚未引入逆向代码层。
+    #[default]
+    NotReversed,
+    /// 已完整落地到逆向代码元素。
+    Landed,
+    /// 部分落地（仅部分设计元素已实现或存在缺口）。
+    Partial,
+    /// 尚未在逆向代码中落地。
+    Unimplemented,
+}
+
 /// 四级覆盖率漏斗指标（只读诊断，不落盘）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CoverageMetrics {
@@ -1014,6 +1050,15 @@ pub struct CoverageMetrics {
     pub verified_acceptance_criteria: usize,
     /// 四级漏斗 L4: 验收标准印证率。
     pub ac_verification_rate: f64,
+    /// 已完整落地到逆向代码的需求数。
+    #[serde(default)]
+    pub code_landed_requirements: usize,
+    /// 部分落地到逆向代码的需求数。
+    #[serde(default)]
+    pub code_partial_requirements: usize,
+    /// 需求代码落地率。
+    #[serde(default)]
+    pub code_landing_rate: f64,
 }
 
 /// 追溯矩阵中关联的设计元素引用。
@@ -1052,6 +1097,12 @@ pub struct TraceabilityRow {
     /// 列 3「领域模型与数据表」：L1 领域结构 + L1/L2 状态与物理表。
     #[serde(default)]
     pub model_db_elements: Vec<TraceElementRef>,
+    /// 列 4「代码现实落地」：直接或通过 `realized_by_ids` 桥接关联的逆向代码元素。
+    #[serde(default)]
+    pub code_elements: Vec<TraceElementRef>,
+    /// 需求级代码落地状态。
+    #[serde(default)]
+    pub code_status: CodeLandingStatus,
     /// OOAD 成员级落地缺口统计（供一键 `[+ 补建]`）。
     #[serde(default)]
     pub missing_ooad_members: Vec<MissingOoadMember>,
@@ -1066,4 +1117,110 @@ pub struct TraceabilityReport {
     pub metrics: CoverageMetrics,
     #[serde(default)]
     pub rows: Vec<TraceabilityRow>,
+}
+
+// ============================================================================
+// 5.5 双空间架构差距分析只读诊断模型（Design vs Reversed）
+// ============================================================================
+
+/// 正逆向双空间架构差距总览指标。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GapSummaryMetrics {
+    pub has_reversed_layer: bool,
+    pub design_codable_total: usize,
+    pub design_realized_count: usize,
+    pub design_unimplemented_count: usize,
+    pub design_drift_count: usize,
+    pub design_realization_rate: f64,
+    pub reversed_core_total: usize,
+    pub reversed_mapped_count: usize,
+    pub reversed_shadow_count: usize,
+    pub shadow_subdomain_count: usize,
+    pub requirement_code_landed_count: usize,
+    pub requirement_code_landing_rate: f64,
+}
+
+/// 正向设计未编码落地缺口项。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnimplementedDesignGap {
+    pub design_element_id: String,
+    pub name: String,
+    pub logical_name: Option<String>,
+    pub kind: SemanticKind,
+    pub package_name: String,
+    #[serde(default)]
+    pub requirement_ids: Vec<String>,
+    #[serde(default)]
+    pub requirement_codes: Vec<String>,
+    pub expected_operation_count: usize,
+    pub expected_column_count: usize,
+    #[serde(default)]
+    pub diagram_ids: Vec<String>,
+}
+
+/// 代码侧野生（未映射到正向设计与需求）元素条目。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShadowCodeItem {
+    pub reversed_element_id: String,
+    pub name: String,
+    pub logical_name: Option<String>,
+    pub kind: SemanticKind,
+    pub subdomain: String,
+    pub subdomain_logical_name: String,
+    pub source_path: Option<String>,
+    #[serde(default)]
+    pub endpoints: Vec<String>,
+    pub operation_count: usize,
+    pub column_count: usize,
+    #[serde(default)]
+    pub diagram_ids: Vec<String>,
+}
+
+/// 野生代码按业务子域聚合摘要。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShadowSubdomainSummary {
+    pub subdomain: String,
+    pub logical_name: String,
+    pub package_id: Option<String>,
+    pub total_core_count: usize,
+    pub shadow_count: usize,
+    #[serde(default)]
+    pub sample_elements: Vec<String>,
+}
+
+/// 已映射设计元素与代码实现之间的契约偏离记录。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MappedContractDrift {
+    pub design_element_id: String,
+    pub design_name: String,
+    pub design_logical_name: Option<String>,
+    pub design_kind: SemanticKind,
+    #[serde(default)]
+    pub design_diagram_ids: Vec<String>,
+    #[serde(default)]
+    pub reversed_element_ids: Vec<String>,
+    #[serde(default)]
+    pub reversed_names: Vec<String>,
+    #[serde(default)]
+    pub reversed_diagram_ids: Vec<String>,
+    #[serde(default)]
+    pub missing_in_code: Vec<String>,
+    #[serde(default)]
+    pub extra_in_code: Vec<String>,
+    #[serde(default)]
+    pub mismatch_notes: Vec<String>,
+}
+
+/// 双空间架构差距全量只读分析报告。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArchitectureGapReport {
+    pub summary: GapSummaryMetrics,
+    #[serde(default)]
+    pub unimplemented_designs: Vec<UnimplementedDesignGap>,
+    #[serde(default)]
+    pub shadow_subdomains: Vec<ShadowSubdomainSummary>,
+    #[serde(default)]
+    pub shadow_code_items: Vec<ShadowCodeItem>,
+    #[serde(default)]
+    pub contract_drifts: Vec<MappedContractDrift>,
 }

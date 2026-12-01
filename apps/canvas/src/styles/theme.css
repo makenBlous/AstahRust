@@ -3087,3 +3087,217 @@ button.matrix-metric-card:hover { border-color: var(--border-strong); background
   color: var(--text-secondary);
   line-height: 1.4;
 }
+
+/* ============================================================================
+   双空间治理（Design vs Reversed / As-Is）与差距分析样式
+   ============================================================================ */
+.workbench-gov-live-pill {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--bg-panel-alt);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+.asis-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  height: 16px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  background: var(--tint-violet-bg);
+  color: var(--accent-text);
+  border: 1px solid var(--tint-violet-border);
+  flex-shrink: 0;
+}
+.code-gov-tab-badge {
+  margin-left: 6px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+.code-gov-gap-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+.code-gov-kpi-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  text-align: left;
+  gap: 3px;
+  padding: 9px 11px;
+  border-radius: 7px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-panel);
+  color: var(--text-primary);
+}
+.code-gov-kpi-card.accent {
+  background: var(--accent-soft);
+  border-color: rgba(37, 99, 235, 0.25);
+}
+.code-gov-kpi-card.clickable {
+  cursor: pointer;
+}
+.code-gov-kpi-card.clickable:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+}
+.code-gov-kpi-card.clickable.active {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+.code-gov-kpi-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.code-gov-kpi-value {
+  font-family: var(--font-mono);
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--text-primary);
+  line-height: 1.2;
+}
+.code-gov-kpi-value.warn {
+  color: var(--status-warn);
+}
+.code-gov-kpi-value.danger {
+  color: var(--status-danger);
+}
+.code-gov-kpi-sub {
+  font-size: 10px;
+  color: var(--text-muted);
+}
+.code-gov-subtabs-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.code-gov-subtabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.code-gov-subtab {
+  height: 25px;
+  padding: 0 10px;
+  border-radius: 5px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.code-gov-subtab:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+.code-gov-subtab.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+.code-gov-gap-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  max-height: 300px;
+  overflow-y: auto;
+}
+.code-gov-gap-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-panel-alt);
+}
+.code-gov-gap-card-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+.code-gov-gap-card-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.code-gov-gap-name {
+  font-size: 11.5px;
+  color: var(--text-primary);
+}
+.code-gov-gap-meta-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 10.5px;
+  color: var(--text-secondary);
+}
+.code-gov-req-chips {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.code-gov-gap-card-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+.code-gov-subdomain-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.code-gov-subdomain-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-panel-alt);
+}
+.code-gov-subdomain-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.bridge-chip-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.bridge-chip-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.matrix-code-landing-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+}

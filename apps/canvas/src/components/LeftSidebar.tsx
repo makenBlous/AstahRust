@@ -27,6 +27,9 @@ import {
   getChildDiagramsOfElement,
   getDiagramKindMeta,
   getToolboxGroups,
+  hasReversedLayer,
+  isReversedDiagram,
+  isReversedPackage,
   resolveDisplayName,
   type ToolboxItem,
 } from "../store/workbenchHelpers";
@@ -248,9 +251,31 @@ export function LeftSidebar({
   const [inlineConfirm, setInlineConfirm] = useState<InlineConfirmState | null>(null);
   const [pendingCommit, setPendingCommit] = useState(false);
 
-  const togglePkg = (key: string) => {
-    setCollapsedPkgs((prev) => ({ ...prev, [key]: !prev[key] }));
+  const togglePkg = (key: string, defaultCollapsed = false) => {
+    setCollapsedPkgs((prev) => ({
+      ...prev,
+      [key]: !(prev[key] ?? defaultCollapsed),
+    }));
   };
+
+  // 切换项目时将逆向空间包与需求分类默认保持折叠，保持首屏目录清爽
+  useEffect(() => {
+    setCollapsedPkgs((prev) => {
+      const next: Record<string, boolean> = {
+        ...prev,
+        __pkg_req_fr__: true,
+        __pkg_req_br__: true,
+        __pkg_req_nfr__: true,
+        __hier_asis__: true,
+      };
+      for (const pkg of project.packages) {
+        if (pkg.layer === "reversed" || pkg.name === "90_code_reality") {
+          next[pkg.id] = true;
+        }
+      }
+      return next;
+    });
+  }, [project.id]);
 
   // 点击外部或按 Escape 自动关闭右键菜单与轻量弹层
   useEffect(() => {
@@ -725,7 +750,9 @@ export function LeftSidebar({
       (pk) => (pk.parent_id ?? null) === parentId
     );
     return pkgs.map((pkg) => {
-      const collapsed = !!collapsedPkgs[pkg.id];
+      const isRevPkg =
+        pkg.layer === "reversed" || isReversedPackage(project, pkg);
+      const collapsed = collapsedPkgs[pkg.id] ?? isRevPkg;
       const pkgDiagrams = allDiagrams.filter(
         (d) => d.owner_package_id === pkg.id
       );
@@ -754,7 +781,7 @@ export function LeftSidebar({
           <div
             className="pkg-row"
             onClick={() => {
-              togglePkg(pkg.id);
+              togglePkg(pkg.id, isRevPkg);
               onSelectPackage?.(pkg.id);
             }}
             onContextMenu={(ev) =>
@@ -767,6 +794,11 @@ export function LeftSidebar({
             <span className="tree-item-name" style={{ flex: 1 }}>
               {pkgDisplay}
             </span>
+            {pkg.layer === "reversed" && (
+              <span className="asis-pill" title="代码现状逆向空间 (As-Is)">
+                As-Is
+              </span>
+            )}
             {(pkgDiagrams.length > 0 || elems.length > 0) && (
               <span className="ref-badge">
                 {pkgDiagrams.length}图
@@ -888,13 +920,17 @@ export function LeftSidebar({
     });
   };
 
-  // 递归渲染 L0 -> L1 -> L2 图层级树
+  // 递归渲染 L0 -> L1 -> L2 图层级树（支持按 To-Be / As-Is 分组作用域）
   const renderDiagramHierarchy = (
     parentDiagId: string | null,
-    depth: number
+    depth: number,
+    scopedDiagrams: DiagramDocument[] = allDiagrams
   ): ReactNode => {
-    const children = allDiagrams.filter(
-      (d) => (d.parent_diagram_id ?? null) === parentDiagId
+    const scopedIdSet = new Set(scopedDiagrams.map((d) => d.id));
+    const children = scopedDiagrams.filter((d) =>
+      parentDiagId === null
+        ? !d.parent_diagram_id || !scopedIdSet.has(d.parent_diagram_id)
+        : d.parent_diagram_id === parentDiagId
     );
     return children.map((d) => {
       const meta = getDiagramKindMeta(d.kind);
@@ -934,7 +970,7 @@ export function LeftSidebar({
               {meta.short}
             </span>
           </div>
-          {renderDiagramHierarchy(d.id, depth + 1)}
+          {renderDiagramHierarchy(d.id, depth + 1, scopedDiagrams)}
         </div>
       );
     });
@@ -1776,28 +1812,99 @@ export function LeftSidebar({
               </>
             )}
 
-            {navTab === "hierarchy" && (
-              <>
-                <div className="tree-group-label">
-                  <span>L0 ➔ L1 ➔ L2 图层级树</span>
-                  <span>{allDiagrams.length} 图</span>
-                </div>
-                {allDiagrams.length === 0 ? (
-                  <div
-                    style={{
-                      padding: "12px 6px",
-                      fontSize: 11,
-                      color: "var(--text-muted)",
-                      lineHeight: 1.5,
-                    }}
-                  >
-                    当前项目尚无架构图，可在「📄 项目需求」点击「生成建模草图」或右键模型树新建图表。
+            {navTab === "hierarchy" && (() => {
+              const designDiagrams = allDiagrams.filter(
+                (d) => !isReversedDiagram(project, d)
+              );
+              const reversedDiagrams = allDiagrams.filter((d) =>
+                isReversedDiagram(project, d)
+              );
+              const toBeCollapsed = collapsedPkgs.__hier_tobe__ ?? false;
+              const asIsCollapsed = collapsedPkgs.__hier_asis__ ?? true;
+              return (
+                <>
+                  <div className="tree-group-label">
+                    <span>L0 ➔ L1 ➔ L2 图层级树</span>
+                    <span>{allDiagrams.length} 图</span>
                   </div>
-                ) : (
-                  renderDiagramHierarchy(null, 0)
-                )}
-              </>
-            )}
+                  {allDiagrams.length === 0 ? (
+                    <div
+                      style={{
+                        padding: "12px 6px",
+                        fontSize: 11,
+                        color: "var(--text-muted)",
+                        lineHeight: 1.5,
+                      }}
+                    >
+                      当前项目尚无架构图，可在「📄 项目需求」点击「生成建模草图」或右键模型树新建图表。
+                    </div>
+                  ) : (
+                    <>
+                      <div className="pkg-node">
+                        <div
+                          className="pkg-row"
+                          onClick={() => togglePkg("__hier_tobe__", false)}
+                        >
+                          <Icon
+                            name={toBeCollapsed ? "chevronRight" : "chevronDown"}
+                            size={12}
+                          />
+                          <Icon name="folder" size={12} />
+                          <span className="tree-item-name" style={{ flex: 1 }}>
+                            正向设计图表 (To-Be)
+                          </span>
+                          <span className="ref-badge">{designDiagrams.length}</span>
+                        </div>
+                        {!toBeCollapsed && (
+                          <div className="tree-children">
+                            {designDiagrams.length === 0 ? (
+                              <div
+                                style={{
+                                  fontSize: 10.5,
+                                  color: "var(--text-muted)",
+                                  padding: "3px 6px",
+                                }}
+                              >
+                                暂无正向设计图表
+                              </div>
+                            ) : (
+                              renderDiagramHierarchy(null, 0, designDiagrams)
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      {reversedDiagrams.length > 0 && (
+                        <div className="pkg-node" style={{ marginTop: 4 }}>
+                          <div
+                            className="pkg-row"
+                            onClick={() => togglePkg("__hier_asis__", true)}
+                          >
+                            <Icon
+                              name={asIsCollapsed ? "chevronRight" : "chevronDown"}
+                              size={12}
+                            />
+                            <Icon name="folder" size={12} />
+                            <span className="tree-item-name" style={{ flex: 1 }}>
+                              代码现状逆向图 (As-Is)
+                            </span>
+                            <span className="asis-pill">As-Is</span>
+                            <span className="ref-badge">
+                              {reversedDiagrams.length}
+                            </span>
+                          </div>
+                          {!asIsCollapsed && (
+                            <div className="tree-children">
+                              {renderDiagramHierarchy(null, 0, reversedDiagrams)}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </>
+                  )}
+                </>
+              );
+            })()}
 
             {navTab === "trace" && (
               <>
@@ -1866,6 +1973,37 @@ export function LeftSidebar({
                         />
                       </div>
                     </div>
+                    {hasReversedLayer(project) && (
+                      <div>
+                        <div
+                          style={{
+                            display: "flex",
+                            justifyContent: "space-between",
+                          }}
+                        >
+                          <span>代码真实落地率</span>
+                          <strong>
+                            {metrics.code_landed_requirements}/
+                            {metrics.total_requirements} (
+                            {Math.round((metrics.code_landing_rate ?? 0) * 100)}%)
+                          </strong>
+                        </div>
+                        <div className="funnel-bar-track">
+                          <div
+                            className={`funnel-bar-fill ${
+                              (metrics.code_landing_rate ?? 0) >= 0.8
+                                ? "ok"
+                                : "warn"
+                            }`}
+                            style={{
+                              width: `${Math.round(
+                                (metrics.code_landing_rate ?? 0) * 100
+                              )}%`,
+                            }}
+                          />
+                        </div>
+                      </div>
+                    )}
                   </div>
                   <div
                     style={{

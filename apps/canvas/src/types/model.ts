@@ -148,6 +148,14 @@ export interface RequirementSpec {
   stakeholder?: string | null;
 }
 
+export type ModelLayer = "design" | "reversed";
+
+export type CodeLandingStatus =
+  | "not_reversed"
+  | "landed"
+  | "partial"
+  | "unimplemented";
+
 export interface PackageNode {
   id: string;
   name: string;
@@ -155,6 +163,7 @@ export interface PackageNode {
   parent_id?: string | null;
   language?: string | null;
   module_root?: string | null;
+  layer?: ModelLayer | null;
 }
 
 export type Visibility = "public" | "private" | "protected" | "package";
@@ -219,6 +228,8 @@ export interface SemanticElement {
   requirement_ids: string[];
   source_path?: string | null;
   mapped_table_id?: string | null;
+  origin?: ModelLayer | null;
+  realized_by_ids?: string[];
   tags: Record<string, string>;
   agent_added: boolean;
 }
@@ -426,6 +437,9 @@ export interface CoverageMetrics {
   total_acceptance_criteria: number;
   verified_acceptance_criteria: number;
   ac_verification_rate: number;
+  code_landed_requirements: number;
+  code_partial_requirements: number;
+  code_landing_rate: number;
 }
 
 export interface TraceElementRef {
@@ -452,6 +466,8 @@ export interface TraceabilityRow {
   title: string;
   flow_elements: TraceElementRef[];
   model_db_elements: TraceElementRef[];
+  code_elements: TraceElementRef[];
+  code_status: CodeLandingStatus;
   missing_ooad_members: MissingOoadMember[];
   ac_total: number;
   ac_verified: number;
@@ -461,6 +477,79 @@ export interface TraceabilityRow {
 export interface TraceabilityReport {
   metrics: CoverageMetrics;
   rows: TraceabilityRow[];
+}
+
+export interface GapSummaryMetrics {
+  has_reversed_layer: boolean;
+  design_codable_total: number;
+  design_realized_count: number;
+  design_unimplemented_count: number;
+  design_drift_count: number;
+  design_realization_rate: number;
+  reversed_core_total: number;
+  reversed_mapped_count: number;
+  reversed_shadow_count: number;
+  shadow_subdomain_count: number;
+  requirement_code_landed_count: number;
+  requirement_code_landing_rate: number;
+}
+
+export interface UnimplementedDesignGap {
+  design_element_id: string;
+  name: string;
+  logical_name?: string | null;
+  kind: SemanticKind;
+  package_name: string;
+  requirement_ids: string[];
+  requirement_codes: string[];
+  expected_operation_count: number;
+  expected_column_count: number;
+  diagram_ids: string[];
+}
+
+export interface ShadowCodeItem {
+  reversed_element_id: string;
+  name: string;
+  logical_name?: string | null;
+  kind: SemanticKind;
+  subdomain: string;
+  subdomain_logical_name: string;
+  source_path?: string | null;
+  endpoints: string[];
+  operation_count: number;
+  column_count: number;
+  diagram_ids: string[];
+}
+
+export interface ShadowSubdomainSummary {
+  subdomain: string;
+  logical_name: string;
+  package_id?: string | null;
+  total_core_count: number;
+  shadow_count: number;
+  sample_elements: string[];
+}
+
+export interface MappedContractDrift {
+  design_element_id: string;
+  design_name: string;
+  design_logical_name?: string | null;
+  design_kind: SemanticKind;
+  design_diagram_ids: string[];
+  reversed_element_ids: string[];
+  reversed_names: string[];
+  reversed_diagram_ids: string[];
+  missing_in_code: string[];
+  extra_in_code: string[];
+  mismatch_notes: string[];
+}
+
+export interface ArchitectureGapReport {
+  summary: GapSummaryMetrics;
+  unimplemented_designs: UnimplementedDesignGap[];
+  shadow_subdomains: ShadowSubdomainSummary[];
+  shadow_code_items: ShadowCodeItem[];
+  contract_drifts: MappedContractDrift[];
 }
 
 export type ParsedMember =
@@ -511,6 +600,7 @@ export type BatchOp =
       parent_id?: string | null;
       language?: string | null;
       module_root?: string | null;
+      layer?: ModelLayer | null;
     }
   | { op: "delete_package"; id: string }
   | {
@@ -597,6 +687,8 @@ export type BatchOp =
       requirement_ids?: string[];
       source_path?: string | null;
       mapped_table_id?: string | null;
+      origin?: ModelLayer | null;
+      realized_by_ids?: string[] | null;
       agent_added?: boolean;
     }
   | { op: "delete_element"; id: string }
@@ -747,6 +839,7 @@ export interface SessionSnapshot {
   dirty: boolean;
   project: ProjectDocument;
   traceability: TraceabilityReport;
+  gap_report: ArchitectureGapReport;
   issues: ValidationIssue[];
   external_update: boolean;
 }
@@ -842,6 +935,7 @@ export interface ReverseCodeReport {
   l1_diagram_ids: string[];
   l2_diagram_ids: string[];
   pending_enrichment_count: number;
+  bridged_design_count: number;
   architecture_smells: ArchitectureSmell[];
 }
 

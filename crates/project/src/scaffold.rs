@@ -156,6 +156,7 @@ pub fn apply_three_stage_scaffold(
             parent_id: None,
             language: None,
             module_root: None,
+            layer: None,
         });
         ref_id
     };
@@ -212,6 +213,8 @@ pub fn apply_three_stage_scaffold(
                 requirement_ids: target_reqs.iter().map(|r| r.id.clone()).collect(),
                 source_path: None,
                 mapped_table_id: None,
+                origin: None,
+                realized_by_ids: None,
                 agent_added: true,
             });
             actor_id_ref
@@ -259,6 +262,8 @@ pub fn apply_three_stage_scaffold(
                 requirement_ids: Vec::new(),
                 source_path: None,
                 mapped_table_id: None,
+                origin: None,
+                realized_by_ids: None,
                 agent_added: true,
             });
             let uc_node_ref = "$node_l0_uc_core".to_string();
@@ -338,6 +343,8 @@ pub fn apply_three_stage_scaffold(
                         requirement_ids: vec![req.id.clone()],
                         source_path: None,
                         mapped_table_id: None,
+                        origin: None,
+                        realized_by_ids: None,
                         agent_added: true,
                     });
                     r
@@ -460,6 +467,8 @@ pub fn apply_three_stage_scaffold(
                             requirement_ids: vec![req.id.clone()],
                             source_path: None,
                             mapped_table_id: None,
+                            origin: None,
+                            realized_by_ids: None,
                             agent_added: true,
                         });
                     }
@@ -553,6 +562,8 @@ pub fn apply_three_stage_scaffold(
                         requirement_ids: vec![req.id.clone()],
                         source_path: None,
                         mapped_table_id: None,
+                        origin: None,
+                        realized_by_ids: None,
                         agent_added: true,
                     });
                     ops.push(BatchOp::UpsertElement {
@@ -573,6 +584,8 @@ pub fn apply_three_stage_scaffold(
                         requirement_ids: vec![req.id.clone()],
                         source_path: None,
                         mapped_table_id: None,
+                        origin: None,
+                        realized_by_ids: None,
                         agent_added: true,
                     });
                     let alt_ref = format!("$el_seq_alt_{idx}");
@@ -594,6 +607,8 @@ pub fn apply_three_stage_scaffold(
                         requirement_ids: vec![req.id.clone()],
                         source_path: None,
                         mapped_table_id: None,
+                        origin: None,
+                        realized_by_ids: None,
                         agent_added: true,
                     });
 
@@ -707,6 +722,8 @@ pub fn apply_three_stage_scaffold(
                 requirement_ids: Vec::new(),
                 source_path: None,
                 mapped_table_id: None,
+                origin: None,
+                realized_by_ids: None,
                 agent_added: true,
             });
             ops.push(BatchOp::AddNodePresentation {
@@ -786,6 +803,8 @@ pub fn apply_three_stage_scaffold(
                 requirement_ids: Vec::new(),
                 source_path: None,
                 mapped_table_id: None,
+                origin: None,
+                realized_by_ids: None,
                 agent_added: true,
             });
             ops.push(BatchOp::AddNodePresentation {
@@ -824,6 +843,8 @@ pub fn apply_three_stage_scaffold(
                 requirement_ids: Vec::new(),
                 source_path: None,
                 mapped_table_id: None,
+                origin: None,
+                realized_by_ids: None,
                 agent_added: true,
             });
             ops.push(BatchOp::AddNodePresentation {
@@ -880,6 +901,8 @@ pub fn apply_three_stage_scaffold(
                         requirement_ids: vec![req.id.clone()],
                         source_path: None,
                         mapped_table_id: None,
+                        origin: None,
+                        realized_by_ids: None,
                         agent_added: true,
                     });
                     r
@@ -925,6 +948,8 @@ pub fn apply_three_stage_scaffold(
                         requirement_ids: vec![req.id.clone()],
                         source_path: None,
                         mapped_table_id: None,
+                        origin: None,
+                        realized_by_ids: None,
                         agent_added: true,
                     });
                     ops.push(BatchOp::AddNodePresentation {

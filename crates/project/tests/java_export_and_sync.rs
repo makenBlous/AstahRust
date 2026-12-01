@@ -49,6 +49,7 @@ fn build_multi_package_sample_project() -> ProjectDocument {
         parent_id: None,
         language: None,
         module_root: None,
+        layer: None,
     };
     let pkg_order = PackageNode {
         id: "pkg-order".into(),
@@ -57,6 +58,7 @@ fn build_multi_package_sample_project() -> ProjectDocument {
         parent_id: Some("pkg-domain".into()),
         language: None,
         module_root: None,
+        layer: None,
     };
     let pkg_app = PackageNode {
         id: "pkg-app".into(),
@@ -65,6 +67,7 @@ fn build_multi_package_sample_project() -> ProjectDocument {
         parent_id: None,
         language: None,
         module_root: None,
+        layer: None,
     };
     let pkg_port = PackageNode {
         id: "pkg-port".into(),
@@ -73,6 +76,7 @@ fn build_multi_package_sample_project() -> ProjectDocument {
         parent_id: Some("pkg-app".into()),
         language: None,
         module_root: None,
+        layer: None,
     };
     let pkg_wms = PackageNode {
         id: "pkg-wms".into(),
@@ -81,6 +85,7 @@ fn build_multi_package_sample_project() -> ProjectDocument {
         parent_id: None,
         language: None,
         module_root: None,
+        layer: None,
     };
     let pkg_custom_zh = PackageNode {
         id: "pkg-custom-zh".into(),
@@ -89,6 +94,7 @@ fn build_multi_package_sample_project() -> ProjectDocument {
         parent_id: None,
         language: None,
         module_root: None,
+        layer: None,
     };
     doc.packages.extend([
         pkg_domain,

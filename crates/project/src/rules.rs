@@ -13,6 +13,7 @@ use astahrust_model::{
     TraceabilityConclusion, ValidationIssue, ValidationSeverity,
 };
 
+use crate::gap_analysis::is_reversed_element;
 use crate::traceability::compute_traceability;
 
 /// 对 [`ProjectDocument`] 执行全量静态规则校验（需求追溯 + 工程语义 + 几何与反模式门禁）。
@@ -156,6 +157,9 @@ pub fn validate_rules(doc: &ProjectDocument) -> Vec<ValidationIssue> {
         });
     } else {
         for el in doc.elements.values() {
+            if is_reversed_element(doc, el) {
+                continue;
+            }
             if !is_pure_annotation_or_pseudo(el.kind) && el.requirement_ids.is_empty() {
                 issues.push(ValidationIssue {
                     code: "DES-ORPHAN-01".to_string(),
@@ -284,6 +288,9 @@ fn check_dfd_balance(
             let Some(el) = doc.elements.get(eid) else {
                 continue;
             };
+            if is_reversed_element(doc, el) {
+                continue;
+            }
             if matches!(el.kind, SemanticKind::Process | SemanticKind::DataStore) {
                 let ins = in_deg.get(node.id.as_str()).copied().unwrap_or(0);
                 let outs = out_deg.get(node.id.as_str()).copied().unwrap_or(0);
@@ -313,6 +320,9 @@ fn check_dfd_balance(
         *sem_in.entry(rel.target_id.as_str()).or_insert(0) += 1;
     }
     for el in doc.elements.values() {
+        if is_reversed_element(doc, el) {
+            continue;
+        }
         if matches!(el.kind, SemanticKind::Process | SemanticKind::DataStore)
             && !reported_elements.contains(el.id.as_str())
         {
@@ -351,6 +361,9 @@ fn check_uml_interface_and_projection(
         .collect();
 
     for el in doc.elements.values() {
+        if is_reversed_element(doc, el) {
+            continue;
+        }
         let is_folded_noise = el.tags.get("folded_noise").is_some_and(|v| v == "true");
         let is_framework_proxy_iface = el.stereotypes.iter().any(|s| {
             s.eq_ignore_ascii_case("mapper")
@@ -850,6 +863,7 @@ mod tests {
             parent_id: None,
             language: Some("java".into()),
             module_root: Some("src/main/java".into()),
+            layer: None,
         });
         let mut cls = SemanticElement::minimal("c1", SemanticKind::Class, "OrderService");
         cls.source_path = Some("src/main/java/OrderService.java".into());
@@ -904,6 +918,115 @@ mod tests {
         assert!(
             uml_int_02.is_empty(),
             "folded noise and Mapper/Repository interfaces should skip UML-INT-02: {uml_int_02:?}"
+        );
+    }
+
+    #[test]
+    fn dual_space_reversed_elements_skip_orphan_int_dfd_but_keep_geometry_audit() {
+        use astahrust_model::{ModelLayer, RequirementCategory, RequirementPriority, RequirementSpec, RequirementStatus};
+
+        let mut doc = ProjectDocument::new("p-dual-rules", "DualRules", "");
+        doc.packages.push(PackageNode {
+            id: "pkg_des".into(),
+            name: "03_domain".into(),
+            logical_name: None,
+            parent_id: None,
+            language: None,
+            module_root: None,
+            layer: Some(ModelLayer::Design),
+        });
+        doc.packages.push(PackageNode {
+            id: "pkg_rev".into(),
+            name: "90_code_reality".into(),
+            logical_name: None,
+            parent_id: None,
+            language: Some("java".into()),
+            module_root: None,
+            layer: Some(ModelLayer::Reversed),
+        });
+        doc.requirements.insert(
+            "req1".into(),
+            RequirementSpec {
+                id: "req1".into(),
+                code: "FR-01".into(),
+                category: RequirementCategory::Functional,
+                priority: RequirementPriority::P0,
+                status: RequirementStatus::Confirmed,
+                title: "核心需求".into(),
+                description: String::new(),
+                probe_dimension: None,
+                gap_note: None,
+                source_clause_ids: vec![],
+                acceptance_criteria: vec![],
+                ooad: Default::default(),
+                stakeholder: None,
+            },
+        );
+
+        let mut des_cls = SemanticElement::minimal("el_des", SemanticKind::Class, "CoreOrder");
+        des_cls.package_id = Some("pkg_des".into());
+        des_cls.origin = Some(ModelLayer::Design);
+        des_cls.requirement_ids.push("req1".into());
+        doc.elements.insert(des_cls.id.clone(), des_cls);
+
+        // 逆向元素：无需求、未实现接口、孤立 Process，都不应触发 DES-ORPHAN-01 / UML-INT-02 / DFD-BAL-01
+        let mut rev_cls =
+            SemanticElement::minimal("el_rev_cls", SemanticKind::Class, "LegacyHelper");
+        rev_cls.package_id = Some("pkg_rev".into());
+        rev_cls.origin = Some(ModelLayer::Reversed);
+        doc.elements.insert(rev_cls.id.clone(), rev_cls);
+
+        let mut rev_iface =
+            SemanticElement::minimal("el_rev_iface", SemanticKind::Interface, "LegacyPort");
+        rev_iface.package_id = Some("pkg_rev".into());
+        rev_iface.origin = Some(ModelLayer::Reversed);
+        doc.elements.insert(rev_iface.id.clone(), rev_iface);
+
+        let mut rev_proc =
+            SemanticElement::minimal("el_rev_proc", SemanticKind::Process, "P1_Legacy");
+        rev_proc.package_id = Some("pkg_rev".into());
+        rev_proc.origin = Some(ModelLayer::Reversed);
+        doc.elements.insert(rev_proc.id.clone(), rev_proc);
+
+        let mut des_diag =
+            DiagramDocument::empty("d_des", DiagramKind::Class, "DesignClass", DiagramLevel::L1);
+        des_diag.nodes.push(NodePresentation::for_element(
+            "n_des", "el_des", "class", 50.0, 50.0,
+        ));
+        doc.diagrams.insert(des_diag.id.clone(), des_diag);
+
+        // 逆向图存在故意重叠节点，应继续触发 LAY-OVERLAP-01 几何门禁
+        let mut rev_diag =
+            DiagramDocument::empty("d_rev", DiagramKind::Class, "RevClass", DiagramLevel::L1);
+        rev_diag.owner_package_id = Some("pkg_rev".into());
+        rev_diag.nodes.push(NodePresentation::for_element(
+            "n_rev_1",
+            "el_rev_cls",
+            "class",
+            100.0,
+            100.0,
+        ));
+        rev_diag.nodes.push(NodePresentation::for_element(
+            "n_rev_2",
+            "el_rev_iface",
+            "interface",
+            110.0,
+            110.0,
+        ));
+        doc.diagrams.insert(rev_diag.id.clone(), rev_diag);
+
+        let issues = validate_rules(&doc);
+        assert!(
+            !issues
+                .iter()
+                .any(|i| matches!(i.code.as_str(), "DES-ORPHAN-01" | "UML-INT-02" | "DFD-BAL-01")),
+            "Reversed 元素不应触发正向孤儿/未实现/DFD失衡规则: {issues:?}"
+        );
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.code == "LAY-OVERLAP-01" && i.diagram_id.as_deref() == Some("d_rev")),
+            "逆向图表仍须严格执行 LAY-OVERLAP-01 几何门禁: {issues:?}"
         );
     }
 }

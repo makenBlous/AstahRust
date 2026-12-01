@@ -123,6 +123,7 @@ fn tools_list_exposes_exact_ten_v2_tools_without_legacy_tools() {
     assert!(scopes.contains(&"architecture_overview"));
     assert!(scopes.contains(&"context_pack"));
     assert!(scopes.contains(&"enrichment_todo"));
+    assert!(scopes.contains(&"gap_analysis"));
 
     let sync_tool = tools.iter().find(|t| t["name"] == "sync_code").unwrap();
     let sync_modes: Vec<&str> = sync_tool["inputSchema"]["properties"]["mode"]["enum"]
@@ -973,6 +974,8 @@ fn sync_code_reverse_builds_new_and_updates_existing_project() {
     .unwrap();
     assert_eq!(rev_new["mode"], "reverse");
     assert!(rev_new["report"].is_object());
+    assert!(rev_new["gap_summary"].is_object());
+    assert_eq!(rev_new["gap_summary"]["has_reversed_layer"], true);
     assert!(rev_new["issues_summary"]["issue_count"].as_u64().is_some());
     assert!(proj.exists());
 
@@ -990,4 +993,113 @@ fn sync_code_reverse_builds_new_and_updates_existing_project() {
     .unwrap();
     assert_eq!(rev_update["mode"], "reverse");
     assert!(rev_update["report"].is_object());
+    assert!(rev_update["gap_summary"].is_object());
+}
+
+#[test]
+fn gap_analysis_and_context_pack_reversed_implementations_via_mcp() {
+    let dir = tempfile::tempdir().unwrap();
+    let java_dir = dir.path().join("src/main/java/com/demo/order");
+    std::fs::create_dir_all(&java_dir).unwrap();
+    std::fs::write(
+        java_dir.join("OrderService.java"),
+        "package com.demo.order;\n\
+        import org.springframework.web.bind.annotation.*;\n\
+        /** 订单核心服务。 */\n\
+        @RestController\n\
+        @RequestMapping(\"/api/orders\")\n\
+        public class OrderService {\n\
+            @PostMapping(\"/create\")\n\
+            public String createOrder(String req) { return \"ok\"; }\n\
+        }\n",
+    )
+    .unwrap();
+
+    let proj = dir.path().join("dual_mcp.json");
+    let p = proj.to_str().unwrap();
+    call_tool(
+        "create_project",
+        &json!({ "path": p, "name": "DualMcpProj" }),
+    )
+    .unwrap();
+    call_tool(
+        "apply_batch",
+        &json!({
+            "path": p,
+            "summary": "seed design layer",
+            "ops": [
+                {
+                    "op": "upsert_package",
+                    "ref_id": "$pkg",
+                    "name": "03_domain",
+                    "layer": "design"
+                },
+                {
+                    "op": "upsert_requirement",
+                    "ref_id": "$req",
+                    "code": "FR-01",
+                    "category": "functional",
+                    "priority": "P0",
+                    "status": "confirmed",
+                    "title": "下单创建订单"
+                },
+                {
+                    "op": "upsert_element",
+                    "ref_id": "$des_order",
+                    "kind": "service",
+                    "name": "OrderService",
+                    "logical_name": "订单服务",
+                    "package_id": "$pkg",
+                    "origin": "design",
+                    "requirement_ids": ["$req"],
+                    "operations": [{
+                        "visibility": "public",
+                        "name": "createOrder",
+                        "params": [{ "name": "req", "data_type": "String" }],
+                        "return_type": "String"
+                    }]
+                }
+            ]
+        }),
+    )
+    .unwrap();
+
+    let rev = call_tool(
+        "sync_code",
+        &json!({
+            "path": p,
+            "src_dir": dir.path().join("src/main/java").to_str().unwrap(),
+            "mode": "reverse",
+            "base_package": "com.demo"
+        }),
+    )
+    .unwrap();
+    assert_eq!(rev["gap_summary"]["has_reversed_layer"], true);
+    assert_eq!(rev["gap_summary"]["design_realized_count"], 1);
+
+    let gap = call_tool("query_project", &json!({ "path": p, "scope": "gap_analysis" })).unwrap();
+    assert_eq!(gap["summary"]["design_unimplemented_count"], 0);
+    assert_eq!(gap["summary"]["reversed_shadow_count"], 0);
+
+    let pack = call_tool(
+        "query_project",
+        &json!({
+            "path": p,
+            "scope": "context_pack",
+            "requirement_id": "FR-01"
+        }),
+    )
+    .unwrap();
+    let els = pack["elements"].as_array().unwrap();
+    let des_el = els.iter().find(|e| e["name"] == "OrderService").unwrap();
+    let rev_impls = des_el["reversed_implementations"].as_array().unwrap();
+    assert_eq!(rev_impls.len(), 1);
+    assert!(rev_impls[0]["source_path"]
+        .as_str()
+        .unwrap()
+        .contains("OrderService.java"));
+    assert_eq!(
+        rev_impls[0]["endpoints"][0]["endpoint"],
+        "POST /api/orders/create"
+    );
 }

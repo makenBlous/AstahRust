@@ -214,6 +214,19 @@ pub fn validate_document_invariants(doc: &ProjectDocument) -> Result<(), Vec<Str
                 ));
             }
         }
+        for rid in &el.realized_by_ids {
+            if rid == &el.id {
+                errors.push(format!(
+                    "SemanticElement `{}` 的 realized_by_ids 禁止引用自身 `{rid}`",
+                    el.id
+                ));
+            } else if !doc.elements.contains_key(rid) {
+                errors.push(format!(
+                    "SemanticElement `{}` 的 realized_by_ids 引用了不存在的 SemanticElement `{rid}`",
+                    el.id
+                ));
+            }
+        }
         for rid in &el.requirement_ids {
             if !doc.requirements.contains_key(rid) {
                 errors.push(format!(

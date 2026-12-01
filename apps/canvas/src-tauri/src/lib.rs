@@ -245,15 +245,16 @@ fn sync_session_code_to_model(
     Ok(CodeSyncSessionResponse { snapshot, result })
 }
 
-/// 从本地 Java + SQL 源码目录四阶金字塔黑盒逆向建模为全新 V2 项目并激活会话。
+/// 扫描本地 Java + SQL 源码目录，将逆向代码空间 (`90_code_reality`) 幂等合入当前激活会话。
 #[tauri::command]
-fn reverse_codebase_to_session(
+fn reverse_session_codebase(
     app: AppHandle,
     state: State<'_, AppState>,
+    session_id: String,
     src_dir: String,
     sql_dir: Option<String>,
-    project_name: Option<String>,
-    save_path: Option<String>,
+    base_package: Option<String>,
+    auto_bridge: Option<bool>,
 ) -> Result<ReverseCodeSessionResponse, String> {
     let trimmed_src = src_dir.trim();
     if trimmed_src.is_empty() {
@@ -264,24 +265,45 @@ fn reverse_codebase_to_session(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(std::path::Path::new);
-    let save_file_path = save_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(std::path::Path::new);
+    let cleaned_base_pkg = base_package
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
-    let (snapshot, report) = state.reverse_codebase_to_session(
+    let (snapshot, report) = state.reverse_session_codebase(
+        &session_id,
         std::path::Path::new(trimmed_src),
         sql_path,
-        project_name,
-        save_file_path,
+        cleaned_base_pkg,
+        auto_bridge.unwrap_or(true),
     )?;
     let _ = app.emit("validation-updated", &snapshot.issues);
-    let _ = app.emit("session-switched", &snapshot.session_id);
     if let Ok(sessions) = state.list_sessions() {
         let _ = app.emit("sessions-updated", &sessions);
     }
     Ok(ReverseCodeSessionResponse { snapshot, report })
+}
+
+/// 一键纳管逆向代码空间的野生元素至正向设计空间（支持 `rollback_journal` 原子回滚）。
+#[tauri::command]
+fn promote_session_shadow_to_design(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    reversed_element_ids: Vec<String>,
+    target_package_id: Option<String>,
+    create_requirement: Option<bool>,
+) -> Result<SessionSnapshot, String> {
+    let snapshot = state.promote_session_shadow_to_design(
+        &session_id,
+        reversed_element_ids,
+        target_package_id,
+        create_requirement.unwrap_or(true),
+    )?;
+    let _ = app.emit("validation-updated", &snapshot.issues);
+    if let Ok(sessions) = state.list_sessions() {
+        let _ = app.emit("sessions-updated", &sessions);
+    }
+    Ok(snapshot)
 }
 
 /// Tauri 2 桌面应用主入口。
@@ -328,7 +350,8 @@ pub fn run() {
             export_session_code,
             inspect_session_code_drift,
             sync_session_code_to_model,
-            reverse_codebase_to_session
+            reverse_session_codebase,
+            promote_session_shadow_to_design
         ])
         .run(tauri::generate_context!())
         .expect("error while running AstahRust desktop application");

@@ -131,6 +131,7 @@ fn validation_rejects_package_cycles_and_diagram_cycles() {
         parent_id: Some("pkg-b".into()),
         language: None,
         module_root: None,
+        layer: None,
     });
     doc.packages.push(PackageNode {
         id: "pkg-b".into(),
@@ -139,6 +140,7 @@ fn validation_rejects_package_cycles_and_diagram_cycles() {
         parent_id: Some("pkg-a".into()),
         language: None,
         module_root: None,
+        layer: None,
     });
 
     let mut d1 = DiagramDocument::empty("d1", DiagramKind::Class, "D1", DiagramLevel::L1);
@@ -507,6 +509,7 @@ fn build_sample_project() -> ProjectDocument {
         parent_id: None,
         language: None,
         module_root: None,
+        layer: None,
     });
     doc.source_documents.insert(
         "src1".into(),

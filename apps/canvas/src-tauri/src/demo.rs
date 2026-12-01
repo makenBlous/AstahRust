@@ -139,6 +139,7 @@ fn build_order_center_demo() -> ProjectDocument {
             parent_id: None,
             language: None,
             module_root: None,
+            layer: None,
         },
         PackageNode {
             id: "pkg-oc-02".to_string(),
@@ -147,6 +148,7 @@ fn build_order_center_demo() -> ProjectDocument {
             parent_id: None,
             language: None,
             module_root: None,
+            layer: None,
         },
         PackageNode {
             id: "pkg-oc-03".to_string(),
@@ -155,6 +157,7 @@ fn build_order_center_demo() -> ProjectDocument {
             parent_id: None,
             language: None,
             module_root: None,
+            layer: None,
         },
         PackageNode {
             id: "pkg-oc-03-domain".to_string(),
@@ -163,6 +166,7 @@ fn build_order_center_demo() -> ProjectDocument {
             parent_id: Some("pkg-oc-03".to_string()),
             language: None,
             module_root: None,
+            layer: None,
         },
         PackageNode {
             id: "pkg-oc-03-lifecycle".to_string(),
@@ -171,6 +175,7 @@ fn build_order_center_demo() -> ProjectDocument {
             parent_id: Some("pkg-oc-03".to_string()),
             language: None,
             module_root: None,
+            layer: None,
         },
         PackageNode {
             id: "pkg-oc-04".to_string(),
@@ -179,6 +184,7 @@ fn build_order_center_demo() -> ProjectDocument {
             parent_id: None,
             language: None,
             module_root: None,
+            layer: None,
         },
         PackageNode {
             id: "pkg-oc-04-persistence".to_string(),
@@ -187,6 +193,7 @@ fn build_order_center_demo() -> ProjectDocument {
             parent_id: Some("pkg-oc-04".to_string()),
             language: None,
             module_root: None,
+            layer: None,
         },
     ];
 
@@ -1429,6 +1436,7 @@ fn build_smart_academic_demo() -> ProjectDocument {
             parent_id: None,
             language: None,
             module_root: None,
+            layer: None,
         },
         PackageNode {
             id: "pkg-sa-02".to_string(),
@@ -1437,6 +1445,7 @@ fn build_smart_academic_demo() -> ProjectDocument {
             parent_id: None,
             language: None,
             module_root: None,
+            layer: None,
         },
     ];
 

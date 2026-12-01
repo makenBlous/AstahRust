@@ -9,10 +9,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use astahrust_model::{
-    CoverageMetrics, DiagramKind, MissingOoadMember, OoadMemberKind, ProjectDocument,
-    RequirementCategory, RequirementSpec, RequirementStatus, SemanticElement, SemanticKind,
-    TraceElementRef, TraceabilityConclusion, TraceabilityReport, TraceabilityRow,
+    CodeLandingStatus, CoverageMetrics, DiagramKind, MissingOoadMember, OoadMemberKind,
+    ProjectDocument, RequirementCategory, RequirementSpec, RequirementStatus, SemanticElement,
+    SemanticKind, TraceElementRef, TraceabilityConclusion, TraceabilityReport, TraceabilityRow,
 };
+
+use crate::gap_analysis::{has_reversed_layer, is_design_codable_kind, is_reversed_element};
 
 /// 实时计算项目全链路需求追溯诊断报告。
 pub fn compute_traceability(doc: &ProjectDocument) -> TraceabilityReport {
@@ -59,7 +61,14 @@ pub fn compute_traceability(doc: &ProjectDocument) -> TraceabilityReport {
     let mapped_clauses = mapped_clause_set.len();
     let clause_decomposition_rate = safe_rate(mapped_clauses, active_clauses);
 
-    // 3. 逐条计算 TraceabilityRow 并汇总 L2/L3/L4 漏斗指标
+    // 3. 识别单项目双空间形态并逐条计算 TraceabilityRow
+    let has_reversed = has_reversed_layer(doc);
+    let has_design = doc
+        .elements
+        .values()
+        .any(|el| !is_reversed_element(doc, el) && !is_non_design_annotation(el.kind));
+    let dual_space = has_reversed && has_design;
+
     let mut rows = Vec::with_capacity(doc.requirements.len());
     let mut confirmed_requirements = 0usize;
     let mut assumption_requirements = 0usize;
@@ -69,6 +78,8 @@ pub fn compute_traceability(doc: &ProjectDocument) -> TraceabilityReport {
     let mut uncovered_requirements = 0usize;
     let mut total_acceptance_criteria = 0usize;
     let mut verified_acceptance_criteria = 0usize;
+    let mut code_landed_requirements = 0usize;
+    let mut code_partial_requirements = 0usize;
 
     for req in doc.requirements.values() {
         match req.status {
@@ -79,6 +90,9 @@ pub fn compute_traceability(doc: &ProjectDocument) -> TraceabilityReport {
 
         let mut flow_elements = Vec::new();
         let mut model_db_elements = Vec::new();
+        let mut code_element_ids: BTreeSet<String> = BTreeSet::new();
+        let mut linked_codable_design_total = 0usize;
+        let mut linked_codable_design_realized = 0usize;
 
         for el in doc.elements.values() {
             let linked_to_req = el.requirement_ids.contains(&req.id)
@@ -89,6 +103,36 @@ pub fn compute_traceability(doc: &ProjectDocument) -> TraceabilityReport {
             if !linked_to_req || is_non_design_annotation(el.kind) {
                 continue;
             }
+            let is_rev = is_reversed_element(doc, el);
+
+            if is_rev {
+                if el.tags.get("folded_noise").is_none_or(|v| v != "true") {
+                    code_element_ids.insert(el.id.clone());
+                }
+                // 双空间模式下，逆向元素不混入正向 flow_elements / model_db_elements
+                if dual_space {
+                    continue;
+                }
+            } else if dual_space && is_design_codable_kind(el.kind) {
+                linked_codable_design_total += 1;
+                let realized_targets: Vec<&str> = el
+                    .realized_by_ids
+                    .iter()
+                    .filter(|rid| {
+                        doc.elements
+                            .get(rid.as_str())
+                            .is_some_and(|r| is_reversed_element(doc, r))
+                    })
+                    .map(String::as_str)
+                    .collect();
+                if !realized_targets.is_empty() {
+                    linked_codable_design_realized += 1;
+                    for rid in realized_targets {
+                        code_element_ids.insert(rid.to_string());
+                    }
+                }
+            }
+
             let diagram_ids = element_diagrams
                 .get(el.id.as_str())
                 .cloned()
@@ -115,7 +159,45 @@ pub fn compute_traceability(doc: &ProjectDocument) -> TraceabilityReport {
             }
         }
 
-        let missing_ooad_members = compute_missing_ooad_members(doc, req);
+        let code_elements: Vec<TraceElementRef> = code_element_ids
+            .iter()
+            .filter_map(|eid| doc.elements.get(eid))
+            .map(|el| TraceElementRef {
+                element_id: el.id.clone(),
+                name: el.name.clone(),
+                kind: el.kind,
+                diagram_ids: element_diagrams
+                    .get(el.id.as_str())
+                    .cloned()
+                    .unwrap_or_default(),
+            })
+            .collect();
+
+        let code_status = if !has_reversed {
+            CodeLandingStatus::NotReversed
+        } else if dual_space {
+            if code_elements.is_empty() {
+                CodeLandingStatus::Unimplemented
+            } else if linked_codable_design_total > 0
+                && linked_codable_design_realized < linked_codable_design_total
+            {
+                CodeLandingStatus::Partial
+            } else {
+                CodeLandingStatus::Landed
+            }
+        } else if code_elements.is_empty() {
+            CodeLandingStatus::Unimplemented
+        } else {
+            CodeLandingStatus::Landed
+        };
+
+        match code_status {
+            CodeLandingStatus::Landed => code_landed_requirements += 1,
+            CodeLandingStatus::Partial => code_partial_requirements += 1,
+            _ => {}
+        }
+
+        let missing_ooad_members = compute_missing_ooad_members(doc, req, dual_space);
 
         let ac_total = req.acceptance_criteria.len();
         let ac_verified = req
@@ -152,6 +234,8 @@ pub fn compute_traceability(doc: &ProjectDocument) -> TraceabilityReport {
             title: req.title.clone(),
             flow_elements,
             model_db_elements,
+            code_elements,
+            code_status,
             missing_ooad_members,
             ac_total,
             ac_verified,
@@ -177,6 +261,13 @@ pub fn compute_traceability(doc: &ProjectDocument) -> TraceabilityReport {
         total_acceptance_criteria,
         verified_acceptance_criteria,
         ac_verification_rate: safe_rate(verified_acceptance_criteria, total_acceptance_criteria),
+        code_landed_requirements,
+        code_partial_requirements,
+        code_landing_rate: if has_reversed {
+            safe_rate(code_landed_requirements, total_requirements)
+        } else {
+            0.0
+        },
     };
 
     TraceabilityReport { metrics, rows }
@@ -185,6 +276,7 @@ pub fn compute_traceability(doc: &ProjectDocument) -> TraceabilityReport {
 fn compute_missing_ooad_members(
     doc: &ProjectDocument,
     req: &RequirementSpec,
+    dual_space: bool,
 ) -> Vec<MissingOoadMember> {
     let mut missing = Vec::new();
 
@@ -193,11 +285,12 @@ fn compute_missing_ooad_members(
         .elements
         .values()
         .filter(|el| {
-            (el.requirement_ids.contains(&req.id)
-                || el
-                    .operations
-                    .iter()
-                    .any(|op| op.requirement_ids.contains(&req.id)))
+            (!dual_space || !is_reversed_element(doc, el))
+                && (el.requirement_ids.contains(&req.id)
+                    || el
+                        .operations
+                        .iter()
+                        .any(|op| op.requirement_ids.contains(&req.id)))
                 && is_model_db_element(el.kind)
         })
         .collect();

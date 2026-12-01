@@ -17,27 +17,34 @@ use std::path::{Path, PathBuf};
 
 use astahrust_diagram::auto_layout_diagram;
 use astahrust_model::{
-    AttributeDef, ColumnDef, DiagramDocument, DiagramKind, DiagramLevel, EdgePresentation,
-    EdgeRouteStyle, ErCardinality, ErDisplayMode, NodePresentation, NodeViewOptions, OperationDef,
-    PackageNode, ParameterDef, ProjectDocument, RelationEnd, RelationKind, SemanticElement,
-    SemanticKind, SemanticRelation, StateBehaviors, Visibility,
+    AcceptanceCriterion, AttributeDef, ColumnDef, DiagramDocument, DiagramKind, DiagramLevel,
+    EdgePresentation, EdgeRouteStyle, ErCardinality, ErDisplayMode, JournalActor, JournalEntry,
+    ModelLayer, NodePresentation, NodeViewOptions, OperationDef, PackageNode, ParameterDef,
+    ProjectDocument, RelationEnd, RelationKind, RequirementCategory, RequirementPriority,
+    RequirementSpec, RequirementStatus, SemanticElement, SemanticKind, SemanticRelation,
+    StateBehaviors, Visibility,
 };
 use serde::{Deserialize, Serialize};
 
+use crate::gap_analysis::{is_reversed_core_kind, is_reversed_element, is_reversed_package};
 use crate::java_code::{
     collect_java_files_recursive, infer_multiplicity_from_type, is_builtin_scalar_or_jdk,
     normalize_java_type_str, semantic_kind_to_node_type, simplify_type_fqn, skip_ws,
     split_top_level_comma, split_top_level_comma_with_brackets, starts_with_kw,
     strip_generics_and_parens, tokenize_header, unwrap_container_type,
 };
-use crate::store::ProjectError;
+use crate::store::{current_utc_timestamp, ProjectError};
 
 // ============================================================================
 // 公开 API 与报告数据结构
 // ============================================================================
 
+fn default_true_opt() -> bool {
+    true
+}
+
 /// Java + SQL 逆向工程引擎配置选项。
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReverseCodeOptions {
     #[serde(default)]
     pub sql_dir: Option<PathBuf>,
@@ -47,6 +54,21 @@ pub struct ReverseCodeOptions {
     pub project_name: Option<String>,
     #[serde(default)]
     pub max_nodes_per_diagram: Option<usize>,
+    /// 逆向完成后是否自动执行 `Design <-> Reversed` 语义桥接，默认 `true`。
+    #[serde(default = "default_true_opt")]
+    pub auto_bridge: bool,
+}
+
+impl Default for ReverseCodeOptions {
+    fn default() -> Self {
+        Self {
+            sql_dir: None,
+            base_package: None,
+            project_name: None,
+            max_nodes_per_diagram: None,
+            auto_bridge: true,
+        }
+    }
 }
 
 /// 逆向阶段自动检出的架构异味与技术债线索。
@@ -73,6 +95,7 @@ pub struct ReverseCodeReport {
     pub l1_diagram_ids: Vec<String>,
     pub l2_diagram_ids: Vec<String>,
     pub pending_enrichment_count: usize,
+    pub bridged_design_count: usize,
     pub architecture_smells: Vec<ArchitectureSmell>,
 }
 
@@ -89,7 +112,7 @@ pub fn reverse_java_sql_to_new_project(
     Ok((doc, report))
 }
 
-/// 将 Java + SQL 源码目录逆向建模结果增量写入既有 [`ProjectDocument`]。
+/// 将 Java + SQL 源码目录逆向建模结果增量写入既有 [`ProjectDocument`]（支持幂等无损刷新）。
 pub fn reverse_java_sql_into_project(
     doc: &mut ProjectDocument,
     src_dir: &Path,
@@ -106,7 +129,13 @@ pub fn reverse_java_sql_into_project(
     if doc.name.trim().is_empty() {
         doc.name = project_name.clone();
     }
-    let max_nodes = opts.max_nodes_per_diagram.unwrap_or(10).clamp(4, 12);
+    let max_nodes = opts.max_nodes_per_diagram.unwrap_or(8).clamp(4, 12);
+
+    // ------------------------------------------------------------------------
+    // 阶段 0：提取已有 Reversed 空间身份缓存并无损清理旧 Reversed 数据
+    // ------------------------------------------------------------------------
+    let mut preserved_cache = extract_and_prune_reversed_layer(doc);
+    let was_diagrams_empty = doc.diagrams.is_empty();
 
     // ------------------------------------------------------------------------
     // 阶段 1：SQL DDL 演进合并解析
@@ -149,22 +178,36 @@ pub fn reverse_java_sql_into_project(
         &base_pkg,
         &parsed_tables,
         &rich_types,
+        &mut preserved_cache,
     );
 
     let (generated_diagrams, l0_ids, l1_ids, l2_ids) =
         build_pyramid_diagrams(doc, &mut model, max_nodes)?;
 
     // ------------------------------------------------------------------------
-    // 阶段 4：架构异味检出与报告汇总
+    // 阶段 4：自动语义桥接与架构异味检出
     // ------------------------------------------------------------------------
+    if opts.auto_bridge {
+        auto_bridge_design_and_reversed(doc);
+    }
+    let bridged_design_count = doc
+        .elements
+        .values()
+        .filter(|el| !is_reversed_element(doc, el) && !el.realized_by_ids.is_empty())
+        .count();
+
     let smells = detect_architecture_smells(&model, &parsed_tables, doc);
 
-    if doc.active_diagram_id.is_none() {
-        doc.active_diagram_id = l0_ids.first().cloned().or_else(|| generated_diagrams.first().cloned());
-    }
-    for l0_id in &l0_ids {
-        if !doc.open_diagram_ids.contains(l0_id) {
-            doc.open_diagram_ids.push(l0_id.clone());
+    // 仅在原本没有图表（全新空项目或纯逆向刷新）时设置默认打开/焦点图表，绝不抢占正向设计项目焦点
+    if was_diagrams_empty {
+        if doc.active_diagram_id.is_none() {
+            doc.active_diagram_id =
+                l0_ids.first().cloned().or_else(|| generated_diagrams.first().cloned());
+        }
+        for l0_id in &l0_ids {
+            if !doc.open_diagram_ids.contains(l0_id) {
+                doc.open_diagram_ids.push(l0_id.clone());
+            }
         }
     }
 
@@ -184,6 +227,7 @@ pub fn reverse_java_sql_into_project(
         l1_diagram_ids: l1_ids,
         l2_diagram_ids: l2_ids,
         pending_enrichment_count: model.pending_enrichment_count,
+        bridged_design_count,
         architecture_smells: smells,
     })
 }
@@ -439,7 +483,7 @@ const DOMAIN_ZH_DICT: &[(&str, &str)] = &[
     ("infra", "基础设施与配置支持"),
 ];
 
-fn domain_logical_name(domain_key: &str) -> String {
+pub(crate) fn domain_logical_name(domain_key: &str) -> String {
     for &(k, zh) in DOMAIN_ZH_DICT {
         if k == domain_key {
             return zh.to_string();
@@ -3094,19 +3138,17 @@ fn build_domain_model(
     base_pkg: &str,
     parsed_tables: &BTreeMap<String, ParsedSqlTable>,
     rich_types: &[RichJavaType],
+    preserved_cache: &mut PreservedReverseCache,
 ) -> MaterializedModel {
     let root_pkg_id = doc.allocate_id("pkg");
     doc.packages.push(PackageNode {
         id: root_pkg_id.clone(),
-        name: if base_pkg.is_empty() {
-            "java_system".to_string()
-        } else {
-            base_pkg.to_string()
-        },
-        logical_name: Some("系统业务域根包".to_string()),
+        name: "90_code_reality".to_string(),
+        logical_name: Some("90_代码现状逆向 (As-Is)".to_string()),
         parent_id: None,
         language: Some("java".to_string()),
         module_root: Some(src_dir.to_string_lossy().replace('\\', "/")),
+        layer: Some(ModelLayer::Reversed),
     });
 
     let infra_pkg_id = doc.allocate_id("pkg");
@@ -3117,6 +3159,7 @@ fn build_domain_model(
         parent_id: Some(root_pkg_id.clone()),
         language: Some("java".to_string()),
         module_root: None,
+        layer: Some(ModelLayer::Reversed),
     });
 
     // 1. 预计算每个 Java 类型的业务子域（嵌套类型继承父类型域）
@@ -3181,6 +3224,7 @@ fn build_domain_model(
             parent_id: Some(root_pkg_id.clone()),
             language: Some("java".to_string()),
             module_root: Some(src_dir.join(dom).to_string_lossy().replace('\\', "/")),
+            layer: Some(ModelLayer::Reversed),
         });
         domain_pkg_ids.insert(dom.clone(), pkg_id);
     }
@@ -3200,6 +3244,7 @@ fn build_domain_model(
             .unwrap_or_else(|| "core".to_string());
         let pkg_id = domain_pkg_ids.get(&dom).cloned();
         let mut el = SemanticElement::minimal(&id, SemanticKind::Table, tbl_name);
+        el.origin = Some(ModelLayer::Reversed);
         el.logical_name = tbl.logical_name.clone();
         el.package_id = pkg_id;
         el.description = tbl.description.clone();
@@ -3207,7 +3252,11 @@ fn build_domain_model(
         el.tags
             .insert("semantic_source".to_string(), tbl.semantic_source.to_string());
         el.tags.insert("domain".to_string(), dom.clone());
-        if tbl.semantic_source == "inferred" {
+        let primary_key = format!("table::{}", tbl_name.to_ascii_lowercase());
+        if let Some(meta) = preserved_cache.take(&primary_key, None) {
+            apply_preserved_meta(doc, &mut el, meta);
+        }
+        if el.tags.get("semantic_source").map(String::as_str) == Some("inferred") {
             pending_enrichment_count += 1;
         }
         el.columns = tbl
@@ -3341,6 +3390,7 @@ fn build_domain_model(
         };
 
         let mut el = SemanticElement::minimal(&id, sem_kind, &display_name);
+        el.origin = Some(ModelLayer::Reversed);
         el.logical_name = ty.logical_name.clone();
         el.package_id = pkg_id;
         el.description = ty.description.clone();
@@ -3417,11 +3467,20 @@ fn build_domain_model(
             })
             .collect();
 
+        let mut semantic_inferred = ty.semantic_source == "inferred";
+        let primary_key = format!("java::{}::{display_name}", ty.relative_path);
+        let fallback_key = format!("type::{display_name}");
+        if let Some(meta) = preserved_cache.take(&primary_key, Some(&fallback_key)) {
+            apply_preserved_meta(doc, &mut el, meta);
+            semantic_inferred =
+                el.tags.get("semantic_source").map(String::as_str) == Some("inferred");
+        }
+
         if is_folded {
             folded_noise_count += 1;
         } else {
             core_element_count += 1;
-            if ty.semantic_source == "inferred" {
+            if semantic_inferred {
                 pending_enrichment_count += 1;
             }
         }
@@ -3797,6 +3856,7 @@ fn generate_l0_component_diagram(
         }
         let el_id = doc.allocate_id("el");
         let mut el = SemanticElement::minimal(&el_id, SemanticKind::Component, m_key);
+        el.origin = Some(ModelLayer::Reversed);
         el.logical_name = Some(m_zh.clone());
         el.package_id = subs
             .first()
@@ -3917,6 +3977,7 @@ fn generate_l0_dataflow_diagram(
     // 外部客户端与网关
     let ext_id = doc.allocate_id("el");
     let mut ext_el = SemanticElement::minimal(&ext_id, SemanticKind::ExternalEntity, "ClientGateway");
+    ext_el.origin = Some(ModelLayer::Reversed);
     ext_el.logical_name = Some("外部客户端与API网关".to_string());
     ext_el.package_id = Some(model.root_pkg_id.clone());
     doc.elements.insert(ext_id.clone(), ext_el);
@@ -3936,6 +3997,7 @@ fn generate_l0_dataflow_diagram(
     for (idx, (key, zh, _)) in proc_macros.iter().take(6).enumerate() {
         let pid = doc.allocate_id("el");
         let mut pel = SemanticElement::minimal(&pid, SemanticKind::Process, format!("P{}_{key}", idx + 1));
+        pel.origin = Some(ModelLayer::Reversed);
         pel.logical_name = Some(format!("P{} {zh}", idx + 1));
         pel.package_id = Some(model.root_pkg_id.clone());
         doc.elements.insert(pid.clone(), pel);
@@ -3953,6 +4015,7 @@ fn generate_l0_dataflow_diagram(
     for (idx, (key, zh, _)) in store_macros.iter().take(5).enumerate() {
         let sid = doc.allocate_id("el");
         let mut sel = SemanticElement::minimal(&sid, SemanticKind::DataStore, format!("D{}_{key}_db", idx + 1));
+        sel.origin = Some(ModelLayer::Reversed);
         sel.logical_name = Some(format!("D{} {zh}数据存储", idx + 1));
         sel.package_id = Some(model.root_pkg_id.clone());
         doc.elements.insert(sid.clone(), sel);
@@ -4561,6 +4624,7 @@ fn generate_l2_sequence_diagrams(
     // 复用或新建外部调用方 Actor
     let caller_id = doc.allocate_id("el");
     let mut caller = SemanticElement::minimal(&caller_id, SemanticKind::Actor, "ExternalCaller");
+    caller.origin = Some(ModelLayer::Reversed);
     caller.logical_name = Some("外部调用方".to_string());
     caller.package_id = Some(model.root_pkg_id.clone());
     doc.elements.insert(caller_id.clone(), caller);
@@ -4768,10 +4832,9 @@ fn generate_l2_statemachine_diagrams(
         diag.agent_added = true;
 
         let init_el = doc.allocate_id("el");
-        doc.elements.insert(
-            init_el.clone(),
-            SemanticElement::minimal(&init_el, SemanticKind::InitialState, "Start"),
-        );
+        let mut init_st = SemanticElement::minimal(&init_el, SemanticKind::InitialState, "Start");
+        init_st.origin = Some(ModelLayer::Reversed);
+        doc.elements.insert(init_el.clone(), init_st);
         let init_node = doc.allocate_id("node");
         diag.nodes.push(NodePresentation::for_element(
             &init_node,
@@ -4782,10 +4845,9 @@ fn generate_l2_statemachine_diagrams(
         ));
 
         let final_el = doc.allocate_id("el");
-        doc.elements.insert(
-            final_el.clone(),
-            SemanticElement::minimal(&final_el, SemanticKind::FinalState, "End"),
-        );
+        let mut final_st = SemanticElement::minimal(&final_el, SemanticKind::FinalState, "End");
+        final_st.origin = Some(ModelLayer::Reversed);
+        doc.elements.insert(final_el.clone(), final_st);
         let final_node = doc.allocate_id("node");
         diag.nodes.push(NodePresentation::for_element(
             &final_node,
@@ -4801,6 +4863,7 @@ fn generate_l2_statemachine_diagrams(
         for lit in &enum_ty.enum_literals {
             let sid = doc.allocate_id("el");
             let mut st = SemanticElement::minimal(&sid, SemanticKind::State, lit);
+            st.origin = Some(ModelLayer::Reversed);
             st.logical_name = Some(synthesize_logical_name(lit, None));
             st.package_id = model.domain_pkg_ids.get(&dom).cloned();
             st.state_behaviors = Some(StateBehaviors::default());
@@ -5019,4 +5082,942 @@ fn detect_architecture_smells(
     }
 
     smells
+}
+
+// ============================================================================
+// 阶段 5：幂等无损刷新、自动语义桥接与野生代码纳管
+// ============================================================================
+
+#[derive(Default, Clone)]
+struct PreservedReverseMeta {
+    logical_name: Option<String>,
+    description: String,
+    requirement_ids: Vec<String>,
+    linked_designs: Vec<(String, Option<String>)>,
+    verified_acs: Vec<(String, String)>,
+    ooad_objs: Vec<(String, usize)>,
+    ooad_mems: Vec<(String, bool, usize)>,
+}
+
+#[derive(Default)]
+struct PreservedReverseCache {
+    by_primary: HashMap<String, PreservedReverseMeta>,
+    by_fallback: HashMap<String, PreservedReverseMeta>,
+}
+
+impl PreservedReverseCache {
+    fn take(&mut self, primary_key: &str, fallback_key: Option<&str>) -> Option<PreservedReverseMeta> {
+        if let Some(meta) = self.by_primary.remove(primary_key) {
+            if let Some(fb) = fallback_key {
+                self.by_fallback.remove(fb);
+            }
+            return Some(meta);
+        }
+        if let Some(fb) = fallback_key {
+            return self.by_fallback.remove(fb);
+        }
+        None
+    }
+}
+
+fn extract_and_prune_reversed_layer(doc: &mut ProjectDocument) -> PreservedReverseCache {
+    let mut cache = PreservedReverseCache::default();
+
+    let old_rev_pkg_ids: HashSet<String> = doc
+        .packages
+        .iter()
+        .filter(|p| is_reversed_package(doc, p))
+        .map(|p| p.id.clone())
+        .collect();
+
+    let old_rev_el_ids: HashSet<String> = doc
+        .elements
+        .values()
+        .filter(|el| is_reversed_element(doc, el))
+        .map(|el| el.id.clone())
+        .collect();
+
+    if old_rev_pkg_ids.is_empty() && old_rev_el_ids.is_empty() {
+        return cache;
+    }
+
+    // 1. 收集正向设计元素、AC、OOAD 对旧 Reversed 元素的引用
+    let mut rev_to_designs: HashMap<String, Vec<(String, Option<String>)>> = HashMap::new();
+    for el in doc.elements.values() {
+        if old_rev_el_ids.contains(&el.id) {
+            continue;
+        }
+        let bridge_src = el.tags.get("bridge_source").cloned();
+        for rid in &el.realized_by_ids {
+            if old_rev_el_ids.contains(rid) {
+                rev_to_designs
+                    .entry(rid.clone())
+                    .or_default()
+                    .push((el.id.clone(), bridge_src.clone()));
+            }
+        }
+    }
+
+    let mut rev_to_acs: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    let mut rev_to_ooad_objs: HashMap<String, Vec<(String, usize)>> = HashMap::new();
+    let mut rev_to_ooad_mems: HashMap<String, Vec<(String, bool, usize)>> = HashMap::new();
+    for (req_id, req) in &doc.requirements {
+        for ac in &req.acceptance_criteria {
+            for eid in &ac.verified_by_element_ids {
+                if old_rev_el_ids.contains(eid) {
+                    rev_to_acs
+                        .entry(eid.clone())
+                        .or_default()
+                        .push((req_id.clone(), ac.id.clone()));
+                }
+            }
+        }
+        for (idx, obj) in req.ooad.objects.iter().enumerate() {
+            if let Some(eid) = obj.element_id.as_deref() {
+                if old_rev_el_ids.contains(eid) {
+                    rev_to_ooad_objs
+                        .entry(eid.to_string())
+                        .or_default()
+                        .push((req_id.clone(), idx));
+                }
+            }
+        }
+        for (idx, mem) in req.ooad.behaviors.iter().enumerate() {
+            if let Some(eid) = mem.target_element_id.as_deref() {
+                if old_rev_el_ids.contains(eid) {
+                    rev_to_ooad_mems
+                        .entry(eid.to_string())
+                        .or_default()
+                        .push((req_id.clone(), true, idx));
+                }
+            }
+        }
+        for (idx, mem) in req.ooad.attributes.iter().enumerate() {
+            if let Some(eid) = mem.target_element_id.as_deref() {
+                if old_rev_el_ids.contains(eid) {
+                    rev_to_ooad_mems
+                        .entry(eid.to_string())
+                        .or_default()
+                        .push((req_id.clone(), false, idx));
+                }
+            }
+        }
+    }
+
+    // 2. 构建身份缓存（保留非推断态 logical_name、description、requirement_ids 与桥接映射）
+    for eid in &old_rev_el_ids {
+        let Some(el) = doc.elements.get(eid) else {
+            continue;
+        };
+        let is_non_inferred = el
+            .tags
+            .get("semantic_source")
+            .is_none_or(|v| v != "inferred");
+        let meta = PreservedReverseMeta {
+            logical_name: if is_non_inferred {
+                el.logical_name.clone()
+            } else {
+                None
+            },
+            description: if is_non_inferred {
+                el.description.clone()
+            } else {
+                String::new()
+            },
+            requirement_ids: el.requirement_ids.clone(),
+            linked_designs: rev_to_designs.remove(eid).unwrap_or_default(),
+            verified_acs: rev_to_acs.remove(eid).unwrap_or_default(),
+            ooad_objs: rev_to_ooad_objs.remove(eid).unwrap_or_default(),
+            ooad_mems: rev_to_ooad_mems.remove(eid).unwrap_or_default(),
+        };
+
+        if el.kind == SemanticKind::Table {
+            let key = format!("table::{}", el.name.to_ascii_lowercase());
+            cache.by_primary.insert(key, meta);
+        } else {
+            if let Some(sp) = el.source_path.as_deref() {
+                let key = format!("java::{sp}::{}", el.name);
+                cache.by_primary.insert(key, meta.clone());
+            }
+            let fb_key = format!("type::{}", el.name);
+            cache.by_fallback.entry(fb_key).or_insert(meta);
+        }
+    }
+
+    // 3. 识别属于旧 Reversed 空间的图表（绝不误伤任何正向设计图表）
+    let mut old_rev_diag_ids: HashSet<String> = doc
+        .diagrams
+        .iter()
+        .filter(|(_, diag)| {
+            let pkg_rev = diag
+                .owner_package_id
+                .as_deref()
+                .is_some_and(|pid| old_rev_pkg_ids.contains(pid));
+            let owner_el_rev = diag
+                .owner_element_id
+                .as_deref()
+                .is_some_and(|eid| old_rev_el_ids.contains(eid));
+            let node_els: Vec<&str> = diag
+                .nodes
+                .iter()
+                .filter_map(|n| n.element_id.as_deref())
+                .collect();
+            let all_nodes_rev = !node_els.is_empty()
+                && node_els.iter().all(|eid| old_rev_el_ids.contains(*eid));
+            pkg_rev || owner_el_rev || all_nodes_rev
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+
+    loop {
+        let mut added = false;
+        for (id, diag) in &doc.diagrams {
+            if !old_rev_diag_ids.contains(id)
+                && diag
+                    .parent_diagram_id
+                    .as_deref()
+                    .is_some_and(|pid| old_rev_diag_ids.contains(pid))
+            {
+                let has_design_node = diag.nodes.iter().any(|n| {
+                    n.element_id
+                        .as_deref()
+                        .is_some_and(|eid| !old_rev_el_ids.contains(eid))
+                });
+                if !has_design_node && old_rev_diag_ids.insert(id.clone()) {
+                    added = true;
+                }
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+
+    // 4. 清理旧 Reversed 包、元素、关系、图表及悬空引用
+    doc.packages.retain(|p| !old_rev_pkg_ids.contains(&p.id));
+    doc.elements.retain(|id, _| !old_rev_el_ids.contains(id));
+
+    let removed_rel_ids: HashSet<String> = doc
+        .relations
+        .iter()
+        .filter(|(_, r)| {
+            old_rev_el_ids.contains(&r.source_id) || old_rev_el_ids.contains(&r.target_id)
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    doc.relations.retain(|id, _| !removed_rel_ids.contains(id));
+
+    doc.diagrams.retain(|id, _| !old_rev_diag_ids.contains(id));
+    doc.open_diagram_ids
+        .retain(|id| !old_rev_diag_ids.contains(id));
+    if doc
+        .active_diagram_id
+        .as_deref()
+        .is_some_and(|id| old_rev_diag_ids.contains(id))
+    {
+        doc.active_diagram_id = doc.open_diagram_ids.first().cloned();
+    }
+
+    // 清理残留在正向图表与正向元素上的旧逆向引用，保证不变量绝对闭合
+    for diag in doc.diagrams.values_mut() {
+        if diag
+            .owner_package_id
+            .as_deref()
+            .is_some_and(|pid| old_rev_pkg_ids.contains(pid))
+        {
+            diag.owner_package_id = None;
+        }
+        if diag
+            .owner_element_id
+            .as_deref()
+            .is_some_and(|eid| old_rev_el_ids.contains(eid))
+        {
+            diag.owner_element_id = None;
+        }
+        if diag
+            .parent_diagram_id
+            .as_deref()
+            .is_some_and(|pdid| old_rev_diag_ids.contains(pdid))
+        {
+            diag.parent_diagram_id = None;
+        }
+
+        let removed_nodes: HashSet<String> = diag
+            .nodes
+            .iter()
+            .filter(|n| {
+                n.element_id
+                    .as_deref()
+                    .is_some_and(|eid| old_rev_el_ids.contains(eid))
+            })
+            .map(|n| n.id.clone())
+            .collect();
+        if !removed_nodes.is_empty() {
+            diag.nodes.retain(|n| !removed_nodes.contains(&n.id));
+            for n in &mut diag.nodes {
+                if n.parent_node_id
+                    .as_deref()
+                    .is_some_and(|pid| removed_nodes.contains(pid))
+                {
+                    n.parent_node_id = None;
+                }
+            }
+        }
+        diag.edges.retain(|e| {
+            !removed_nodes.contains(&e.source_node_id)
+                && !removed_nodes.contains(&e.target_node_id)
+                && e.relation_id
+                    .as_deref()
+                    .is_none_or(|rid| !removed_rel_ids.contains(rid))
+        });
+    }
+
+    for el in doc.elements.values_mut() {
+        if el
+            .package_id
+            .as_deref()
+            .is_some_and(|pid| old_rev_pkg_ids.contains(pid))
+        {
+            el.package_id = None;
+        }
+        if el
+            .mapped_table_id
+            .as_deref()
+            .is_some_and(|tid| old_rev_el_ids.contains(tid))
+        {
+            el.mapped_table_id = None;
+        }
+        el.realized_by_ids.retain(|id| !old_rev_el_ids.contains(id));
+    }
+
+    for req in doc.requirements.values_mut() {
+        for ac in &mut req.acceptance_criteria {
+            ac.verified_by_element_ids
+                .retain(|id| !old_rev_el_ids.contains(id));
+            ac.verified_by_relation_ids
+                .retain(|id| !removed_rel_ids.contains(id));
+        }
+        for obj in &mut req.ooad.objects {
+            if obj
+                .element_id
+                .as_deref()
+                .is_some_and(|id| old_rev_el_ids.contains(id))
+            {
+                obj.element_id = None;
+            }
+        }
+        for mem in req
+            .ooad
+            .behaviors
+            .iter_mut()
+            .chain(req.ooad.attributes.iter_mut())
+        {
+            if mem
+                .target_element_id
+                .as_deref()
+                .is_some_and(|id| old_rev_el_ids.contains(id))
+            {
+                mem.target_element_id = None;
+            }
+        }
+    }
+
+    cache
+}
+
+fn apply_preserved_meta(
+    doc: &mut ProjectDocument,
+    el: &mut SemanticElement,
+    meta: PreservedReverseMeta,
+) {
+    if let Some(ln) = meta.logical_name {
+        if !ln.trim().is_empty() {
+            el.logical_name = Some(ln);
+            el.tags
+                .insert("semantic_source".to_string(), "enriched".to_string());
+        }
+    }
+    if !meta.description.trim().is_empty() {
+        el.description = meta.description;
+    }
+    for rid in meta.requirement_ids {
+        if doc.requirements.contains_key(&rid) && !el.requirement_ids.contains(&rid) {
+            el.requirement_ids.push(rid);
+        }
+    }
+    for (design_id, bridge_src) in meta.linked_designs {
+        if let Some(design_el) = doc.elements.get_mut(&design_id) {
+            if !design_el.realized_by_ids.contains(&el.id) {
+                design_el.realized_by_ids.push(el.id.clone());
+            }
+            if !design_el.tags.contains_key("bridge_source") {
+                if let Some(src) = bridge_src {
+                    design_el.tags.insert("bridge_source".to_string(), src);
+                }
+            }
+        }
+    }
+    for (req_id, ac_id) in meta.verified_acs {
+        if let Some(req) = doc.requirements.get_mut(&req_id) {
+            if let Some(ac) = req.acceptance_criteria.iter_mut().find(|a| a.id == ac_id) {
+                if !ac.verified_by_element_ids.contains(&el.id) {
+                    ac.verified_by_element_ids.push(el.id.clone());
+                }
+            }
+        }
+    }
+    for (req_id, obj_idx) in meta.ooad_objs {
+        if let Some(req) = doc.requirements.get_mut(&req_id) {
+            if let Some(obj) = req.ooad.objects.get_mut(obj_idx) {
+                obj.element_id = Some(el.id.clone());
+            }
+        }
+    }
+    for (req_id, is_behavior, mem_idx) in meta.ooad_mems {
+        if let Some(req) = doc.requirements.get_mut(&req_id) {
+            let slice = if is_behavior {
+                &mut req.ooad.behaviors
+            } else {
+                &mut req.ooad.attributes
+            };
+            if let Some(mem) = slice.get_mut(mem_idx) {
+                mem.target_element_id = Some(el.id.clone());
+            }
+        }
+    }
+}
+
+/// 自动语义桥接：将正向 `Design` 可编码元素与逆向 `Reversed` 核心代码/表元素高置信匹配并写入 `realized_by_ids`。
+///
+/// 返回本次新建立或补充了桥接映射的正向设计元素数量。
+pub fn auto_bridge_design_and_reversed(doc: &mut ProjectDocument) -> usize {
+    let pkg_names: HashMap<String, String> = doc
+        .packages
+        .iter()
+        .map(|p| (p.id.clone(), p.name.to_ascii_lowercase()))
+        .collect();
+
+    let design_ids: Vec<String> = doc
+        .elements
+        .values()
+        .filter(|el| {
+            !is_reversed_element(doc, el)
+                && matches!(
+                    el.kind,
+                    SemanticKind::Class
+                        | SemanticKind::Interface
+                        | SemanticKind::AbstractClass
+                        | SemanticKind::Service
+                        | SemanticKind::ValueObject
+                        | SemanticKind::Enum
+                        | SemanticKind::Component
+                        | SemanticKind::Port
+                        | SemanticKind::Table
+                        | SemanticKind::ErEntity
+                )
+        })
+        .map(|el| el.id.clone())
+        .collect();
+
+    let reversed_candidates: Vec<SemanticElement> = doc
+        .elements
+        .values()
+        .filter(|el| {
+            is_reversed_element(doc, el)
+                && is_reversed_core_kind(el.kind)
+                && el.tags.get("folded_noise").is_none_or(|v| v != "true")
+        })
+        .cloned()
+        .collect();
+
+    if design_ids.is_empty() || reversed_candidates.is_empty() {
+        return 0;
+    }
+
+    const CONFIDENCE_THRESHOLD: i32 = 55;
+    let mut newly_bridged_count = 0usize;
+
+    for did in design_ids {
+        let Some(design_el) = doc.elements.get(&did).cloned() else {
+            continue;
+        };
+        let d_pkg = design_el
+            .package_id
+            .as_deref()
+            .and_then(|pid| pkg_names.get(pid))
+            .map(String::as_str)
+            .unwrap_or("");
+
+        let mut scored: Vec<(i32, &str)> = reversed_candidates
+            .iter()
+            .filter_map(|rev| {
+                let s = score_design_reversed_match(&design_el, d_pkg, rev);
+                (s >= CONFIDENCE_THRESHOLD).then_some((s, rev.id.as_str()))
+            })
+            .collect();
+
+        if scored.is_empty() {
+            continue;
+        }
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        let top_score = scored[0].0;
+        let selected_ids: Vec<String> = scored
+            .into_iter()
+            .filter(|(s, _)| *s >= top_score - 15)
+            .take(3)
+            .map(|(_, id)| id.to_string())
+            .collect();
+
+        if let Some(mut_el) = doc.elements.get_mut(&did) {
+            let was_empty = mut_el.realized_by_ids.is_empty();
+            let mut added = false;
+            for rid in selected_ids {
+                if !mut_el.realized_by_ids.contains(&rid) {
+                    mut_el.realized_by_ids.push(rid);
+                    added = true;
+                }
+            }
+            if added {
+                newly_bridged_count += 1;
+                if was_empty && !mut_el.tags.contains_key("bridge_source") {
+                    mut_el
+                        .tags
+                        .insert("bridge_source".to_string(), "auto".to_string());
+                }
+            }
+        }
+    }
+
+    newly_bridged_count
+}
+
+fn score_design_reversed_match(
+    design: &SemanticElement,
+    design_pkg_name: &str,
+    rev: &SemanticElement,
+) -> i32 {
+    let mut score = 0i32;
+
+    let d_is_table = matches!(design.kind, SemanticKind::Table | SemanticKind::ErEntity);
+    let r_is_table = rev.kind == SemanticKind::Table;
+    let d_is_enum = design.kind == SemanticKind::Enum;
+    let r_is_enum = rev.kind == SemanticKind::Enum;
+    let d_is_code = !d_is_table && !d_is_enum;
+    let r_is_code = !r_is_table && !r_is_enum;
+
+    // 1. 类型大类兼容性加权
+    if d_is_table && r_is_table {
+        score += 20;
+    } else if d_is_enum && r_is_enum {
+        score += 20;
+    } else if d_is_code && r_is_code {
+        score += 15;
+    }
+
+    // 2. 表名去前缀规范化匹配
+    let d_tbl = normalize_table_stem(&design.name);
+    let r_tbl = normalize_table_stem(&rev.name);
+    if !d_tbl.is_empty() && d_tbl == r_tbl {
+        score += if d_is_table || r_is_table { 100 } else { 85 };
+    }
+
+    // 3. Java 类型去前后缀词根匹配
+    let d_stems = extract_code_stems(&design.name);
+    let r_stems = extract_code_stems(&rev.name);
+    let d_joined = d_stems.join("");
+    let r_joined = r_stems.join("");
+    if !d_joined.is_empty() && d_joined == r_joined {
+        score += 90;
+    } else if !d_stems.is_empty() && !r_stems.is_empty() {
+        let d_set: HashSet<&str> = d_stems.iter().map(String::as_str).collect();
+        let r_set: HashSet<&str> = r_stems.iter().map(String::as_str).collect();
+        let overlap = d_set.intersection(&r_set).count();
+        if overlap >= 2 {
+            score += 45 + (overlap as i32) * 12;
+        } else if overlap == 1 {
+            let max_len = d_set.len().max(r_set.len());
+            let shared = d_set.intersection(&r_set).next().copied().unwrap_or("");
+            if max_len <= 2 && shared.len() >= 4 {
+                score += 45;
+            } else if shared.len() >= 4 {
+                score += 25;
+            }
+        }
+    }
+
+    // 4. 中文 logical_name 业务双字词与主题群匹配
+    let d_zh = design.logical_name.as_deref().unwrap_or("");
+    let r_zh = rev.logical_name.as_deref().unwrap_or("");
+    if !d_zh.trim().is_empty() && !r_zh.trim().is_empty() {
+        let d_grams = extract_zh_bigrams(d_zh);
+        let r_grams = extract_zh_bigrams(r_zh);
+        let zh_overlap = d_grams.intersection(&r_grams).count();
+        if zh_overlap >= 2 {
+            score += 35 + (zh_overlap as i32) * 12;
+        } else if zh_overlap == 1 {
+            score += 22;
+        }
+
+        let theme_hits = count_shared_business_themes(d_zh, r_zh);
+        if theme_hits >= 2 {
+            score += 55;
+        } else if theme_hits == 1 {
+            score += 35;
+        }
+    }
+
+    // 5. 子域关键词加权
+    if let Some(rev_dom) = rev.tags.get("domain") {
+        let dom_lower = rev_dom.to_ascii_lowercase();
+        if !dom_lower.is_empty()
+            && (design_pkg_name.contains(&dom_lower)
+                || design.name.to_ascii_lowercase().contains(&dom_lower))
+        {
+            score += 10;
+        }
+    }
+
+    score
+}
+
+fn normalize_table_stem(name: &str) -> String {
+    let lower = name.trim().to_ascii_lowercase();
+    let stripped = lower
+        .strip_prefix("tb_")
+        .or_else(|| lower.strip_prefix("tbl_"))
+        .or_else(|| lower.strip_prefix("t_"))
+        .unwrap_or(&lower);
+    let mut s = stripped.replace('_', "");
+    for suf in ["entity", "table", "po", "do"] {
+        if let Some(head) = s.strip_suffix(suf) {
+            if head.len() >= 3 {
+                s = head.to_string();
+                break;
+            }
+        }
+    }
+    s
+}
+
+fn extract_code_stems(name: &str) -> Vec<String> {
+    let mut s = name.trim();
+    if s.starts_with('I') && s.chars().nth(1).is_some_and(|c| c.is_ascii_uppercase()) {
+        s = &s[1..];
+    }
+    for suf in [
+        "ServiceImpl",
+        "Controller",
+        "Application",
+        "Repository",
+        "Service",
+        "Adapter",
+        "Handler",
+        "Manager",
+        "Provider",
+        "Gateway",
+        "Client",
+        "Entity",
+        "Mapper",
+        "Store",
+        "Port",
+        "Impl",
+        "Dto",
+        "DTO",
+        "Vo",
+        "VO",
+    ] {
+        if let Some(head) = s.strip_suffix(suf) {
+            if !head.is_empty() {
+                s = head;
+                break;
+            }
+        }
+    }
+    split_identifier_tokens(s)
+        .into_iter()
+        .map(|t| t.to_ascii_lowercase())
+        .filter(|t| {
+            !t.is_empty()
+                && !matches!(
+                    t.as_str(),
+                    "t" | "tb" | "tbl" | "base" | "common" | "default" | "simple" | "info" | "data"
+                )
+        })
+        .collect()
+}
+
+fn extract_zh_bigrams(raw: &str) -> HashSet<String> {
+    const STOP_WORDS: &[&str] = &[
+        "控制器",
+        "应用服务",
+        "仓储映射",
+        "持久化",
+        "处理器",
+        "服务",
+        "管理",
+        "平台",
+        "系统",
+        "接口",
+        "数据",
+        "记录",
+        "信息",
+        "配置",
+        "中心",
+        "模块",
+        "领域",
+        "实体",
+        "存储",
+        "对象",
+        "状态",
+        "枚举",
+        "功能",
+        "业务",
+        "操作",
+        "表",
+        "端",
+    ];
+    let mut cleaned = raw.to_string();
+    for sw in STOP_WORDS {
+        cleaned = cleaned.replace(sw, " ");
+    }
+
+    let mut bigrams = HashSet::new();
+    let mut run: Vec<char> = Vec::new();
+    let flush_run = |chars: &mut Vec<char>, out: &mut HashSet<String>| {
+        if chars.len() >= 2 {
+            for w in chars.windows(2) {
+                out.insert(w.iter().collect());
+            }
+        }
+        chars.clear();
+    };
+    for ch in cleaned.chars() {
+        if ('\u{4E00}'..='\u{9FFF}').contains(&ch) {
+            run.push(ch);
+        } else {
+            flush_run(&mut run, &mut bigrams);
+        }
+    }
+    flush_run(&mut run, &mut bigrams);
+    bigrams
+}
+
+fn count_shared_business_themes(a: &str, b: &str) -> usize {
+    const THEMES: &[&[&str]] = &[
+        &["跌倒", "告警", "风险", "预警", "SOS", "sos", "求助", "应急", "报警"],
+        &["语音", "关怀", "陪伴", "对话", "聊天", "智能体"],
+        &["监护", "家庭", "亲情", "家属", "照护", "联系人"],
+        &["账号", "账户", "认证", "会话", "登录", "身份", "隐私"],
+        &["设备", "机器人", "固件", "OTA", "ota", "硬件", "绑定", "指令"],
+        &["支付", "订单", "会员", "权益", "积分", "交易", "退款", "兑换", "配额"],
+        &["提醒", "日程", "通知", "消息", "推送", "投递"],
+        &["健康", "舌象", "评估", "档案", "报告", "采集"],
+        &["内容", "活动", "社群", "拼团", "推荐", "广告"],
+    ];
+    let a_lower = a.to_ascii_lowercase();
+    let b_lower = b.to_ascii_lowercase();
+    THEMES
+        .iter()
+        .filter(|kws| {
+            kws.iter().any(|k| a_lower.contains(&k.to_ascii_lowercase()))
+                && kws.iter().any(|k| b_lower.contains(&k.to_ascii_lowercase()))
+        })
+        .count()
+}
+
+/// 一键纳管野生代码元素至正向设计空间，并记录支持原子回滚的事务快照。
+///
+/// 返回 `(本次实际新纳管数量, 事务日志 journal_id)`。
+pub fn promote_shadow_elements_to_design(
+    doc: &mut ProjectDocument,
+    reversed_element_ids: &[String],
+    target_package_id: Option<&str>,
+    create_requirement: bool,
+) -> Result<(usize, Option<String>), ProjectError> {
+    if reversed_element_ids.is_empty() {
+        return Ok((0, None));
+    }
+
+    let mut unique_ids: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for raw_id in reversed_element_ids {
+        let el = doc.elements.get(raw_id).ok_or_else(|| {
+            ProjectError::NotFound(format!("未找到逆向代码元素 `{raw_id}`"))
+        })?;
+        if !is_reversed_element(doc, el) {
+            return Err(ProjectError::BatchError(format!(
+                "元素 `{raw_id}` ({}) 不属于逆向代码空间，无需纳管",
+                el.name
+            )));
+        }
+        if seen.insert(raw_id.clone()) {
+            unique_ids.push(raw_id.clone());
+        }
+    }
+
+    if let Some(pkg_id) = target_package_id {
+        let pkg = doc
+            .packages
+            .iter()
+            .find(|p| p.id == pkg_id)
+            .ok_or_else(|| ProjectError::NotFound(format!("目标正向包 `{pkg_id}` 不存在")))?;
+        if is_reversed_package(doc, pkg) {
+            return Err(ProjectError::BatchError(format!(
+                "目标包 `{pkg_id}` ({}) 属于逆向代码空间，不能作为纳管目标包",
+                pkg.name
+            )));
+        }
+    }
+
+    // 捕获变更前紧凑快照以支持 rollback_journal 原子回滚
+    let mut snap_doc = doc.clone();
+    snap_doc.journal.clear();
+    let before_snapshot = serde_json::to_string(&snap_doc)?;
+
+    let mut working = doc.clone();
+
+    let dest_pkg_id = match target_package_id {
+        Some(pid) => pid.to_string(),
+        None => {
+            if let Some(existing) = working
+                .packages
+                .iter()
+                .find(|p| p.name == "08_promoted_design" && !is_reversed_package(&working, p))
+            {
+                existing.id.clone()
+            } else {
+                let new_pid = working.allocate_id("pkg");
+                working.packages.push(PackageNode {
+                    id: new_pid.clone(),
+                    name: "08_promoted_design".to_string(),
+                    logical_name: Some("纳管现状设计包".to_string()),
+                    parent_id: None,
+                    language: Some("java".to_string()),
+                    module_root: None,
+                    layer: Some(ModelLayer::Design),
+                });
+                new_pid
+            }
+        }
+    };
+
+    let already_bridged_rev_ids: HashSet<String> = working
+        .elements
+        .values()
+        .filter(|el| !is_reversed_element(&working, el))
+        .flat_map(|el| el.realized_by_ids.iter().cloned())
+        .collect();
+
+    let mut existing_req_codes: HashSet<String> = working
+        .requirements
+        .values()
+        .map(|r| r.code.clone())
+        .collect();
+    let mut next_asis_num = 1usize;
+
+    let mut promoted_count = 0usize;
+    let mut affected_element_ids: Vec<String> = Vec::new();
+
+    for rev_id in unique_ids {
+        if already_bridged_rev_ids.contains(&rev_id) {
+            continue;
+        }
+        let rev_el = working.elements[&rev_id].clone();
+        let new_design_id = working.allocate_id("el");
+
+        let mut design_el = SemanticElement::minimal(&new_design_id, rev_el.kind, &rev_el.name);
+        design_el.logical_name = rev_el.logical_name.clone();
+        design_el.package_id = Some(dest_pkg_id.clone());
+        design_el.code = rev_el.code.clone();
+        design_el.stereotypes = rev_el.stereotypes.clone();
+        design_el.description = if rev_el.description.trim().is_empty() {
+            format!("纳管逆向现状实现 `{}`", rev_el.name)
+        } else {
+            rev_el.description.clone()
+        };
+        design_el.attributes = rev_el.attributes.clone();
+        design_el.operations = rev_el.operations.clone();
+        design_el.columns = rev_el.columns.clone();
+        design_el.enum_literals = rev_el.enum_literals.clone();
+        design_el.state_behaviors = rev_el.state_behaviors.clone();
+        design_el.origin = Some(ModelLayer::Design);
+        design_el.realized_by_ids = vec![rev_id.clone()];
+        design_el.agent_added = true;
+        design_el
+            .tags
+            .insert("bridge_source".to_string(), "promoted".to_string());
+
+        if create_requirement {
+            let req_code = loop {
+                let cand = format!("REQ-ASIS-{next_asis_num:03}");
+                next_asis_num += 1;
+                if existing_req_codes.insert(cand.clone()) {
+                    break cand;
+                }
+            };
+            let req_id = working.allocate_id("req");
+            let ac_id = working.allocate_id("ac");
+            let title_label = rev_el.logical_name.as_deref().unwrap_or(&rev_el.name);
+            working.requirements.insert(
+                req_id.clone(),
+                RequirementSpec {
+                    id: req_id.clone(),
+                    code: req_code,
+                    category: RequirementCategory::Functional,
+                    priority: RequirementPriority::P1,
+                    status: RequirementStatus::Confirmed,
+                    title: format!("纳管现状能力：{title_label}"),
+                    description: format!(
+                        "从逆向代码元素 `{}` ({}) 自动纳管补齐的正向需求基线。",
+                        rev_el.name,
+                        rev_el.source_path.as_deref().unwrap_or("DB/Schema")
+                    ),
+                    probe_dimension: None,
+                    gap_note: None,
+                    source_clause_ids: Vec::new(),
+                    acceptance_criteria: vec![AcceptanceCriterion {
+                        id: ac_id,
+                        code: "AC-01".to_string(),
+                        description: format!("由现状实现 `{}` 及其桥接设计元素印证", rev_el.name),
+                        verified_by_element_ids: vec![new_design_id.clone()],
+                        verified_by_relation_ids: Vec::new(),
+                    }],
+                    ooad: Default::default(),
+                    stakeholder: None,
+                },
+            );
+            design_el.requirement_ids.push(req_id);
+        }
+
+        working.elements.insert(new_design_id.clone(), design_el);
+        affected_element_ids.push(new_design_id);
+        promoted_count += 1;
+    }
+
+    if promoted_count == 0 {
+        return Ok((0, None));
+    }
+
+    working
+        .validate_invariants()
+        .map_err(ProjectError::InvariantViolation)?;
+
+    let journal_id = working.allocate_id("jrn");
+    working.journal.push(JournalEntry {
+        id: journal_id.clone(),
+        timestamp: current_utc_timestamp(),
+        actor: JournalActor::Agent,
+        summary: format!("一键纳管 {promoted_count} 个野生代码元素至正向设计"),
+        ops_count: promoted_count,
+        affected_diagram_ids: Vec::new(),
+        affected_element_ids,
+        before_snapshot: Some(before_snapshot),
+    });
+    if working.journal.len() > 30 {
+        let excess = working.journal.len() - 30;
+        working.journal.drain(0..excess);
+    }
+
+    *doc = working;
+    Ok((promoted_count, Some(journal_id)))
 }

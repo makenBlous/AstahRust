@@ -5,6 +5,7 @@ import {
   BUILTIN_REQ_VIEW_ID,
   buildCreateDiagramOps,
   buildCreatePackageOps,
+  buildDesignContractMarkdown,
   buildDiagramBreadcrumbs,
   buildMatrixRowLinksMap,
   buildMindMapBezierGeometry,
@@ -16,6 +17,8 @@ import {
   buildDeleteElementOp,
   buildRoundedPolylinePath,
   buildToggleRequirementBindingOp,
+  computeBrowserArchitectureGap,
+  computeBrowserTraceability,
   computeDiagramContentBounds,
   computeEdgeLabelPlacements,
   computeSequenceMessageNumbers,
@@ -212,8 +215,31 @@ describe("workbenchHelpers", () => {
           total_acceptance_criteria: 0,
           verified_acceptance_criteria: 0,
           ac_verification_rate: 1,
+          code_landed_requirements: 0,
+          code_partial_requirements: 0,
+          code_landing_rate: 0,
         },
         rows: [],
+      },
+      gap_report: {
+        summary: {
+          has_reversed_layer: false,
+          design_codable_total: 0,
+          design_realized_count: 0,
+          design_unimplemented_count: 0,
+          design_drift_count: 0,
+          design_realization_rate: 0,
+          reversed_core_total: 0,
+          reversed_mapped_count: 0,
+          reversed_shadow_count: 0,
+          shadow_subdomain_count: 0,
+          requirement_code_landed_count: 0,
+          requirement_code_landing_rate: 0,
+        },
+        unimplemented_designs: [],
+        shadow_subdomains: [],
+        shadow_code_items: [],
+        contract_drifts: [],
       },
       project: {
         schema_version: 2,
@@ -1687,6 +1713,9 @@ describe("workbenchHelpers", () => {
         total_acceptance_criteria: 1,
         verified_acceptance_criteria: 1,
         ac_verification_rate: 1,
+        code_landed_requirements: 0,
+        code_partial_requirements: 0,
+        code_landing_rate: 0,
       },
       rows: [
         {
@@ -1705,6 +1734,8 @@ describe("workbenchHelpers", () => {
               diagram_ids: ["d-cls"],
             },
           ],
+          code_elements: [],
+          code_status: "not_reversed",
           missing_ooad_members: [],
           ac_total: 1,
           ac_verified: 1,
@@ -1756,5 +1787,215 @@ describe("workbenchHelpers", () => {
       namingMode: "logical",
     });
     assert.equal(sysmlReqLabel, "«satisfy»");
+  });
+
+  it("computeBrowserTraceability 与 computeBrowserArchitectureGap 正确识别双空间落地率、未编码缺口、野生代码与契约偏离", () => {
+    const doc: ProjectDocument = {
+      schema_version: 2,
+      id: "proj-dual",
+      name: "DualSpace",
+      description: "",
+      next_seq: 100,
+      source_documents: {},
+      glossary: {},
+      requirements: {
+        "req-1": {
+          id: "req-1",
+          code: "FR-01",
+          category: "functional",
+          priority: "P0",
+          status: "confirmed",
+          title: "订单服务",
+          description: "创建与取消订单",
+          source_clause_ids: [],
+          acceptance_criteria: [],
+          ooad: { objects: [], behaviors: [], attributes: [], metrics: [] },
+        },
+        "req-2": {
+          id: "req-2",
+          code: "FR-02",
+          category: "functional",
+          priority: "P1",
+          status: "confirmed",
+          title: "优惠券服务",
+          description: "核销优惠券",
+          source_clause_ids: [],
+          acceptance_criteria: [],
+          ooad: { objects: [], behaviors: [], attributes: [], metrics: [] },
+        },
+      },
+      packages: [
+        {
+          id: "pkg-des",
+          name: "01_domain",
+          logical_name: "正向设计",
+          parent_id: null,
+          layer: "design",
+        },
+        {
+          id: "pkg-rev-root",
+          name: "90_code_reality",
+          logical_name: "代码现状",
+          parent_id: null,
+          layer: "reversed",
+        },
+        {
+          id: "pkg-rev-order",
+          name: "order",
+          logical_name: "订单与交易域",
+          parent_id: "pkg-rev-root",
+          layer: "reversed",
+        },
+      ],
+      elements: {
+        "el-des-order": {
+          id: "el-des-order",
+          kind: "service",
+          name: "OrderService",
+          logical_name: "订单服务",
+          package_id: "pkg-des",
+          stereotypes: ["service"],
+          description: "订单领域服务",
+          attributes: [],
+          operations: [
+            {
+              visibility: "public",
+              name: "createOrder",
+              params: [],
+              return_type: "void",
+            },
+            {
+              visibility: "public",
+              name: "cancelOrder",
+              params: [],
+              return_type: "void",
+            },
+          ],
+          columns: [],
+          enum_literals: [],
+          state_behaviors: null,
+          requirement_ids: ["req-1"],
+          origin: "design",
+          realized_by_ids: ["el-rev-order"],
+          tags: {},
+          agent_added: false,
+        },
+        "el-des-coupon": {
+          id: "el-des-coupon",
+          kind: "service",
+          name: "CouponService",
+          logical_name: "优惠券服务",
+          package_id: "pkg-des",
+          stereotypes: ["service"],
+          description: "待编码优惠券服务",
+          attributes: [],
+          operations: [
+            {
+              visibility: "public",
+              name: "redeem",
+              params: [],
+              return_type: "void",
+            },
+          ],
+          columns: [],
+          enum_literals: [],
+          state_behaviors: null,
+          requirement_ids: ["req-2"],
+          origin: "design",
+          realized_by_ids: [],
+          tags: {},
+          agent_added: false,
+        },
+        "el-rev-order": {
+          id: "el-rev-order",
+          kind: "service",
+          name: "OrderService",
+          logical_name: "订单服务",
+          package_id: "pkg-rev-order",
+          stereotypes: [],
+          description: "",
+          attributes: [],
+          operations: [
+            {
+              visibility: "public",
+              name: "createOrder",
+              params: [],
+              return_type: "void",
+            },
+          ],
+          columns: [],
+          enum_literals: [],
+          state_behaviors: null,
+          requirement_ids: [],
+          source_path: "com/demo/order/OrderService.java",
+          origin: "reversed",
+          tags: { domain: "order" },
+          agent_added: false,
+        },
+        "el-rev-ctrl": {
+          id: "el-rev-ctrl",
+          kind: "class",
+          name: "OrderController",
+          logical_name: "订单控制器",
+          package_id: "pkg-rev-order",
+          stereotypes: [],
+          description: "",
+          attributes: [],
+          operations: [
+            {
+              visibility: "public",
+              name: "submit",
+              params: [],
+              return_type: "void",
+              endpoint: "POST /api/orders/create",
+            },
+          ],
+          columns: [],
+          enum_literals: [],
+          state_behaviors: null,
+          requirement_ids: [],
+          source_path: "com/demo/order/OrderController.java",
+          origin: "reversed",
+          tags: { domain: "order" },
+          agent_added: false,
+        },
+      },
+      relations: {},
+      diagrams: {
+        "diag-des": makeDiagram("diag-des", "class", "正向类图", "L1"),
+      },
+      open_diagram_ids: ["diag-des"],
+      journal: [],
+    };
+
+    const trace = computeBrowserTraceability(doc);
+    assert.equal(trace.metrics.code_landed_requirements, 1);
+    assert.equal(trace.metrics.code_landing_rate, 0.5);
+    const fr01 = trace.rows.find((r) => r.code === "FR-01");
+    const fr02 = trace.rows.find((r) => r.code === "FR-02");
+    assert.equal(fr01?.code_status, "landed");
+    assert.deepEqual(
+      fr01?.code_elements.map((e) => e.element_id),
+      ["el-rev-order"]
+    );
+    assert.equal(fr02?.code_status, "unimplemented");
+
+    const gap = computeBrowserArchitectureGap(doc);
+    assert.equal(gap.summary.has_reversed_layer, true);
+    assert.equal(gap.summary.design_codable_total, 2);
+    assert.equal(gap.summary.design_realized_count, 1);
+    assert.equal(gap.summary.design_unimplemented_count, 1);
+    assert.equal(gap.summary.reversed_shadow_count, 1);
+    assert.equal(gap.summary.design_drift_count, 1);
+    assert.equal(gap.unimplemented_designs[0].design_element_id, "el-des-coupon");
+    assert.equal(gap.shadow_code_items[0].reversed_element_id, "el-rev-ctrl");
+    assert.deepEqual(gap.contract_drifts[0].missing_in_code, [
+      "method:cancelOrder()",
+    ]);
+
+    const md = buildDesignContractMarkdown(doc, gap.unimplemented_designs[0]);
+    assert.ok(md.includes("CouponService"));
+    assert.ok(md.includes("FR-02"));
+    assert.ok(md.includes("redeem()"));
   });
 });

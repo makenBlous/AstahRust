@@ -9,7 +9,7 @@ use std::path::Path;
 use astahrust_model::{
     parse_member_dsl, AcceptanceCriterion, AttributeDef, ColumnDef, DiagramDocument, DiagramKind,
     DiagramLevel, EdgePresentation, EdgeRouteStyle, ErDisplayMode, GlossaryTerm, JournalActor,
-    JournalEntry, NodePresentation, NodeViewOptions, OoadExtraction, OoadMemberKind,
+    JournalEntry, ModelLayer, NodePresentation, NodeViewOptions, OoadExtraction, OoadMemberKind,
     OperationDef, PackageNode, ParsedMember, Point2D, ProjectDocument, RelationEnd, RelationKind,
     RequirementCategory, RequirementPriority, RequirementSpec, RequirementStatus, SemanticElement,
     SemanticKind, SemanticRelation, SourceClause, SourceDocument, SourceFormat, StateBehaviors,
@@ -56,6 +56,8 @@ pub enum BatchOp {
         language: Option<String>,
         #[serde(default)]
         module_root: Option<String>,
+        #[serde(default)]
+        layer: Option<ModelLayer>,
     },
     DeletePackage {
         id: String,
@@ -191,6 +193,10 @@ pub enum BatchOp {
         source_path: Option<String>,
         #[serde(default)]
         mapped_table_id: Option<String>,
+        #[serde(default)]
+        origin: Option<ModelLayer>,
+        #[serde(default)]
+        realized_by_ids: Option<Vec<String>>,
         #[serde(default)]
         agent_added: bool,
     },
@@ -548,6 +554,7 @@ fn execute_single_op(
             parent_id,
             language,
             module_root,
+            layer,
         } => {
             let pid = resolve_opt(parent_id, ref_map)?;
             let target_id = resolve_or_alloc_id(doc, id, "pkg", ref_id, ref_map, created_ids)?;
@@ -563,6 +570,9 @@ fn execute_single_op(
                 if module_root.is_some() {
                     pkg.module_root = module_root;
                 }
+                if layer.is_some() {
+                    pkg.layer = layer;
+                }
             } else {
                 doc.packages.push(PackageNode {
                     id: target_id,
@@ -571,6 +581,7 @@ fn execute_single_op(
                     parent_id: pid,
                     language,
                     module_root,
+                    layer,
                 });
             }
         }
@@ -874,6 +885,8 @@ fn execute_single_op(
             requirement_ids,
             source_path,
             mapped_table_id,
+            origin,
+            realized_by_ids,
             agent_added,
         } => {
             let target_id = resolve_or_alloc_id(doc, id, "el", ref_id, ref_map, created_ids)?;
@@ -884,11 +897,17 @@ fn execute_single_op(
                 op.requirement_ids =
                     resolve_vec(std::mem::take(&mut op.requirement_ids), ref_map)?;
             }
-            let tags = doc
-                .elements
-                .get(&target_id)
-                .map(|existing| existing.tags.clone())
+            let existing = doc.elements.get(&target_id);
+            let tags = existing
+                .map(|e| e.tags.clone())
                 .unwrap_or_default();
+            let resolved_origin = origin.or_else(|| existing.and_then(|e| e.origin));
+            let resolved_realized = match realized_by_ids {
+                Some(ids) => resolve_vec(ids, ref_map)?,
+                None => existing
+                    .map(|e| e.realized_by_ids.clone())
+                    .unwrap_or_default(),
+            };
 
             doc.elements.insert(
                 target_id.clone(),
@@ -909,6 +928,8 @@ fn execute_single_op(
                     requirement_ids: req_ids,
                     source_path,
                     mapped_table_id: resolved_mapped_table_id,
+                    origin: resolved_origin,
+                    realized_by_ids: resolved_realized,
                     tags,
                     agent_added,
                 },
@@ -917,16 +938,23 @@ fn execute_single_op(
         }
         BatchOp::DeleteElement { id } => {
             let target_id = resolve_str(&id, ref_map)?;
+            let related_refs: Vec<String> = doc
+                .elements
+                .iter()
+                .filter(|(eid, el)| {
+                    eid.as_str() != target_id.as_str()
+                        && (el.mapped_table_id.as_deref() == Some(target_id.as_str())
+                            || el.realized_by_ids.iter().any(|rid| rid == &target_id))
+                })
+                .map(|(eid, _)| eid.clone())
+                .collect();
             if !doc.delete_element_cascade(&target_id) {
                 return Err(ProjectError::NotFound(format!(
                     "语义元素 `{target_id}` 不存在"
                 )));
             }
-            for el in doc.elements.values_mut() {
-                if el.mapped_table_id.as_deref() == Some(target_id.as_str()) {
-                    el.mapped_table_id = None;
-                    affected_elements.insert(el.id.clone());
-                }
+            for eid in related_refs {
+                affected_elements.insert(eid);
             }
             affected_elements.insert(target_id);
         }

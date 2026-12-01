@@ -7,14 +7,19 @@
  */
 
 import type {
+  ArchitectureGapReport,
   BatchOp,
+  CodeLandingStatus,
   DiagramDocument,
   DiagramKind,
   DiagramLevel,
   EdgePresentation,
+  MappedContractDrift,
   NamingMode,
   NodePresentation,
   NodeViewOptions,
+  OoadMemberKind,
+  PackageNode,
   ParsedMember,
   Point2D,
   ProjectDocument,
@@ -24,9 +29,13 @@ import type {
   SemanticKind,
   SemanticRelation,
   SessionSnapshot,
+  ShadowCodeItem,
+  ShadowSubdomainSummary,
+  TraceElementRef,
   TraceabilityReport,
+  TraceabilityRow,
+  UnimplementedDesignGap,
   WorkbenchSelection,
-  OoadMemberKind,
 } from "../types/model";
 import {
   ALL_DIAGRAM_KINDS,
@@ -1912,7 +1921,7 @@ export function buildDeleteElementOp(elementId: string): BatchOp {
   };
 }
 
-/** 构建完整 UpsertElement 载荷（保留未修改字段） */
+/** 构建完整 UpsertElement 载荷（保留未修改字段与双空间桥接契约） */
 export function buildUpsertElementOp(
   element: SemanticElement,
   patch: Partial<Omit<SemanticElement, "id" | "tags">>
@@ -1942,6 +1951,19 @@ export function buildUpsertElementOp(
         ? patch.state_behaviors
         : (element.state_behaviors ?? null),
     requirement_ids: patch.requirement_ids ?? element.requirement_ids,
+    source_path:
+      patch.source_path !== undefined
+        ? patch.source_path
+        : (element.source_path ?? null),
+    mapped_table_id:
+      patch.mapped_table_id !== undefined
+        ? patch.mapped_table_id
+        : (element.mapped_table_id ?? null),
+    origin:
+      patch.origin !== undefined ? patch.origin : (element.origin ?? null),
+    ...(patch.realized_by_ids !== undefined
+      ? { realized_by_ids: patch.realized_by_ids }
+      : {}),
     agent_added: patch.agent_added ?? element.agent_added,
   };
 }
@@ -2587,9 +2609,15 @@ export function buildMatrixRowLinksMap(
     }
 
     // 补充直接绑定了 requirement_id 的其余设计元素与测试用例
+    const hasReversed = hasReversedLayer(project);
+    const hasDesign = allElements.some(
+      (el) => !isReversedElement(project, el) && !isNonDesignAnnotationKind(el.kind)
+    );
+    const dualSpace = hasReversed && hasDesign;
     const boundReqNodeElementIds: string[] = [];
     for (const el of allElements) {
       if (!el.requirement_ids.includes(row.requirement_id)) continue;
+      if (dualSpace && isReversedElement(project, el)) continue;
       if (el.kind === "test_case") {
         if (!testCaseMap.has(el.id)) {
           testCaseMap.set(
@@ -2650,4 +2678,870 @@ export function buildMatrixRowLinksMap(
   }
 
   return result;
+}
+
+// ============================================================================
+// 双空间（Design vs Reversed）判别与浏览器预览追溯 / 差距分析计算
+// ============================================================================
+
+const DESIGN_CODABLE_KINDS = new Set<SemanticKind>([
+  "class",
+  "interface",
+  "abstract_class",
+  "service",
+  "value_object",
+  "enum",
+  "table",
+  "er_entity",
+]);
+
+const REVERSED_CORE_KINDS = new Set<SemanticKind>([
+  "class",
+  "interface",
+  "abstract_class",
+  "service",
+  "value_object",
+  "enum",
+  "table",
+]);
+
+const NON_DESIGN_ANNOTATION_KINDS = new Set<SemanticKind>([
+  "requirement",
+  "test_case",
+  "mind_topic",
+  "note",
+  "text",
+]);
+
+const TRACE_FLOW_ELEMENT_KINDS = new Set<SemanticKind>([
+  "actor",
+  "use_case",
+  "system_boundary",
+  "lifeline",
+  "combined_fragment",
+  "action",
+  "decision",
+  "fork_join",
+  "swimlane",
+  "initial_node",
+  "final_node",
+  "object_node",
+  "process",
+  "external_entity",
+  "data_store",
+]);
+
+const TRACE_MODEL_DB_ELEMENT_KINDS = new Set<SemanticKind>([
+  "class",
+  "interface",
+  "abstract_class",
+  "enum",
+  "service",
+  "value_object",
+  "component",
+  "node",
+  "artifact",
+  "port",
+  "state",
+  "initial_state",
+  "final_state",
+  "choice_state",
+  "table",
+  "er_domain",
+  "er_entity",
+  "er_attribute",
+  "er_relationship",
+]);
+
+const TRACE_FLOW_DIAGRAM_KINDS = new Set<DiagramKind>([
+  "use-case",
+  "data-flow",
+  "sequence",
+  "activity",
+  "communication",
+  "timing",
+]);
+
+const TRACE_MODEL_DB_DIAGRAM_KINDS = new Set<DiagramKind>([
+  "class",
+  "component",
+  "deployment",
+  "composite-structure",
+  "state-machine",
+  "entity-relationship",
+]);
+
+const DOMAIN_ZH_LABELS: Record<string, string> = {
+  auth: "认证与身份授权域",
+  account: "账户与身份域",
+  subject: "照护主体域",
+  alert: "告警与处置域",
+  device: "智能设备域",
+  agent: "AI 智能体与记忆域",
+  order: "订单与交易域",
+  payment: "支付与结算域",
+  quota: "配额与权益域",
+  product: "产品与定价域",
+  points: "积分与兑换域",
+  referral: "推荐与裂变域",
+  social: "社交匹配与陪伴域",
+  tongue: "舌象采集与报告域",
+  core: "核心基础域",
+  infra: "基础设施与配置支持",
+};
+
+function isNonDesignAnnotationKind(kind: SemanticKind): boolean {
+  return NON_DESIGN_ANNOTATION_KINDS.has(kind);
+}
+
+/** 判断包是否属于逆向代码空间（沿 parent_id 向上追溯并防环） */
+export function isReversedPackage(
+  doc: ProjectDocument,
+  pkg: PackageNode
+): boolean {
+  if (pkg.layer === "reversed" || pkg.name === "90_code_reality") {
+    return true;
+  }
+  if (pkg.layer === "design") {
+    return false;
+  }
+  const pkgMap = new Map<string, PackageNode>();
+  for (const p of doc.packages ?? []) {
+    pkgMap.set(p.id, p);
+  }
+  const visited = new Set<string>([pkg.id]);
+  let cur = pkg.parent_id ?? null;
+  while (cur) {
+    if (visited.has(cur)) break;
+    visited.add(cur);
+    const parent = pkgMap.get(cur);
+    if (!parent) break;
+    if (parent.layer === "reversed" || parent.name === "90_code_reality") {
+      return true;
+    }
+    if (parent.layer === "design") {
+      return false;
+    }
+    cur = parent.parent_id ?? null;
+  }
+  return false;
+}
+
+/** 判断语义元素是否属于逆向代码空间 */
+export function isReversedElement(
+  doc: ProjectDocument,
+  el: SemanticElement
+): boolean {
+  if (el.origin === "reversed") return true;
+  if (el.origin === "design") return false;
+  if (el.package_id) {
+    const pkg = (doc.packages ?? []).find((p) => p.id === el.package_id);
+    if (pkg) return isReversedPackage(doc, pkg);
+  }
+  return false;
+}
+
+/** 判断项目是否已包含逆向代码层 */
+export function hasReversedLayer(doc: ProjectDocument): boolean {
+  return (
+    (doc.packages ?? []).some((p) => isReversedPackage(doc, p)) ||
+    Object.values(doc.elements ?? {}).some((e) => isReversedElement(doc, e))
+  );
+}
+
+/** 判断元素类型是否为正向可编码设计契约 */
+export function isDesignCodableKind(kind: SemanticKind): boolean {
+  return DESIGN_CODABLE_KINDS.has(kind);
+}
+
+/** 判断元素类型是否为逆向核心代码/表实体 */
+export function isReversedCoreKind(kind: SemanticKind): boolean {
+  return REVERSED_CORE_KINDS.has(kind);
+}
+
+/** 判断图表是否归属逆向代码空间 */
+export function isReversedDiagram(
+  doc: ProjectDocument,
+  diag: DiagramDocument
+): boolean {
+  if (!diag.owner_package_id) return false;
+  const pkg = (doc.packages ?? []).find((p) => p.id === diag.owner_package_id);
+  return pkg ? isReversedPackage(doc, pkg) : false;
+}
+
+function safeRate(numerator: number, denominator: number): number {
+  return denominator === 0 ? 0 : numerator / denominator;
+}
+
+/** 浏览器预览模式下参照 Rust `compute_traceability` 计算全链路追溯报告 */
+export function computeBrowserTraceability(
+  doc: ProjectDocument
+): TraceabilityReport {
+  const diagramsByElement = new Map<string, string[]>();
+  const diagramKindsByElement = new Map<string, Set<DiagramKind>>();
+  for (const diag of Object.values(doc.diagrams ?? {})) {
+    for (const n of diag.nodes ?? []) {
+      if (!n.element_id) continue;
+      const list = diagramsByElement.get(n.element_id) ?? [];
+      if (!list.includes(diag.id)) list.push(diag.id);
+      diagramsByElement.set(n.element_id, list);
+
+      const kindSet = diagramKindsByElement.get(n.element_id) ?? new Set<DiagramKind>();
+      kindSet.add(diag.kind);
+      diagramKindsByElement.set(n.element_id, kindSet);
+    }
+  }
+
+  let totalClauses = 0;
+  const activeClauseIds = new Set<string>();
+  for (const src of Object.values(doc.source_documents ?? {})) {
+    for (const c of src.clauses ?? []) {
+      totalClauses += 1;
+      if (!c.ignored) activeClauseIds.add(c.id);
+    }
+  }
+
+  const mappedClauses = new Set<string>();
+  for (const req of Object.values(doc.requirements ?? {})) {
+    for (const cid of req.source_clause_ids ?? []) {
+      if (activeClauseIds.has(cid)) mappedClauses.add(cid);
+    }
+  }
+
+  const allElements = Object.values(doc.elements ?? {});
+  const hasReversed = hasReversedLayer(doc);
+  const hasDesign = allElements.some(
+    (el) => !isReversedElement(doc, el) && !isNonDesignAnnotationKind(el.kind)
+  );
+  const dualSpace = hasReversed && hasDesign;
+
+  const rows: TraceabilityRow[] = [];
+  let confirmed = 0;
+  let assumption = 0;
+  let question = 0;
+  let fullLoop = 0;
+  let shallow = 0;
+  let uncovered = 0;
+  let totalAc = 0;
+  let verifiedAc = 0;
+  let codeLanded = 0;
+  let codePartial = 0;
+
+  for (const req of Object.values(doc.requirements ?? {})) {
+    if (req.status === "confirmed") confirmed += 1;
+    else if (req.status === "assumption") assumption += 1;
+    else question += 1;
+
+    const flowElements: TraceElementRef[] = [];
+    const modelDbElements: TraceElementRef[] = [];
+    const codeElementIds = new Set<string>();
+    let linkedCodableDesignTotal = 0;
+    let linkedCodableDesignRealized = 0;
+
+    for (const el of allElements) {
+      const linkedToReq =
+        (el.requirement_ids ?? []).includes(req.id) ||
+        (el.operations ?? []).some((op) =>
+          (op.requirement_ids ?? []).includes(req.id)
+        );
+      if (!linkedToReq || isNonDesignAnnotationKind(el.kind)) continue;
+
+      const isRev = isReversedElement(doc, el);
+      if (isRev) {
+        if (el.tags?.folded_noise !== "true") {
+          codeElementIds.add(el.id);
+        }
+        if (dualSpace) continue;
+      } else if (dualSpace && isDesignCodableKind(el.kind)) {
+        linkedCodableDesignTotal += 1;
+        const realizedTargets = (el.realized_by_ids ?? []).filter((rid) => {
+          const rev = doc.elements?.[rid];
+          return Boolean(rev && isReversedElement(doc, rev));
+        });
+        if (realizedTargets.length > 0) {
+          linkedCodableDesignRealized += 1;
+          for (const rid of realizedTargets) {
+            codeElementIds.add(rid);
+          }
+        }
+      }
+
+      const diagramIds = diagramsByElement.get(el.id) ?? [];
+      const diagKinds = diagramKindsByElement.get(el.id);
+      const traceRef: TraceElementRef = {
+        element_id: el.id,
+        name: el.name,
+        kind: el.kind,
+        diagram_ids: [...diagramIds],
+      };
+
+      const inFlow =
+        TRACE_FLOW_ELEMENT_KINDS.has(el.kind) ||
+        (diagKinds
+          ? Array.from(diagKinds).some((k) => TRACE_FLOW_DIAGRAM_KINDS.has(k))
+          : false);
+      const inModelDb =
+        TRACE_MODEL_DB_ELEMENT_KINDS.has(el.kind) ||
+        (diagKinds
+          ? Array.from(diagKinds).some((k) =>
+              TRACE_MODEL_DB_DIAGRAM_KINDS.has(k)
+            )
+          : false);
+
+      if (inFlow) flowElements.push({ ...traceRef });
+      if (inModelDb) modelDbElements.push(traceRef);
+    }
+
+    const codeElements: TraceElementRef[] = [];
+    for (const eid of Array.from(codeElementIds).sort()) {
+      const el = doc.elements?.[eid];
+      if (!el) continue;
+      codeElements.push({
+        element_id: el.id,
+        name: el.name,
+        kind: el.kind,
+        diagram_ids: [...(diagramsByElement.get(el.id) ?? [])],
+      });
+    }
+
+    let codeStatus: CodeLandingStatus;
+    if (!hasReversed) {
+      codeStatus = "not_reversed";
+    } else if (dualSpace) {
+      if (codeElements.length === 0) {
+        codeStatus = "unimplemented";
+      } else if (
+        linkedCodableDesignTotal > 0 &&
+        linkedCodableDesignRealized < linkedCodableDesignTotal
+      ) {
+        codeStatus = "partial";
+      } else {
+        codeStatus = "landed";
+      }
+    } else {
+      codeStatus = codeElements.length === 0 ? "unimplemented" : "landed";
+    }
+
+    if (codeStatus === "landed") codeLanded += 1;
+    else if (codeStatus === "partial") codePartial += 1;
+
+    const acs = req.acceptance_criteria ?? [];
+    totalAc += acs.length;
+    let acVerified = 0;
+    for (const ac of acs) {
+      if (
+        (ac.verified_by_element_ids?.length ?? 0) > 0 ||
+        (ac.verified_by_relation_ids?.length ?? 0) > 0
+      ) {
+        verifiedAc += 1;
+        acVerified += 1;
+      }
+    }
+
+    const anyCovered = flowElements.length > 0 || modelDbElements.length > 0;
+    const hasDiagramProjection =
+      flowElements.some((r) => r.diagram_ids.length > 0) ||
+      modelDbElements.some((r) => r.diagram_ids.length > 0);
+    const hasFlowIfFunctional =
+      req.category !== "functional" || flowElements.length > 0;
+
+    let conclusion: TraceabilityRow["conclusion"];
+    if (!anyCovered) {
+      conclusion = "uncovered";
+      uncovered += 1;
+    } else if (
+      req.status === "confirmed" &&
+      modelDbElements.length > 0 &&
+      hasFlowIfFunctional &&
+      (acs.length === 0 || acVerified === acs.length) &&
+      hasDiagramProjection
+    ) {
+      conclusion = "full_loop";
+      fullLoop += 1;
+    } else {
+      conclusion = "shallow";
+      shallow += 1;
+    }
+
+    rows.push({
+      requirement_id: req.id,
+      code: req.code,
+      category: req.category,
+      priority: req.priority,
+      status: req.status,
+      title: req.title,
+      flow_elements: flowElements,
+      model_db_elements: modelDbElements,
+      code_elements: codeElements,
+      code_status: codeStatus,
+      missing_ooad_members: [],
+      ac_total: acs.length,
+      ac_verified: acVerified,
+      conclusion,
+    });
+  }
+
+  const totalReqs = rows.length;
+  const activeCount = activeClauseIds.size;
+  return {
+    metrics: {
+      total_clauses: totalClauses,
+      active_clauses: activeCount,
+      mapped_clauses: mappedClauses.size,
+      clause_decomposition_rate: safeRate(mappedClauses.size, activeCount),
+      total_requirements: totalReqs,
+      confirmed_requirements: confirmed,
+      assumption_requirements: assumption,
+      question_requirements: question,
+      requirement_confirmation_rate: safeRate(confirmed, totalReqs),
+      full_loop_requirements: fullLoop,
+      shallow_requirements: shallow,
+      uncovered_requirements: uncovered,
+      deep_coverage_rate: safeRate(fullLoop, totalReqs),
+      total_acceptance_criteria: totalAc,
+      verified_acceptance_criteria: verifiedAc,
+      ac_verification_rate: safeRate(verifiedAc, totalAc),
+      code_landed_requirements: codeLanded,
+      code_partial_requirements: codePartial,
+      code_landing_rate: hasReversed ? safeRate(codeLanded, totalReqs) : 0,
+    },
+    rows,
+  };
+}
+
+function camelToSnakeLower(raw: string): string {
+  return raw.replace(/([A-Z])/g, (_m, ch: string, offset: number) =>
+    offset > 0 ? `_${ch.toLowerCase()}` : ch.toLowerCase()
+  ).toLowerCase();
+}
+
+function stripTypeAffixes(name: string): string {
+  let s = name.trim();
+  if (s.startsWith("I") && s.length > 1 && /[A-Z]/.test(s[1])) {
+    s = s.slice(1);
+  }
+  const suffixes = [
+    "ServiceImpl",
+    "Controller",
+    "Application",
+    "Repository",
+    "Service",
+    "Adapter",
+    "Handler",
+    "Manager",
+    "Entity",
+    "Mapper",
+    "Store",
+    "Port",
+    "Impl",
+  ];
+  for (const suf of suffixes) {
+    if (s.endsWith(suf) && s.length > suf.length) {
+      s = s.slice(0, s.length - suf.length);
+      break;
+    }
+  }
+  return s.toLowerCase().replace(/_/g, "");
+}
+
+function namesShareStem(
+  designName: string,
+  revTargets: SemanticElement[]
+): boolean {
+  const dStem = stripTypeAffixes(designName);
+  if (!dStem) return false;
+  return revTargets.some((r) => {
+    const rStem = stripTypeAffixes(r.name);
+    return Boolean(rStem) && dStem === rStem;
+  });
+}
+
+function collectNonBoilerplateOps(el: SemanticElement): string[] {
+  const attrLower = new Set(
+    (el.attributes ?? []).map((a) => a.name.toLowerCase())
+  );
+  return (el.operations ?? [])
+    .filter((op) => {
+      if (op.name === el.name) return false;
+      const lower = op.name.toLowerCase();
+      if (lower.startsWith("get") && (op.params?.length ?? 0) === 0) {
+        if (attrLower.has(lower.slice(3))) return false;
+      }
+      if (lower.startsWith("set") && (op.params?.length ?? 0) === 1) {
+        if (attrLower.has(lower.slice(3))) return false;
+      }
+      if (lower.startsWith("is") && (op.params?.length ?? 0) === 0) {
+        if (attrLower.has(lower.slice(2))) return false;
+      }
+      return true;
+    })
+    .map((op) => op.name);
+}
+
+function detectBrowserContractDrift(
+  designEl: SemanticElement,
+  revTargets: SemanticElement[],
+  elementDiagrams: Map<string, string[]>
+): MappedContractDrift | null {
+  const missingInCode: string[] = [];
+  const extraInCode: string[] = [];
+  const mismatchNotes: string[] = [];
+
+  if (designEl.kind === "table" || designEl.kind === "er_entity") {
+    const designCols = (designEl.columns ?? []).map((c) => c.name.toLowerCase());
+    const codeCols = new Set<string>();
+    for (const rev of revTargets) {
+      for (const c of rev.columns ?? []) codeCols.add(c.name.toLowerCase());
+      for (const a of rev.attributes ?? []) {
+        codeCols.add(camelToSnakeLower(a.name));
+      }
+    }
+    if (designCols.length > 0 && codeCols.size === 0) {
+      mismatchNotes.push("逆向实现表/实体缺少列或字段定义");
+    } else if (designCols.length > 0) {
+      const designSet = new Set(designCols);
+      for (const dc of designCols) {
+        if (!codeCols.has(dc)) missingInCode.push(`column:${dc}`);
+      }
+      for (const cc of Array.from(codeCols).sort()) {
+        if (!designSet.has(cc)) extraInCode.push(`column:${cc}`);
+      }
+    }
+  } else if (designEl.kind === "enum") {
+    const designLits = new Set(
+      (designEl.enum_literals ?? []).map((s) => s.toUpperCase())
+    );
+    const codeLits = new Set<string>();
+    for (const r of revTargets) {
+      for (const lit of r.enum_literals ?? []) codeLits.add(lit.toUpperCase());
+    }
+    if (designLits.size > 0 && codeLits.size === 0) {
+      mismatchNotes.push("逆向枚举元素缺少枚举常量定义");
+    } else if (designLits.size > 0) {
+      const hasOverlap =
+        namesShareStem(designEl.name, revTargets) ||
+        Array.from(designLits).some((l) => codeLits.has(l));
+      if (hasOverlap) {
+        for (const lit of Array.from(designLits).sort()) {
+          if (!codeLits.has(lit)) missingInCode.push(`enum:${lit}`);
+        }
+      }
+    }
+  } else {
+    const designOps = collectNonBoilerplateOps(designEl);
+    const codeOps = revTargets.flatMap((r) =>
+      (r.operations ?? []).map((op) => op.name)
+    );
+    const codeAttrsCount = revTargets.reduce(
+      (sum, r) => sum + (r.attributes?.length ?? 0),
+      0
+    );
+
+    if (designOps.length > 0 && codeOps.length === 0 && codeAttrsCount === 0) {
+      mismatchNotes.push("逆向代码实现侧没有任何方法或字段定义");
+    } else if (designOps.length > 0 && codeOps.length === 0) {
+      mismatchNotes.push("正向设计声明了业务方法，但逆向实现仅包含数据字段");
+    } else if (designOps.length > 0) {
+      const designOpSet = new Set(designOps.map((o) => o.toLowerCase()));
+      const codeOpSet = new Set(codeOps.map((o) => o.toLowerCase()));
+      const sameNamingFamily =
+        namesShareStem(designEl.name, revTargets) ||
+        Array.from(designOpSet).some((op) => codeOpSet.has(op));
+
+      if (sameNamingFamily) {
+        for (const op of designOps) {
+          if (!codeOpSet.has(op.toLowerCase())) {
+            missingInCode.push(`method:${op}()`);
+          }
+        }
+        for (const cop of codeOps) {
+          if (!designOpSet.has(cop.toLowerCase())) {
+            extraInCode.push(`method:${cop}()`);
+          }
+        }
+      } else if (designOps.length >= 2 && codeOps.length * 2 < designOps.length) {
+        mismatchNotes.push(
+          `异名实现方法规模差异较大：设计预期 ${designOps.length} 个核心方法，逆向代码共 ${codeOps.length} 个方法，建议核对契约承载完整性`
+        );
+      }
+    }
+  }
+
+  if (missingInCode.length === 0 && mismatchNotes.length === 0) {
+    return null;
+  }
+
+  const revDiagSet = new Set<string>();
+  for (const r of revTargets) {
+    for (const d of elementDiagrams.get(r.id) ?? []) revDiagSet.add(d);
+  }
+
+  return {
+    design_element_id: designEl.id,
+    design_name: designEl.name,
+    design_logical_name: designEl.logical_name ?? null,
+    design_kind: designEl.kind,
+    design_diagram_ids: [...(elementDiagrams.get(designEl.id) ?? [])],
+    reversed_element_ids: revTargets.map((r) => r.id),
+    reversed_names: revTargets.map((r) => r.name),
+    reversed_diagram_ids: Array.from(revDiagSet).sort(),
+    missing_in_code: missingInCode,
+    extra_in_code: extraInCode,
+    mismatch_notes: mismatchNotes,
+  };
+}
+
+/** 浏览器预览模式下参照 Rust `compute_architecture_gap` 计算四维双空间差距分析报告 */
+export function computeBrowserArchitectureGap(
+  doc: ProjectDocument
+): ArchitectureGapReport {
+  const hasReversed = hasReversedLayer(doc);
+  const elementDiagrams = new Map<string, string[]>();
+  for (const diag of Object.values(doc.diagrams ?? {})) {
+    for (const node of diag.nodes ?? []) {
+      if (!node.element_id) continue;
+      const list = elementDiagrams.get(node.element_id) ?? [];
+      if (!list.includes(diag.id)) list.push(diag.id);
+      elementDiagrams.set(node.element_id, list);
+    }
+  }
+
+  const pkgById = new Map<string, PackageNode>();
+  for (const p of doc.packages ?? []) {
+    pkgById.set(p.id, p);
+  }
+
+  let designCodableTotal = 0;
+  let designRealizedCount = 0;
+  const unimplementedDesigns: UnimplementedDesignGap[] = [];
+  const contractDrifts: MappedContractDrift[] = [];
+  const mappedReversedIds = new Set<string>();
+
+  for (const el of Object.values(doc.elements ?? {})) {
+    if (isReversedElement(doc, el) || !isDesignCodableKind(el.kind)) continue;
+    designCodableTotal += 1;
+
+    const validReversed = (el.realized_by_ids ?? [])
+      .map((rid) => doc.elements?.[rid])
+      .filter((rev): rev is SemanticElement =>
+        Boolean(rev && isReversedElement(doc, rev))
+      );
+
+    if (validReversed.length === 0) {
+      const pkg = el.package_id ? pkgById.get(el.package_id) : undefined;
+      const pkgName = pkg ? pkg.logical_name || pkg.name : "(未分包)";
+      const reqCodes = (el.requirement_ids ?? [])
+        .map((rid) => doc.requirements?.[rid]?.code)
+        .filter((c): c is string => Boolean(c));
+      unimplementedDesigns.push({
+        design_element_id: el.id,
+        name: el.name,
+        logical_name: el.logical_name ?? null,
+        kind: el.kind,
+        package_name: pkgName,
+        requirement_ids: [...(el.requirement_ids ?? [])],
+        requirement_codes: reqCodes,
+        expected_operation_count: (el.operations ?? []).length,
+        expected_column_count: (el.columns ?? []).length,
+        diagram_ids: [...(elementDiagrams.get(el.id) ?? [])],
+      });
+    } else {
+      designRealizedCount += 1;
+      for (const rev of validReversed) mappedReversedIds.add(rev.id);
+      const drift = detectBrowserContractDrift(
+        el,
+        validReversed,
+        elementDiagrams
+      );
+      if (drift) contractDrifts.push(drift);
+    }
+  }
+
+  let reversedCoreTotal = 0;
+  let reversedMappedCount = 0;
+  const shadowCodeItems: ShadowCodeItem[] = [];
+  const subdomainStats = new Map<
+    string,
+    {
+      logicalName: string;
+      packageId: string | null;
+      totalCoreCount: number;
+      shadowCount: number;
+      sampleElements: string[];
+    }
+  >();
+
+  for (const el of Object.values(doc.elements ?? {})) {
+    if (!isReversedElement(doc, el) || !isReversedCoreKind(el.kind)) continue;
+    if (el.tags?.folded_noise === "true") continue;
+    reversedCoreTotal += 1;
+
+    const subPkg = el.package_id ? pkgById.get(el.package_id) : undefined;
+    const subdomain =
+      el.tags?.domain?.trim() || subPkg?.name || "core";
+    const subdomainLogicalName =
+      subPkg?.logical_name || DOMAIN_ZH_LABELS[subdomain] || `${subdomain}域`;
+
+    let acc = subdomainStats.get(subdomain);
+    if (!acc) {
+      acc = {
+        logicalName: subdomainLogicalName,
+        packageId: subPkg?.id ?? null,
+        totalCoreCount: 0,
+        shadowCount: 0,
+        sampleElements: [],
+      };
+      subdomainStats.set(subdomain, acc);
+    }
+    acc.totalCoreCount += 1;
+
+    const isMapped =
+      mappedReversedIds.has(el.id) ||
+      (el.requirement_ids?.length ?? 0) > 0 ||
+      (el.operations ?? []).some((op) => (op.requirement_ids?.length ?? 0) > 0);
+
+    if (isMapped) {
+      reversedMappedCount += 1;
+    } else {
+      acc.shadowCount += 1;
+      if (acc.sampleElements.length < 5) {
+        const ln = el.logical_name?.trim();
+        acc.sampleElements.push(ln ? `${el.name} (${ln})` : el.name);
+      }
+      const endpoints = (el.operations ?? [])
+        .map((op) => op.endpoint)
+        .filter((ep): ep is string => Boolean(ep));
+      shadowCodeItems.push({
+        reversed_element_id: el.id,
+        name: el.name,
+        logical_name: el.logical_name ?? null,
+        kind: el.kind,
+        subdomain,
+        subdomain_logical_name: subdomainLogicalName,
+        source_path: el.source_path ?? null,
+        endpoints,
+        operation_count: (el.operations ?? []).length,
+        column_count: (el.columns ?? []).length,
+        diagram_ids: [...(elementDiagrams.get(el.id) ?? [])],
+      });
+    }
+  }
+
+  const shadowSubdomains: ShadowSubdomainSummary[] = Array.from(
+    subdomainStats.entries()
+  )
+    .filter(([, acc]) => acc.shadowCount > 0)
+    .map(([subdomain, acc]) => ({
+      subdomain,
+      logical_name: acc.logicalName,
+      package_id: acc.packageId,
+      total_core_count: acc.totalCoreCount,
+      shadow_count: acc.shadowCount,
+      sample_elements: acc.sampleElements,
+    }))
+    .sort(
+      (a, b) =>
+        b.shadow_count - a.shadow_count ||
+        a.subdomain.localeCompare(b.subdomain)
+    );
+
+  const trace = computeBrowserTraceability(doc);
+  return {
+    summary: {
+      has_reversed_layer: hasReversed,
+      design_codable_total: designCodableTotal,
+      design_realized_count: designRealizedCount,
+      design_unimplemented_count: unimplementedDesigns.length,
+      design_drift_count: contractDrifts.length,
+      design_realization_rate: safeRate(
+        designRealizedCount,
+        designCodableTotal
+      ),
+      reversed_core_total: reversedCoreTotal,
+      reversed_mapped_count: reversedMappedCount,
+      reversed_shadow_count: shadowCodeItems.length,
+      shadow_subdomain_count: shadowSubdomains.length,
+      requirement_code_landed_count: trace.metrics.code_landed_requirements,
+      requirement_code_landing_rate: trace.metrics.code_landing_rate,
+    },
+    unimplemented_designs: unimplementedDesigns,
+    shadow_subdomains: shadowSubdomains,
+    shadow_code_items: shadowCodeItems,
+    contract_drifts: contractDrifts,
+  };
+}
+
+/** 为「设计未编码缺口」组装紧凑的待开发契约包 Markdown，供复制到剪贴板 */
+export function buildDesignContractMarkdown(
+  project: ProjectDocument,
+  gap: UnimplementedDesignGap
+): string {
+  const el = project.elements[gap.design_element_id];
+  const lines: string[] = [];
+  const title = gap.logical_name
+    ? `${gap.name} (${gap.logical_name})`
+    : gap.name;
+  lines.push(`# 待编码设计契约：${title}`);
+  lines.push(`- **类型**：\`${gap.kind}\` · **所属包**：${gap.package_name}`);
+  if (el?.source_path) {
+    lines.push(`- **建议源码路径**：\`${el.source_path}\``);
+  }
+  if (el?.description?.trim()) {
+    lines.push(`- **语义说明**：${el.description.trim()}`);
+  }
+
+  const reqs = gap.requirement_ids
+    .map((rid) => project.requirements[rid])
+    .filter((r): r is RequirementSpec => Boolean(r));
+  if (reqs.length > 0) {
+    lines.push("");
+    lines.push("## 关联需求基线");
+    for (const r of reqs) {
+      lines.push(`- **${r.code}** ${r.title}${r.description ? `：${r.description}` : ""}`);
+    }
+  }
+
+  if (el && el.attributes.length > 0) {
+    lines.push("");
+    lines.push("## 属性定义");
+    for (const attr of el.attributes) {
+      lines.push(
+        `- \`${attr.name}: ${attr.data_type}\`${attr.logical_name ? ` — ${attr.logical_name}` : ""}`
+      );
+    }
+  }
+
+  if (el && el.operations.length > 0) {
+    lines.push("");
+    lines.push("## 预期操作契约");
+    for (const op of el.operations) {
+      const params = (op.params ?? [])
+        .map((p) => `${p.name}: ${p.data_type}`)
+        .join(", ");
+      const ep = op.endpoint ? ` \`${op.endpoint}\`` : "";
+      lines.push(
+        `- \`${op.name}(${params}): ${op.return_type}\`${ep}${op.logical_name ? ` — ${op.logical_name}` : ""}`
+      );
+    }
+  }
+
+  if (el && el.columns.length > 0) {
+    lines.push("");
+    lines.push("## 数据表字段定义");
+    for (const col of el.columns) {
+      const flags = [
+        col.pk ? "PK" : "",
+        col.fk ? "FK" : "",
+        col.not_null ? "NOT NULL" : "",
+        col.unique ? "UNIQUE" : "",
+      ]
+        .filter(Boolean)
+        .join(" ");
+      lines.push(
+        `- \`${col.name} ${col.data_type}\`${flags ? ` [${flags}]` : ""}${col.logical_name ? ` — ${col.logical_name}` : ""}`
+      );
+    }
+  }
+
+  return lines.join("\n");
 }
