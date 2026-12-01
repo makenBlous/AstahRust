@@ -12,14 +12,19 @@ import {
   buildQuickEditRenameOps,
   buildRemoveNodePresentationOp,
   buildDeleteElementOp,
+  buildRoundedPolylinePath,
   buildToggleRequirementBindingOp,
   computeSequenceMessageNumbers,
+  formatInlineBilingualName,
   getDiagramKindMeta,
   getToolboxGroups,
   getValidRelationsForConnection,
   normalizeInspectorTab,
+  resolveDisplayName,
   resolveInspectorMode,
+  resolveSecondaryName,
   searchCommandPaletteItems,
+  stripLeadingCode,
 } from "./workbenchHelpers.ts";
 // @ts-expect-error -- 兼容 Node --experimental-strip-types 直接执行 TS 模块
 import { getToolboxGroupsForDiagram } from "./astahMetamodel.ts";
@@ -1229,5 +1234,57 @@ describe("workbenchHelpers", () => {
     }
 
     assert.equal(visitedKinds.size, 16);
+  });
+
+  it("resolveDisplayName / resolveSecondaryName / formatInlineBilingualName 正确执行中英双语切换与空白回退", () => {
+    assert.equal(resolveDisplayName("Order", "订单", "logical"), "订单");
+    assert.equal(resolveDisplayName("Order", null, "logical"), "Order");
+    assert.equal(resolveDisplayName("Order", "   ", "logical"), "Order");
+
+    assert.equal(resolveDisplayName("Order", "订单", "physical"), "Order");
+    assert.equal(resolveSecondaryName("Order", "订单", "physical"), "");
+    assert.equal(resolveSecondaryName("Order", "订单", "logical"), "");
+
+    assert.equal(resolveDisplayName("Order", "订单", "both"), "订单");
+    assert.equal(resolveSecondaryName("Order", "订单", "both"), "Order");
+    assert.equal(resolveSecondaryName("订单", "订单", "both"), "");
+    assert.equal(resolveSecondaryName("Order", null, "both"), "");
+    assert.equal(formatInlineBilingualName("Order", "订单", "both"), "订单 (Order)");
+    assert.equal(formatInlineBilingualName("Order", "订单", "physical"), "Order");
+    assert.equal(formatInlineBilingualName("Order", "订单", "logical"), "订单");
+  });
+
+  it("stripLeadingCode 自动剥离 DFD 重复编号前缀且保留非前缀字符", () => {
+    assert.equal(stripLeadingCode("D1 安全与起夜事件日志库", "D1"), "安全与起夜事件日志库");
+    assert.equal(stripLeadingCode("P1.2: 订单核价", "P1.2"), "订单核价");
+    assert.equal(stripLeadingCode("D1", "D1"), "D1");
+    assert.equal(stripLeadingCode("订单主库", "D1"), "订单主库");
+  });
+
+  it("buildRoundedPolylinePath 生成带圆角 Q 转角的 SVG 路径、非端头最长段标签与平行槽位错开", () => {
+    const pts = [
+      { x: 100, y: 50 },
+      { x: 100, y: 90 },
+      { x: 300, y: 90 },
+      { x: 300, y: 130 },
+    ];
+    const single = buildRoundedPolylinePath(pts, 6);
+    assert.ok(single.path.startsWith("M 100 50 "));
+    assert.ok(single.path.includes(" Q 100 90 "));
+    assert.ok(single.path.includes(" Q 300 90 "));
+    assert.ok(single.path.endsWith("L 300 130"));
+    // 中间非端头水平段 (100,90)->(300,90) 最长，标签应落于 y=90, x=200
+    assert.equal(single.labelY, 90);
+    assert.equal(single.labelX, 200);
+
+    // 3 条同走廊平行边在 [0.35, 0.5, 0.65] 区间错开
+    const s0 = buildRoundedPolylinePath(pts, 6, { slotIndex: 0, slotCount: 3, edgeId: "e0" });
+    const s1 = buildRoundedPolylinePath(pts, 6, { slotIndex: 1, slotCount: 3, edgeId: "e1" });
+    const s2 = buildRoundedPolylinePath(pts, 6, { slotIndex: 2, slotCount: 3, edgeId: "e2" });
+    assert.equal(s0.labelX, 170);
+    assert.equal(s1.labelX, 200);
+    assert.equal(s2.labelX, 230);
+    assert.equal(s0.labelY, 90);
+    assert.equal(s2.labelY, 90);
   });
 });

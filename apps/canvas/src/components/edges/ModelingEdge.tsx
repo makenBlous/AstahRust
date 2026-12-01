@@ -12,16 +12,21 @@ import {
   EdgeLabelRenderer,
   Position,
   getSmoothStepPath,
-  getStraightPath,
   useInternalNode,
   useReactFlow,
   type Edge,
   type EdgeProps,
 } from "@xyflow/react";
+import {
+  buildRoundedPolylinePath,
+  formatInlineBilingualName,
+} from "../../store/workbenchHelpers";
 import type {
   DiagramKind,
   EdgePresentation,
   ErCardinality,
+  NamingMode,
+  Point2D,
   RelationKind,
   SemanticRelation,
 } from "../../types/model";
@@ -31,8 +36,11 @@ export interface ModelingEdgeData extends Record<string, unknown> {
   presentation: EdgePresentation;
   relation: SemanticRelation | null;
   diagramKind?: DiagramKind;
+  namingMode?: NamingMode;
   parallelIndex?: number;
   parallelCount?: number;
+  corridorIndex?: number;
+  corridorCount?: number;
   sequenceNumber?: string;
   sourceNodeRect?: { x: number; y: number; w: number; h: number };
   targetNodeRect?: { x: number; y: number; w: number; h: number };
@@ -159,6 +167,76 @@ function clipPointToNonRectShape(
     return { x: otherX, y: otherY };
   }
   return { x: cx + t * dx, y: cy + t * dy };
+}
+
+/** 计算二维点到节点矩形边界的最短欧氏距离（内部点也计算到最近边的距离） */
+function distanceToRectBorder(pt: Point2D, rect: NodeRect): number {
+  const x0 = rect.x;
+  const x1 = rect.x + rect.w;
+  const y0 = rect.y;
+  const y1 = rect.y + rect.h;
+  if (pt.x >= x0 && pt.x <= x1 && pt.y >= y0 && pt.y <= y1) {
+    return Math.min(pt.x - x0, x1 - pt.x, pt.y - y0, y1 - pt.y);
+  }
+  const dx = Math.max(x0 - pt.x, 0, pt.x - x1);
+  const dy = Math.max(y0 - pt.y, 0, pt.y - y1);
+  return Math.hypot(dx, dy);
+}
+
+/** 将直线或射线裁剪到矩形外框边界上 */
+function clipRayToRectBorder(
+  cx: number,
+  cy: number,
+  targetX: number,
+  targetY: number,
+  rect: NodeRect
+): Point2D {
+  const dx = targetX - cx;
+  const dy = targetY - cy;
+  if (Math.hypot(dx, dy) < 1e-3) {
+    return { x: cx, y: cy };
+  }
+  const hw = Math.max(1, rect.w / 2);
+  const hh = Math.max(1, rect.h / 2);
+  const sx = Math.abs(dx) > 1e-6 ? hw / Math.abs(dx) : Number.POSITIVE_INFINITY;
+  const sy = Math.abs(dy) > 1e-6 ? hh / Math.abs(dy) : Number.POSITIVE_INFINITY;
+  const t = Math.min(sx, sy);
+  return { x: cx + dx * t, y: cy + dy * t };
+}
+
+/** 微调后端 waypoints 的首尾点，使其严丝合缝贴合前端实时节点矩形或椭圆/菱形轮廓 */
+function snapWaypointEndpoint(
+  pt: Point2D,
+  neighbor: Point2D,
+  rect: NodeRect,
+  nodeType?: string | null
+): Point2D {
+  const shape = getNodeShapeKind(nodeType);
+  if (shape !== "rect") {
+    return clipPointToNonRectShape(
+      neighbor.x,
+      neighbor.y,
+      pt.x,
+      pt.y,
+      rect,
+      shape,
+      nodeType
+    );
+  }
+
+  const cx = rect.x + rect.w / 2;
+  const cy = rect.y + rect.h / 2;
+  if (Math.abs(pt.y - neighbor.y) < 1.5) {
+    const snapX = pt.x <= cx ? rect.x : rect.x + rect.w;
+    const snapY = clampNum(pt.y, rect.y + 4, rect.y + rect.h - 4);
+    return { x: snapX, y: snapY };
+  }
+  if (Math.abs(pt.x - neighbor.x) < 1.5) {
+    const snapY = pt.y <= cy ? rect.y : rect.y + rect.h;
+    const snapX = clampNum(pt.x, rect.x + 4, rect.x + rect.w - 4);
+    return { x: snapX, y: snapY };
+  }
+  return clipRayToRectBorder(cx, cy, neighbor.x, neighbor.y, rect);
 }
 
 function positionToOutwardVector(pos: Position): { x: number; y: number } {
@@ -462,6 +540,7 @@ export function ModelingEdge({
   const relation = data?.relation ?? null;
   const kind: RelationKind = presentation?.kind ?? "association";
   const diagramKind = data?.diagramKind;
+  const namingMode: NamingMode = data?.namingMode ?? "logical";
   const isStraight = presentation?.style === "straight";
   const isSelfLoop = source === target;
 
@@ -602,253 +681,311 @@ export function ModelingEdge({
     const hasExplicitTarget = EXPLICIT_HANDLE_RE.test(tgtHandleStr);
     const parallelCount = data?.parallelCount ?? 1;
     const parallelIndex = data?.parallelIndex ?? 0;
+    const corridorCount = data?.corridorCount ?? 1;
+    const corridorIndex = data?.corridorIndex ?? 0;
+    const labelSlotCount = parallelCount > 1 ? parallelCount : corridorCount;
+    const labelSlotIndex = parallelCount > 1 ? parallelIndex : corridorIndex;
 
-    let effSourceX = sourceX;
-    let effSourceY = sourceY;
-    let effTargetX = targetX;
-    let effTargetY = targetY;
-    let effSourcePos = sourcePosition;
-    let effTargetPos = targetPosition;
-    let routeAsStraight = isStraight;
-
-    if (
+    const rawWaypoints = presentation?.waypoints ?? [];
+    const canUseBackendWaypoints =
       diagramKind !== "sequence" &&
-      parallelCount > 1 &&
-      !hasExplicitSource &&
-      !hasExplicitTarget &&
-      sourceNodeRect &&
-      targetNodeRect
-    ) {
-      // A. 平行多边且无明确槽位 Handle：分配安全重叠通道，绝不把端点推到图元外框之外
-      const src = sourceNodeRect;
-      const tgt = targetNodeRect;
-      const scx = src.x + src.w / 2;
-      const scy = src.y + src.h / 2;
-      const tcx = tgt.x + tgt.w / 2;
-      const tcy = tgt.y + tgt.h / 2;
-      const idxOffset = parallelIndex - (parallelCount - 1) / 2;
+      rawWaypoints.length >= 2 &&
+      Boolean(sourceNodeRect) &&
+      Boolean(targetNodeRect) &&
+      distanceToRectBorder(rawWaypoints[0], sourceNodeRect!) < 40 &&
+      distanceToRectBorder(
+        rawWaypoints[rawWaypoints.length - 1],
+        targetNodeRect!
+      ) < 40;
 
-      if (Math.abs(tcy - scy) >= Math.abs(tcx - scx)) {
-        const srcAbove = scy <= tcy;
-        effSourceY = srcAbove ? src.y + src.h : src.y;
-        effTargetY = srcAbove ? tgt.y : tgt.y + tgt.h;
-        effSourcePos = srcAbove ? Position.Bottom : Position.Top;
-        effTargetPos = srcAbove ? Position.Top : Position.Bottom;
+    if (canUseBackendWaypoints && sourceNodeRect && targetNodeRect) {
+      const snappedPts = rawWaypoints.map((p) => ({ x: p.x, y: p.y }));
+      snappedPts[0] = snapWaypointEndpoint(
+        snappedPts[0],
+        snappedPts[1],
+        sourceNodeRect,
+        sourceNodeType
+      );
+      const lastIdx = snappedPts.length - 1;
+      snappedPts[lastIdx] = snapWaypointEndpoint(
+        snappedPts[lastIdx],
+        snappedPts[lastIdx - 1],
+        targetNodeRect,
+        targetNodeType
+      );
+      const poly = buildRoundedPolylinePath(snappedPts, 6, {
+        slotIndex: labelSlotIndex,
+        slotCount: labelSlotCount,
+        edgeId: id,
+      });
+      edgePath = poly.path;
+      labelX = poly.labelX;
+      labelY = poly.labelY;
+      srcTagX = poly.srcTagX;
+      srcTagY = poly.srcTagY;
+      tgtTagX = poly.tgtTagX;
+      tgtTagY = poly.tgtTagY;
+      srcTangent = poly.srcTangent;
+      tgtTangent = poly.tgtTangent;
+    } else {
+      let effSourceX = sourceX;
+      let effSourceY = sourceY;
+      let effTargetX = targetX;
+      let effTargetY = targetY;
+      let effSourcePos = sourcePosition;
+      let effTargetPos = targetPosition;
+      let routeAsStraight = isStraight;
 
-        const overlapL = Math.max(src.x + 16, tgt.x + 16);
-        const overlapR = Math.min(src.x + src.w - 16, tgt.x + tgt.w - 16);
-        if (overlapR - overlapL >= 20) {
-          const midX = (overlapL + overlapR) / 2;
-          const step = Math.min(26, (overlapR - overlapL) / parallelCount);
-          const laneX = clampNum(midX + idxOffset * step, overlapL, overlapR);
-          effSourceX = laneX;
-          effTargetX = laneX;
-          routeAsStraight = true;
-        } else {
-          const srcMin = Math.min(src.x + 14, scx);
-          const srcMax = Math.max(src.x + src.w - 14, scx);
-          const srcStep = Math.min(22, Math.max(0, srcMax - srcMin) / parallelCount);
-          effSourceX = clampNum(scx + idxOffset * srcStep, srcMin, srcMax);
+      if (
+        diagramKind !== "sequence" &&
+        parallelCount > 1 &&
+        !hasExplicitSource &&
+        !hasExplicitTarget &&
+        sourceNodeRect &&
+        targetNodeRect
+      ) {
+        // A. 平行多边且无明确槽位 Handle：分配安全重叠通道，绝不把端点推到图元外框之外
+        const src = sourceNodeRect;
+        const tgt = targetNodeRect;
+        const scx = src.x + src.w / 2;
+        const scy = src.y + src.h / 2;
+        const tcx = tgt.x + tgt.w / 2;
+        const tcy = tgt.y + tgt.h / 2;
+        const idxOffset = parallelIndex - (parallelCount - 1) / 2;
 
-          const tgtMin = Math.min(tgt.x + 14, tcx);
-          const tgtMax = Math.max(tgt.x + tgt.w - 14, tcx);
-          const tgtStep = Math.min(22, Math.max(0, tgtMax - tgtMin) / parallelCount);
-          effTargetX = clampNum(tcx + idxOffset * tgtStep, tgtMin, tgtMax);
-          routeAsStraight = false;
-        }
-      } else {
-        const srcLeft = scx <= tcx;
-        effSourceX = srcLeft ? src.x + src.w : src.x;
-        effTargetX = srcLeft ? tgt.x : tgt.x + tgt.w;
-        effSourcePos = srcLeft ? Position.Right : Position.Left;
-        effTargetPos = srcLeft ? Position.Left : Position.Right;
-
-        const overlapT = Math.max(src.y + 12, tgt.y + 12);
-        const overlapB = Math.min(src.y + src.h - 12, tgt.y + tgt.h - 12);
-        if (overlapB - overlapT >= 20) {
-          const midY = (overlapT + overlapB) / 2;
-          const step = Math.min(26, (overlapB - overlapT) / parallelCount);
-          const laneY = clampNum(midY + idxOffset * step, overlapT, overlapB);
-          effSourceY = laneY;
-          effTargetY = laneY;
-          routeAsStraight = true;
-        } else {
-          const srcMin = Math.min(src.y + 12, scy);
-          const srcMax = Math.max(src.y + src.h - 12, scy);
-          const srcStep = Math.min(22, Math.max(0, srcMax - srcMin) / parallelCount);
-          effSourceY = clampNum(scy + idxOffset * srcStep, srcMin, srcMax);
-
-          const tgtMin = Math.min(tgt.y + 12, tcy);
-          const tgtMax = Math.max(tgt.y + tgt.h - 12, tcy);
-          const tgtStep = Math.min(22, Math.max(0, tgtMax - tgtMin) / parallelCount);
-          effTargetY = clampNum(tcy + idxOffset * tgtStep, tgtMin, tgtMax);
-          routeAsStraight = false;
-        }
-      }
-    } else if (sourceNodeRect && targetNodeRect) {
-      // B. 单边或已明确指定 Handle：绝不偏移明确 Handle；仅对未具体绑定端择优朝向与自动拉直微差
-      const src = sourceNodeRect;
-      const tgt = targetNodeRect;
-      const scx = src.x + src.w / 2;
-      const scy = src.y + src.h / 2;
-      const tcx = tgt.x + tgt.w / 2;
-      const tcy = tgt.y + tgt.h / 2;
-
-      if (!hasExplicitSource && !hasExplicitTarget) {
         if (Math.abs(tcy - scy) >= Math.abs(tcx - scx)) {
           const srcAbove = scy <= tcy;
-          effSourceX = scx;
           effSourceY = srcAbove ? src.y + src.h : src.y;
-          effSourcePos = srcAbove ? Position.Bottom : Position.Top;
-          effTargetX = tcx;
           effTargetY = srcAbove ? tgt.y : tgt.y + tgt.h;
+          effSourcePos = srcAbove ? Position.Bottom : Position.Top;
           effTargetPos = srcAbove ? Position.Top : Position.Bottom;
+
+          const overlapL = Math.max(src.x + 16, tgt.x + 16);
+          const overlapR = Math.min(src.x + src.w - 16, tgt.x + tgt.w - 16);
+          if (overlapR - overlapL >= 20) {
+            const midX = (overlapL + overlapR) / 2;
+            const step = Math.min(26, (overlapR - overlapL) / parallelCount);
+            const laneX = clampNum(midX + idxOffset * step, overlapL, overlapR);
+            effSourceX = laneX;
+            effTargetX = laneX;
+            routeAsStraight = true;
+          } else {
+            const srcMin = Math.min(src.x + 14, scx);
+            const srcMax = Math.max(src.x + src.w - 14, scx);
+            const srcStep = Math.min(22, Math.max(0, srcMax - srcMin) / parallelCount);
+            effSourceX = clampNum(scx + idxOffset * srcStep, srcMin, srcMax);
+
+            const tgtMin = Math.min(tgt.x + 14, tcx);
+            const tgtMax = Math.max(tgt.x + tgt.w - 14, tcx);
+            const tgtStep = Math.min(22, Math.max(0, tgtMax - tgtMin) / parallelCount);
+            effTargetX = clampNum(tcx + idxOffset * tgtStep, tgtMin, tgtMax);
+            routeAsStraight = false;
+          }
         } else {
           const srcLeft = scx <= tcx;
           effSourceX = srcLeft ? src.x + src.w : src.x;
-          effSourceY = scy;
-          effSourcePos = srcLeft ? Position.Right : Position.Left;
           effTargetX = srcLeft ? tgt.x : tgt.x + tgt.w;
-          effTargetY = tcy;
+          effSourcePos = srcLeft ? Position.Right : Position.Left;
           effTargetPos = srcLeft ? Position.Left : Position.Right;
+
+          const overlapT = Math.max(src.y + 12, tgt.y + 12);
+          const overlapB = Math.min(src.y + src.h - 12, tgt.y + tgt.h - 12);
+          if (overlapB - overlapT >= 20) {
+            const midY = (overlapT + overlapB) / 2;
+            const step = Math.min(26, (overlapB - overlapT) / parallelCount);
+            const laneY = clampNum(midY + idxOffset * step, overlapT, overlapB);
+            effSourceY = laneY;
+            effTargetY = laneY;
+            routeAsStraight = true;
+          } else {
+            const srcMin = Math.min(src.y + 12, scy);
+            const srcMax = Math.max(src.y + src.h - 12, scy);
+            const srcStep = Math.min(22, Math.max(0, srcMax - srcMin) / parallelCount);
+            effSourceY = clampNum(scy + idxOffset * srcStep, srcMin, srcMax);
+
+            const tgtMin = Math.min(tgt.y + 12, tcy);
+            const tgtMax = Math.max(tgt.y + tgt.h - 12, tcy);
+            const tgtStep = Math.min(22, Math.max(0, tgtMax - tgtMin) / parallelCount);
+            effTargetY = clampNum(tcy + idxOffset * tgtStep, tgtMin, tgtMax);
+            routeAsStraight = false;
+          }
         }
-      } else if (!hasExplicitSource && hasExplicitTarget) {
-        const dx = effTargetX - scx;
-        const dy = effTargetY - scy;
-        if (Math.abs(dy) >= Math.abs(dx)) {
-          effSourceX = scx;
-          effSourceY = dy >= 0 ? src.y + src.h : src.y;
-          effSourcePos = dy >= 0 ? Position.Bottom : Position.Top;
-        } else {
-          effSourceX = dx >= 0 ? src.x + src.w : src.x;
-          effSourceY = scy;
-          effSourcePos = dx >= 0 ? Position.Right : Position.Left;
+      } else if (sourceNodeRect && targetNodeRect) {
+        // B. 单边或已明确指定 Handle：绝不偏移明确 Handle；仅对未具体绑定端择优朝向与自动拉直微差
+        const src = sourceNodeRect;
+        const tgt = targetNodeRect;
+        const scx = src.x + src.w / 2;
+        const scy = src.y + src.h / 2;
+        const tcx = tgt.x + tgt.w / 2;
+        const tcy = tgt.y + tgt.h / 2;
+
+        if (!hasExplicitSource && !hasExplicitTarget) {
+          if (Math.abs(tcy - scy) >= Math.abs(tcx - scx)) {
+            const srcAbove = scy <= tcy;
+            effSourceX = scx;
+            effSourceY = srcAbove ? src.y + src.h : src.y;
+            effSourcePos = srcAbove ? Position.Bottom : Position.Top;
+            effTargetX = tcx;
+            effTargetY = srcAbove ? tgt.y : tgt.y + tgt.h;
+            effTargetPos = srcAbove ? Position.Top : Position.Bottom;
+          } else {
+            const srcLeft = scx <= tcx;
+            effSourceX = srcLeft ? src.x + src.w : src.x;
+            effSourceY = scy;
+            effSourcePos = srcLeft ? Position.Right : Position.Left;
+            effTargetX = srcLeft ? tgt.x : tgt.x + tgt.w;
+            effTargetY = tcy;
+            effTargetPos = srcLeft ? Position.Left : Position.Right;
+          }
+        } else if (!hasExplicitSource && hasExplicitTarget) {
+          const dx = effTargetX - scx;
+          const dy = effTargetY - scy;
+          if (Math.abs(dy) >= Math.abs(dx)) {
+            effSourceX = scx;
+            effSourceY = dy >= 0 ? src.y + src.h : src.y;
+            effSourcePos = dy >= 0 ? Position.Bottom : Position.Top;
+          } else {
+            effSourceX = dx >= 0 ? src.x + src.w : src.x;
+            effSourceY = scy;
+            effSourcePos = dx >= 0 ? Position.Right : Position.Left;
+          }
+        } else if (hasExplicitSource && !hasExplicitTarget) {
+          const dx = tcx - effSourceX;
+          const dy = tcy - effSourceY;
+          if (Math.abs(dy) >= Math.abs(dx)) {
+            effTargetX = tcx;
+            effTargetY = dy >= 0 ? tgt.y : tgt.y + tgt.h;
+            effTargetPos = dy >= 0 ? Position.Top : Position.Bottom;
+          } else {
+            effTargetX = dx >= 0 ? tgt.x : tgt.x + tgt.w;
+            effTargetY = tcy;
+            effTargetPos = dx >= 0 ? Position.Left : Position.Right;
+          }
         }
-      } else if (hasExplicitSource && !hasExplicitTarget) {
-        const dx = tcx - effSourceX;
-        const dy = tcy - effSourceY;
-        if (Math.abs(dy) >= Math.abs(dx)) {
-          effTargetX = tcx;
-          effTargetY = dy >= 0 ? tgt.y : tgt.y + tgt.h;
-          effTargetPos = dy >= 0 ? Position.Top : Position.Bottom;
-        } else {
-          effTargetX = dx >= 0 ? tgt.x : tgt.x + tgt.w;
-          effTargetY = tcy;
-          effTargetPos = dx >= 0 ? Position.Left : Position.Right;
+
+        // 直线微差自动拉直对齐（明确指定的 Handle 保持原地不动）
+        if (routeAsStraight) {
+          if (
+            Math.abs(effSourceX - effTargetX) <= 26 &&
+            Math.abs(tcy - scy) >= Math.abs(tcx - scx) * 0.5
+          ) {
+            if (!hasExplicitSource && !hasExplicitTarget) {
+              const midX = (effSourceX + effTargetX) / 2;
+              if (
+                midX >= src.x + 8 &&
+                midX <= src.x + src.w - 8 &&
+                midX >= tgt.x + 8 &&
+                midX <= tgt.x + tgt.w - 8
+              ) {
+                effSourceX = midX;
+                effTargetX = midX;
+              }
+            } else if (
+              hasExplicitSource &&
+              !hasExplicitTarget &&
+              effSourceX >= tgt.x + 8 &&
+              effSourceX <= tgt.x + tgt.w - 8
+            ) {
+              effTargetX = effSourceX;
+            } else if (
+              !hasExplicitSource &&
+              hasExplicitTarget &&
+              effTargetX >= src.x + 8 &&
+              effTargetX <= src.x + src.w - 8
+            ) {
+              effSourceX = effTargetX;
+            }
+          } else if (
+            Math.abs(effSourceY - effTargetY) <= 20 &&
+            Math.abs(tcx - scx) >= Math.abs(tcy - scy) * 0.5
+          ) {
+            if (!hasExplicitSource && !hasExplicitTarget) {
+              const midY = (effSourceY + effTargetY) / 2;
+              if (
+                midY >= src.y + 6 &&
+                midY <= src.y + src.h - 6 &&
+                midY >= tgt.y + 6 &&
+                midY <= tgt.y + tgt.h - 6
+              ) {
+                effSourceY = midY;
+                effTargetY = midY;
+              }
+            } else if (
+              hasExplicitSource &&
+              !hasExplicitTarget &&
+              effSourceY >= tgt.y + 6 &&
+              effSourceY <= tgt.y + tgt.h - 6
+            ) {
+              effTargetY = effSourceY;
+            } else if (
+              !hasExplicitSource &&
+              hasExplicitTarget &&
+              effTargetY >= src.y + 6 &&
+              effTargetY <= src.y + src.h - 6
+            ) {
+              effSourceY = effTargetY;
+            }
+          }
         }
       }
 
-      // 直线微差自动拉直对齐（明确指定的 Handle 保持原地不动）
+      // C. 直线路由下对椭圆（use-case / er-attribute / mind-topic）与菱形（decision / choice_state / er-relationship）做轮廓解析裁剪
+      if (routeAsStraight && sourceNodeRect && targetNodeRect) {
+        const srcShape = getNodeShapeKind(sourceNodeType);
+        const tgtShape = getNodeShapeKind(targetNodeType);
+        const prevSrcX = effSourceX;
+        const prevSrcY = effSourceY;
+        const prevTgtX = effTargetX;
+        const prevTgtY = effTargetY;
+
+        if (srcShape !== "rect" && !hasExplicitSource) {
+          const clippedSrc = clipPointToNonRectShape(
+            prevTgtX,
+            prevTgtY,
+            prevSrcX,
+            prevSrcY,
+            sourceNodeRect,
+            srcShape,
+            sourceNodeType
+          );
+          effSourceX = clippedSrc.x;
+          effSourceY = clippedSrc.y;
+        }
+        if (tgtShape !== "rect" && !hasExplicitTarget) {
+          const clippedTgt = clipPointToNonRectShape(
+            effSourceX,
+            effSourceY,
+            prevTgtX,
+            prevTgtY,
+            targetNodeRect,
+            tgtShape,
+            targetNodeType
+          );
+          effTargetX = clippedTgt.x;
+          effTargetY = clippedTgt.y;
+        }
+      }
+
       if (routeAsStraight) {
-        if (
-          Math.abs(effSourceX - effTargetX) <= 26 &&
-          Math.abs(tcy - scy) >= Math.abs(tcx - scx) * 0.5
-        ) {
-          if (!hasExplicitSource && !hasExplicitTarget) {
-            const midX = (effSourceX + effTargetX) / 2;
-            if (
-              midX >= src.x + 8 &&
-              midX <= src.x + src.w - 8 &&
-              midX >= tgt.x + 8 &&
-              midX <= tgt.x + tgt.w - 8
-            ) {
-              effSourceX = midX;
-              effTargetX = midX;
-            }
-          } else if (
-            hasExplicitSource &&
-            !hasExplicitTarget &&
-            effSourceX >= tgt.x + 8 &&
-            effSourceX <= tgt.x + tgt.w - 8
-          ) {
-            effTargetX = effSourceX;
-          } else if (
-            !hasExplicitSource &&
-            hasExplicitTarget &&
-            effTargetX >= src.x + 8 &&
-            effTargetX <= src.x + src.w - 8
-          ) {
-            effSourceX = effTargetX;
-          }
-        } else if (
-          Math.abs(effSourceY - effTargetY) <= 20 &&
-          Math.abs(tcx - scx) >= Math.abs(tcy - scy) * 0.5
-        ) {
-          if (!hasExplicitSource && !hasExplicitTarget) {
-            const midY = (effSourceY + effTargetY) / 2;
-            if (
-              midY >= src.y + 6 &&
-              midY <= src.y + src.h - 6 &&
-              midY >= tgt.y + 6 &&
-              midY <= tgt.y + tgt.h - 6
-            ) {
-              effSourceY = midY;
-              effTargetY = midY;
-            }
-          } else if (
-            hasExplicitSource &&
-            !hasExplicitTarget &&
-            effSourceY >= tgt.y + 6 &&
-            effSourceY <= tgt.y + tgt.h - 6
-          ) {
-            effTargetY = effSourceY;
-          } else if (
-            !hasExplicitSource &&
-            hasExplicitTarget &&
-            effTargetY >= src.y + 6 &&
-            effTargetY <= src.y + src.h - 6
-          ) {
-            effSourceY = effTargetY;
-          }
-        }
-      }
-    }
-
-    // C. 直线路由下对椭圆（use-case / er-attribute / mind-topic）与菱形（decision / choice_state / er-relationship）做轮廓解析裁剪
-    if (routeAsStraight && sourceNodeRect && targetNodeRect) {
-      const srcShape = getNodeShapeKind(sourceNodeType);
-      const tgtShape = getNodeShapeKind(targetNodeType);
-      const prevSrcX = effSourceX;
-      const prevSrcY = effSourceY;
-      const prevTgtX = effTargetX;
-      const prevTgtY = effTargetY;
-
-      if (srcShape !== "rect" && !hasExplicitSource) {
-        const clippedSrc = clipPointToNonRectShape(
-          prevTgtX,
-          prevTgtY,
-          prevSrcX,
-          prevSrcY,
-          sourceNodeRect,
-          srcShape,
-          sourceNodeType
+        const poly = buildRoundedPolylinePath(
+          [
+            { x: effSourceX, y: effSourceY },
+            { x: effTargetX, y: effTargetY },
+          ],
+          6,
+          { slotIndex: labelSlotIndex, slotCount: labelSlotCount, edgeId: id }
         );
-        effSourceX = clippedSrc.x;
-        effSourceY = clippedSrc.y;
-      }
-      if (tgtShape !== "rect" && !hasExplicitTarget) {
-        const clippedTgt = clipPointToNonRectShape(
-          effSourceX,
-          effSourceY,
-          prevTgtX,
-          prevTgtY,
-          targetNodeRect,
-          tgtShape,
-          targetNodeType
-        );
-        effTargetX = clippedTgt.x;
-        effTargetY = clippedTgt.y;
-      }
-    }
-
-    const [path, lx, ly] = routeAsStraight
-      ? getStraightPath({
-          sourceX: effSourceX,
-          sourceY: effSourceY,
-          targetX: effTargetX,
-          targetY: effTargetY,
-        })
-      : getSmoothStepPath({
+        edgePath = poly.path;
+        labelX = poly.labelX;
+        labelY = poly.labelY;
+        srcTagX = poly.srcTagX;
+        srcTagY = poly.srcTagY;
+        tgtTagX = poly.tgtTagX;
+        tgtTagY = poly.tgtTagY;
+        srcTangent = poly.srcTangent;
+        tgtTangent = poly.tgtTangent;
+      } else {
+        const [path, lx, ly] = getSmoothStepPath({
           sourceX: effSourceX,
           sourceY: effSourceY,
           sourcePosition: effSourcePos,
@@ -857,30 +994,22 @@ export function ModelingEdge({
           targetPosition: effTargetPos,
           borderRadius: 6,
         });
-    edgePath = path;
-    labelX = lx;
-    labelY = ly;
+        edgePath = path;
+        labelX = lx;
+        labelY = ly;
 
-    const segDx = effTargetX - effSourceX;
-    const segDy = effTargetY - effSourceY;
-    const segLen = Math.hypot(segDx, segDy) || 1;
-    if (routeAsStraight) {
-      srcTangent = { x: segDx / segLen, y: segDy / segLen };
-      tgtTangent = { x: segDx / segLen, y: segDy / segLen };
-      const tagDist = Math.min(28, Math.max(16, segLen * 0.16));
-      srcTagX = effSourceX + srcTangent.x * tagDist;
-      srcTagY = effSourceY + srcTangent.y * tagDist;
-      tgtTagX = effTargetX - tgtTangent.x * tagDist;
-      tgtTagY = effTargetY - tgtTangent.y * tagDist;
-    } else {
-      srcTangent = positionToOutwardVector(effSourcePos);
-      const tgtOut = positionToOutwardVector(effTargetPos);
-      tgtTangent = { x: -tgtOut.x, y: -tgtOut.y };
-      const tagDist = Math.min(26, Math.max(16, segLen * 0.14));
-      srcTagX = effSourceX + srcTangent.x * tagDist;
-      srcTagY = effSourceY + srcTangent.y * tagDist;
-      tgtTagX = effTargetX - tgtTangent.x * tagDist;
-      tgtTagY = effTargetY - tgtTangent.y * tagDist;
+        const segDx = effTargetX - effSourceX;
+        const segDy = effTargetY - effSourceY;
+        const segLen = Math.hypot(segDx, segDy) || 1;
+        srcTangent = positionToOutwardVector(effSourcePos);
+        const tgtOut = positionToOutwardVector(effTargetPos);
+        tgtTangent = { x: -tgtOut.x, y: -tgtOut.y };
+        const tagDist = Math.min(26, Math.max(16, segLen * 0.14));
+        srcTagX = effSourceX + srcTangent.x * tagDist;
+        srcTagY = effSourceY + srcTangent.y * tagDist;
+        tgtTagX = effTargetX - tgtTangent.x * tagDist;
+        tgtTagY = effTargetY - tgtTangent.y * tagDist;
+      }
     }
   }
 
@@ -917,21 +1046,35 @@ export function ModelingEdge({
     kind === "er-link" &&
     (relation?.stereotype ?? "").toLowerCase().includes("total");
 
+  const baseRelTitle = relation
+    ? relation.name || presentation?.label || ""
+    : presentation?.label || "";
+  const relLabel = relation
+    ? baseRelTitle || relation.logical_name?.trim()
+      ? formatInlineBilingualName(baseRelTitle, relation.logical_name, namingMode)
+      : ""
+    : baseRelTitle;
+  const stereo = relation?.stereotype?.trim() ?? "";
+  const normStereo = stereo.replace(/[«»<>]/g, "").toLowerCase();
+  const normRel = relLabel.replace(/[«»<>]/g, "").toLowerCase();
+  const skipStereo =
+    !stereo ||
+    stereo === relLabel ||
+    (normStereo.length > 0 && normRel.includes(normStereo));
   const rawMainLabel = [
-    relation?.stereotype ?? "",
-    presentation?.label || relation?.name || "",
+    !skipStereo ? stereo : "",
+    relLabel,
     relation?.guard ? `[${relation.guard}]` : "",
   ]
     .filter(Boolean)
     .join(" ");
 
   const seqNumber = data?.sequenceNumber?.trim();
+  const cleanMainLabel = rawMainLabel.replace(/^\d+(?:\.\d+)*[a-z]?:\s*/i, "");
   const mainLabel =
     diagramKind === "sequence" && seqNumber
-      ? rawMainLabel
-        ? rawMainLabel.startsWith(`${seqNumber}:`)
-          ? rawMainLabel
-          : `${seqNumber}: ${rawMainLabel}`
+      ? cleanMainLabel
+        ? `${seqNumber}: ${cleanMainLabel}`
         : `${seqNumber}:`
       : rawMainLabel;
 

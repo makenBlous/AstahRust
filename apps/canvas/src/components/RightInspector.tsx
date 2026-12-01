@@ -17,6 +17,7 @@ import {
   buildToggleRequirementBindingOp,
   buildUpsertElementOp,
   buildUpsertRequirementOp,
+  formatInlineBilingualName,
   normalizeInspectorTab,
   resolveInspectorMode,
   type InspectorTabKey,
@@ -27,7 +28,9 @@ import type {
   EdgeRouteStyle,
   ErCardinality,
   ErDisplayMode,
+  NamingMode,
   NodePresentation,
+  PackageNode,
   ProjectDocument,
   RelationEnd,
   RelationKind,
@@ -48,8 +51,10 @@ export interface RightInspectorProps {
   activeDiagram: DiagramDocument | null;
   selection: WorkbenchSelection;
   coverageLens: boolean;
+  namingMode: NamingMode;
   busy: boolean;
   onToggleCoverageLens: () => void;
+  onExplicitErDisplayMode?: (diagramId: string) => void;
   onSelectRequirement: (reqId: string) => void;
   onJumpToDiagram: (diagramId: string, elementId?: string | null) => void;
   onJumpToReqClause: (clauseId: string) => void;
@@ -73,8 +78,10 @@ export function RightInspector({
   activeDiagram,
   selection,
   coverageLens,
+  namingMode,
   busy,
   onToggleCoverageLens,
+  onExplicitErDisplayMode,
   onSelectRequirement,
   onJumpToDiagram,
   onJumpToReqClause,
@@ -103,6 +110,7 @@ export function RightInspector({
   const [memberDslInput, setMemberDslInput] = useState("");
 
   const [edgeLabel, setEdgeLabel] = useState("");
+  const [edgeLogicalName, setEdgeLogicalName] = useState("");
   const [edgeStereotype, setEdgeStereotype] = useState("");
   const [edgeSrcRole, setEdgeSrcRole] = useState("");
   const [edgeSrcMult, setEdgeSrcMult] = useState("");
@@ -156,6 +164,15 @@ export function RightInspector({
     ? (project.elements[selectedElementId] ?? null)
     : null;
 
+  const selectedPackage: PackageNode | null =
+    selection.type === "package"
+      ? (project.packages.find((p) => p.id === selection.packageId) ?? null)
+      : null;
+
+  const activeDiagramOwnerPackage: PackageNode | null =
+    activeDiagram?.owner_package_id
+      ? (project.packages.find((p) => p.id === activeDiagram.owner_package_id) ?? null)
+      : null;
   const targetableElements = Object.values(project.elements).filter(
     (e) =>
       e.kind === "class" ||
@@ -199,7 +216,8 @@ export function RightInspector({
 
   useEffect(() => {
     if (selectedEdge) {
-      setEdgeLabel(selectedEdge.label);
+      setEdgeLabel(selectedRelation?.name ?? selectedEdge.label);
+      setEdgeLogicalName(selectedRelation?.logical_name ?? "");
       setEdgeStereotype(selectedRelation?.stereotype ?? "");
       setEdgeSrcRole(selectedRelation?.source_end.role ?? "");
       setEdgeSrcMult(selectedRelation?.source_end.multiplicity ?? "");
@@ -212,6 +230,8 @@ export function RightInspector({
     selectedEdge?.label,
     selectedEdge?.y_offset,
     selectedRelation?.id,
+    selectedRelation?.name,
+    selectedRelation?.logical_name,
     selectedRelation?.stereotype,
     selectedRelation?.source_end.role,
     selectedRelation?.source_end.multiplicity,
@@ -692,7 +712,7 @@ export function RightInspector({
                 >
                   {targetableElements.map((te) => (
                     <option key={te.id} value={te.id}>
-                      载体: {te.name}
+                      载体: {formatInlineBilingualName(te.name, te.logical_name, namingMode)}
                     </option>
                   ))}
                 </select>
@@ -837,7 +857,11 @@ export function RightInspector({
                       whiteSpace: "nowrap",
                     }}
                   >
-                    {elem.name}
+                    {formatInlineBilingualName(
+                      elem.name,
+                      elem.logical_name,
+                      namingMode
+                    )}
                   </span>
                   {refs.length > 0 ? (
                     <button
@@ -910,6 +934,7 @@ export function RightInspector({
           patch: Partial<{
             kind: RelationKind;
             name: string;
+            logical_name: string | null;
             stereotype: string | null;
             source_end: RelationEnd;
             target_end: RelationEnd;
@@ -922,6 +947,10 @@ export function RightInspector({
               id: selectedRelation.id,
               kind: patch.kind ?? selectedRelation.kind,
               name: patch.name ?? selectedRelation.name,
+              logical_name:
+                patch.logical_name !== undefined
+                  ? patch.logical_name
+                  : (selectedRelation.logical_name ?? null),
               source_id: selectedRelation.source_id,
               target_id: selectedRelation.target_id,
               stereotype:
@@ -949,13 +978,18 @@ export function RightInspector({
               关系与连线属性检查器
             </div>
             <div className="field-group">
-              <label className="field-label">连线标签</label>
+              <label className="field-label">
+                {selectedRelation ? "物理名称 (英文)" : "连线标签"}
+              </label>
               <input
                 className="field-input"
                 value={edgeLabel}
                 onChange={(e) => setEdgeLabel(e.target.value)}
                 onBlur={() => {
-                  if (edgeLabel !== selectedEdge.label) {
+                  const baseTarget = selectedRelation
+                    ? selectedRelation.name
+                    : selectedEdge.label;
+                  if (edgeLabel !== baseTarget) {
                     const ops: BatchOp[] = [
                       {
                         op: "update_edge_presentation",
@@ -970,6 +1004,7 @@ export function RightInspector({
                         id: selectedRelation.id,
                         kind: selectedRelation.kind,
                         name: edgeLabel,
+                        logical_name: selectedRelation.logical_name ?? null,
                         source_id: selectedRelation.source_id,
                         target_id: selectedRelation.target_id,
                         stereotype: selectedRelation.stereotype ?? null,
@@ -979,11 +1014,31 @@ export function RightInspector({
                         target_end: selectedRelation.target_end,
                       });
                     }
-                    void onCommitBatch("更新连线标签", ops);
+                    void onCommitBatch("更新连线物理名称", ops);
                   }
                 }}
               />
             </div>
+
+            {selectedRelation && (
+              <div className="field-group">
+                <label className="field-label">逻辑名称 (中文)</label>
+                <input
+                  className="field-input"
+                  value={edgeLogicalName}
+                  onChange={(e) => setEdgeLogicalName(e.target.value)}
+                  placeholder="输入中文逻辑关系名..."
+                  onBlur={() => {
+                    const nextLog = edgeLogicalName.trim() || null;
+                    if (nextLog !== (selectedRelation.logical_name ?? null)) {
+                      commitRelationPatch("更新关系逻辑名称", {
+                        logical_name: nextLog,
+                      });
+                    }
+                  }}
+                />
+              </div>
+            )}
 
             <div className="field-row-2">
               <div>
@@ -1613,12 +1668,172 @@ export function RightInspector({
         );
       }
 
+      // 2.5) 选中包（PackageNode）编辑视图
+      if (selectedPackage) {
+        return (
+          <div className="er-panel-section">
+            <div className="er-panel-banner">包命名空间编辑</div>
+            <div className="field-group">
+              <label className="field-label">物理名称 (英文)</label>
+              <input
+                key={`pkg-name-${selectedPackage.id}-${selectedPackage.name}`}
+                className="field-input"
+                defaultValue={selectedPackage.name}
+                onBlur={(e) => {
+                  const trimmed = e.target.value.trim();
+                  if (trimmed && trimmed !== selectedPackage.name) {
+                    void onCommitBatch(`更新包物理名 ${trimmed}`, [
+                      {
+                        op: "upsert_package",
+                        id: selectedPackage.id,
+                        name: trimmed,
+                        logical_name: selectedPackage.logical_name ?? null,
+                        parent_id: selectedPackage.parent_id ?? null,
+                      },
+                    ]);
+                  }
+                }}
+              />
+            </div>
+            <div className="field-group" style={{ marginBottom: 2 }}>
+              <label className="field-label">逻辑名称 (中文)</label>
+              <input
+                key={`pkg-log-${selectedPackage.id}-${selectedPackage.logical_name ?? ""}`}
+                className="field-input"
+                defaultValue={selectedPackage.logical_name ?? ""}
+                placeholder="输入中文逻辑名称..."
+                onBlur={(e) => {
+                  const nextLog = e.target.value.trim() || null;
+                  if (nextLog !== (selectedPackage.logical_name ?? null)) {
+                    void onCommitBatch(`更新包逻辑名`, [
+                      {
+                        op: "upsert_package",
+                        id: selectedPackage.id,
+                        name: selectedPackage.name,
+                        logical_name: nextLog,
+                        parent_id: selectedPackage.parent_id ?? null,
+                      },
+                    ]);
+                  }
+                }}
+              />
+            </div>
+          </div>
+        );
+      }
+
       // 3) 语义元素属性编辑
       if (!selectedElement) {
         return (
-          <div style={{ color: "var(--text-muted)", padding: "12px 2px" }}>
-            选中画布节点、连线或模型树元素以编辑其语义属性与图元视图。
-          </div>
+          <>
+            {activeDiagram && (
+              <div className="er-panel-section">
+                <div className="er-panel-banner">当前图表命名</div>
+                <div className="field-group">
+                  <label className="field-label">物理名称 (英文)</label>
+                  <input
+                    key={`diag-name-${activeDiagram.id}-${activeDiagram.name}`}
+                    className="field-input"
+                    defaultValue={activeDiagram.name}
+                    onBlur={(e) => {
+                      const trimmed = e.target.value.trim();
+                      if (trimmed && trimmed !== activeDiagram.name) {
+                        void onCommitBatch(`更新图表物理名 ${trimmed}`, [
+                          {
+                            op: "update_diagram",
+                            id: activeDiagram.id,
+                            name: trimmed,
+                          },
+                        ]);
+                      }
+                    }}
+                  />
+                </div>
+                <div className="field-group" style={{ marginBottom: 2 }}>
+                  <label className="field-label">逻辑名称 (中文)</label>
+                  <input
+                    key={`diag-log-${activeDiagram.id}-${activeDiagram.logical_name ?? ""}`}
+                    className="field-input"
+                    defaultValue={activeDiagram.logical_name ?? ""}
+                    placeholder="输入图表中文逻辑名称..."
+                    onBlur={(e) => {
+                      const nextLog = e.target.value.trim() || null;
+                      if (nextLog !== (activeDiagram.logical_name ?? null)) {
+                        void onCommitBatch(`更新图表逻辑名`, [
+                          {
+                            op: "update_diagram",
+                            id: activeDiagram.id,
+                            logical_name: nextLog,
+                          },
+                        ]);
+                      }
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {activeDiagramOwnerPackage && (
+              <div className="er-panel-section">
+                <div className="er-panel-banner">所属包命名</div>
+                <div className="field-group">
+                  <label className="field-label">物理名称 (英文)</label>
+                  <input
+                    key={`ownpkg-name-${activeDiagramOwnerPackage.id}-${activeDiagramOwnerPackage.name}`}
+                    className="field-input"
+                    defaultValue={activeDiagramOwnerPackage.name}
+                    onBlur={(e) => {
+                      const trimmed = e.target.value.trim();
+                      if (trimmed && trimmed !== activeDiagramOwnerPackage.name) {
+                        void onCommitBatch(`更新包物理名 ${trimmed}`, [
+                          {
+                            op: "upsert_package",
+                            id: activeDiagramOwnerPackage.id,
+                            name: trimmed,
+                            logical_name:
+                              activeDiagramOwnerPackage.logical_name ?? null,
+                            parent_id:
+                              activeDiagramOwnerPackage.parent_id ?? null,
+                          },
+                        ]);
+                      }
+                    }}
+                  />
+                </div>
+                <div className="field-group" style={{ marginBottom: 2 }}>
+                  <label className="field-label">逻辑名称 (中文)</label>
+                  <input
+                    key={`ownpkg-log-${activeDiagramOwnerPackage.id}-${activeDiagramOwnerPackage.logical_name ?? ""}`}
+                    className="field-input"
+                    defaultValue={activeDiagramOwnerPackage.logical_name ?? ""}
+                    placeholder="输入包中文逻辑名称..."
+                    onBlur={(e) => {
+                      const nextLog = e.target.value.trim() || null;
+                      if (
+                        nextLog !==
+                        (activeDiagramOwnerPackage.logical_name ?? null)
+                      ) {
+                        void onCommitBatch(`更新包逻辑名`, [
+                          {
+                            op: "upsert_package",
+                            id: activeDiagramOwnerPackage.id,
+                            name: activeDiagramOwnerPackage.name,
+                            logical_name: nextLog,
+                            parent_id:
+                              activeDiagramOwnerPackage.parent_id ?? null,
+                          },
+                        ]);
+                      }
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
+            <div style={{ color: "var(--text-muted)", padding: "8px 2px" }}>
+              选中画布节点、连线或模型树元素/包以编辑其语义属性与图元视图。
+            </div>
+          </>
         );
       }
 
@@ -1694,15 +1909,16 @@ export function RightInspector({
                         className={`qe-btn${
                           activeDiagram.er_display_mode === mode ? " primary" : ""
                         }`}
-                        onClick={() =>
+                        onClick={() => {
+                          onExplicitErDisplayMode?.(activeDiagram.id);
                           void onCommitBatch(`切换 ER 显示模式为 ${lbl}`, [
                             {
                               op: "update_diagram",
                               id: activeDiagram.id,
                               er_display_mode: mode,
                             },
-                          ])
-                        }
+                          ]);
+                        }}
                       >
                         {lbl}
                       </button>
@@ -1788,13 +2004,7 @@ export function RightInspector({
           )}
 
           <div className="field-group">
-            <label className="field-label">
-              {isTableOrErEntity
-                ? "物理名 (Name / 跨图同步)"
-                : isErRelationship
-                  ? "联系动词名称（跨图同步）"
-                  : "元素名称（跨图同步）"}
-            </label>
+            <label className="field-label">物理名称 (英文)</label>
             <input
               className="field-input"
               value={elName}
@@ -1802,13 +2012,9 @@ export function RightInspector({
               onBlur={() => {
                 const trimmed = elName.trim();
                 if (trimmed && trimmed !== selectedElement.name) {
-                  void onCommitBatch(`重命名 ${selectedElement.name}`, [
+                  void onCommitBatch(`更新元素物理名 ${selectedElement.name}`, [
                     buildUpsertElementOp(selectedElement, {
                       name: trimmed,
-                      ...((isErAttribute || isErRelationship) &&
-                      selectedElement.logical_name
-                        ? { logical_name: trimmed }
-                        : {}),
                     }),
                   ]);
                 }
@@ -1816,25 +2022,27 @@ export function RightInspector({
             />
           </div>
 
-          {isTableOrErEntity ? (
-            <div className="field-group">
-              <label className="field-label">逻辑中文名 (Logical Name)</label>
-              <input
-                className="field-input"
-                value={elLogicalName}
-                onChange={(e) => setElLogicalName(e.target.value)}
-                onBlur={() => {
-                  if (elLogicalName !== (selectedElement.logical_name ?? "")) {
-                    void onCommitBatch(`更新实体逻辑名`, [
-                      buildUpsertElementOp(selectedElement, {
-                        logical_name: elLogicalName || null,
-                      }),
-                    ]);
-                  }
-                }}
-              />
-            </div>
-          ) : (
+          <div className="field-group">
+            <label className="field-label">逻辑名称 (中文)</label>
+            <input
+              className="field-input"
+              value={elLogicalName}
+              onChange={(e) => setElLogicalName(e.target.value)}
+              placeholder="输入中文逻辑名称..."
+              onBlur={() => {
+                const nextLog = elLogicalName.trim() || null;
+                if (nextLog !== (selectedElement.logical_name ?? null)) {
+                  void onCommitBatch(`更新元素逻辑名`, [
+                    buildUpsertElementOp(selectedElement, {
+                      logical_name: nextLog,
+                    }),
+                  ]);
+                }
+              }}
+            />
+          </div>
+
+          {!isTableOrErEntity && (
             <div className="field-group">
               <label className="field-label">构造型 (Stereotype)</label>
               <input
@@ -2047,124 +2255,295 @@ export function RightInspector({
 
               {isTableOrErEntity ? (
                 selectedElement.columns.map((col, idx) => (
-                  <div key={`${col.name}-${idx}`} className="member-row-card">
-                    <span
-                      style={{
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                        flex: 1,
-                        minWidth: 0,
-                      }}
-                    >
-                      {col.pk ? "[PK] " : col.fk ? "[FK] " : ""}
-                      {col.name}: {col.data_type}
-                    </span>
+                  <div
+                    key={`${col.name}-${col.logical_name ?? ""}-${idx}`}
+                    className="member-row-card"
+                    style={{ flexDirection: "column", alignItems: "stretch", gap: 4 }}
+                  >
                     <div
                       style={{
-                        display: "inline-flex",
+                        display: "flex",
                         alignItems: "center",
-                        gap: 3,
-                        flexShrink: 0,
+                        justifyContent: "space-between",
+                        gap: 4,
                       }}
                     >
-                      <button
-                        type="button"
-                        className={`er-badge ${col.pk ? "er-pk" : "er-nn"}`}
-                        style={{ border: "none", cursor: "pointer" }}
-                        title="切换主键 (PK)"
-                        onClick={() =>
-                          void onCommitBatch(`切换字段 ${col.name} 主键`, [
-                            buildUpsertElementOp(selectedElement, {
-                              columns: selectedElement.columns.map((c, i) =>
-                                i === idx
-                                  ? {
-                                      ...c,
-                                      pk: !c.pk,
-                                      not_null: !c.pk ? true : c.not_null,
-                                    }
-                                  : c
-                              ),
-                            }),
-                          ])
-                        }
+                      <span
+                        style={{
+                          fontSize: 10,
+                          color: "var(--text-muted)",
+                          fontFamily: "var(--font-mono)",
+                        }}
                       >
-                        PK
-                      </button>
-                      <button
-                        className="tab-close"
-                        title="删除字段"
-                        onClick={() =>
-                          void onCommitBatch(`删除字段 ${col.name}`, [
-                            buildUpsertElementOp(selectedElement, {
-                              columns: selectedElement.columns.filter(
-                                (_, i) => i !== idx
-                              ),
-                            }),
-                          ])
-                        }
+                        {col.pk ? "[PK] " : col.fk ? "[FK] " : ""}
+                        {col.data_type}
+                      </span>
+                      <div
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 3,
+                          flexShrink: 0,
+                        }}
                       >
-                        <Icon name="close" size={11} />
-                      </button>
+                        <button
+                          type="button"
+                          className={`er-badge ${col.pk ? "er-pk" : "er-nn"}`}
+                          style={{ border: "none", cursor: "pointer" }}
+                          title="切换主键 (PK)"
+                          onClick={() =>
+                            void onCommitBatch(`切换字段 ${col.name} 主键`, [
+                              buildUpsertElementOp(selectedElement, {
+                                columns: selectedElement.columns.map((c, i) =>
+                                  i === idx
+                                    ? {
+                                        ...c,
+                                        pk: !c.pk,
+                                        not_null: !c.pk ? true : c.not_null,
+                                      }
+                                    : c
+                                ),
+                              }),
+                            ])
+                          }
+                        >
+                          PK
+                        </button>
+                        <button
+                          className="tab-close"
+                          title="删除字段"
+                          onClick={() =>
+                            void onCommitBatch(`删除字段 ${col.name}`, [
+                              buildUpsertElementOp(selectedElement, {
+                                columns: selectedElement.columns.filter(
+                                  (_, i) => i !== idx
+                                ),
+                              }),
+                            ])
+                          }
+                        >
+                          <Icon name="close" size={11} />
+                        </button>
+                      </div>
+                    </div>
+                    <div className="field-row-2" style={{ marginBottom: 0 }}>
+                      <input
+                        className="field-input"
+                        style={{ height: 22, fontSize: 11 }}
+                        defaultValue={col.name}
+                        placeholder="物理名 (英文)"
+                        title="物理名称 (英文)"
+                        onBlur={(e) => {
+                          const trimmed = e.target.value.trim();
+                          if (trimmed && trimmed !== col.name) {
+                            void onCommitBatch(`更新字段物理名 ${trimmed}`, [
+                              buildUpsertElementOp(selectedElement, {
+                                columns: selectedElement.columns.map((c, i) =>
+                                  i === idx ? { ...c, name: trimmed } : c
+                                ),
+                              }),
+                            ]);
+                          }
+                        }}
+                      />
+                      <input
+                        className="field-input"
+                        style={{ height: 22, fontSize: 11 }}
+                        defaultValue={col.logical_name ?? ""}
+                        placeholder="逻辑名 (中文)"
+                        title="逻辑名称 (中文)"
+                        onBlur={(e) => {
+                          const nextLog = e.target.value.trim() || null;
+                          if (nextLog !== (col.logical_name ?? null)) {
+                            void onCommitBatch(`更新字段逻辑名`, [
+                              buildUpsertElementOp(selectedElement, {
+                                columns: selectedElement.columns.map((c, i) =>
+                                  i === idx ? { ...c, logical_name: nextLog } : c
+                                ),
+                              }),
+                            ]);
+                          }
+                        }}
+                      />
                     </div>
                   </div>
                 ))
               ) : (
                 <>
                   {selectedElement.attributes.map((attr, idx) => (
-                    <div key={`${attr.name}-${idx}`} className="member-row-card">
-                      <span
+                    <div
+                      key={`attr-${attr.name}-${attr.logical_name ?? ""}-${idx}`}
+                      className="member-row-card"
+                      style={{ flexDirection: "column", alignItems: "stretch", gap: 4 }}
+                    >
+                      <div
                         style={{
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 4,
                         }}
                       >
-                        {attr.name}: {attr.data_type}
-                      </span>
-                      <button
-                        className="tab-close"
-                        title="删除属性"
-                        onClick={() =>
-                          void onCommitBatch(`删除属性 ${attr.name}`, [
-                            buildUpsertElementOp(selectedElement, {
-                              attributes: selectedElement.attributes.filter(
-                                (_, i) => i !== idx
-                              ),
-                            }),
-                          ])
-                        }
-                      >
-                        <Icon name="close" size={11} />
-                      </button>
+                        <span
+                          style={{
+                            fontSize: 10,
+                            color: "var(--text-muted)",
+                            fontFamily: "var(--font-mono)",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          属性 · {attr.data_type}
+                        </span>
+                        <button
+                          className="tab-close"
+                          title="删除属性"
+                          onClick={() =>
+                            void onCommitBatch(`删除属性 ${attr.name}`, [
+                              buildUpsertElementOp(selectedElement, {
+                                attributes: selectedElement.attributes.filter(
+                                  (_, i) => i !== idx
+                                ),
+                              }),
+                            ])
+                          }
+                        >
+                          <Icon name="close" size={11} />
+                        </button>
+                      </div>
+                      <div className="field-row-2" style={{ marginBottom: 0 }}>
+                        <input
+                          className="field-input"
+                          style={{ height: 22, fontSize: 11 }}
+                          defaultValue={attr.name}
+                          placeholder="物理名 (英文)"
+                          title="属性物理名称 (英文)"
+                          onBlur={(e) => {
+                            const trimmed = e.target.value.trim();
+                            if (trimmed && trimmed !== attr.name) {
+                              void onCommitBatch(`更新属性物理名 ${trimmed}`, [
+                                buildUpsertElementOp(selectedElement, {
+                                  attributes: selectedElement.attributes.map(
+                                    (a, i) =>
+                                      i === idx ? { ...a, name: trimmed } : a
+                                  ),
+                                }),
+                              ]);
+                            }
+                          }}
+                        />
+                        <input
+                          className="field-input"
+                          style={{ height: 22, fontSize: 11 }}
+                          defaultValue={attr.logical_name ?? ""}
+                          placeholder="逻辑名 (中文)"
+                          title="属性逻辑名称 (中文)"
+                          onBlur={(e) => {
+                            const nextLog = e.target.value.trim() || null;
+                            if (nextLog !== (attr.logical_name ?? null)) {
+                              void onCommitBatch(`更新属性逻辑名`, [
+                                buildUpsertElementOp(selectedElement, {
+                                  attributes: selectedElement.attributes.map(
+                                    (a, i) =>
+                                      i === idx
+                                        ? { ...a, logical_name: nextLog }
+                                        : a
+                                  ),
+                                }),
+                              ]);
+                            }
+                          }}
+                        />
+                      </div>
                     </div>
                   ))}
                   {selectedElement.operations.map((op, idx) => (
-                    <div key={`${op.name}-${idx}`} className="member-row-card">
-                      <span
+                    <div
+                      key={`op-${op.name}-${op.logical_name ?? ""}-${idx}`}
+                      className="member-row-card"
+                      style={{ flexDirection: "column", alignItems: "stretch", gap: 4 }}
+                    >
+                      <div
                         style={{
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 4,
                         }}
                       >
-                        {op.name}(): {op.return_type}
-                      </span>
-                      <button
-                        className="tab-close"
-                        title="删除方法"
-                        onClick={() =>
-                          void onCommitBatch(`删除方法 ${op.name}`, [
-                            buildUpsertElementOp(selectedElement, {
-                              operations: selectedElement.operations.filter(
-                                (_, i) => i !== idx
-                              ),
-                            }),
-                          ])
-                        }
-                      >
-                        <Icon name="close" size={11} />
-                      </button>
+                        <span
+                          style={{
+                            fontSize: 10,
+                            color: "var(--text-muted)",
+                            fontFamily: "var(--font-mono)",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          方法 · (): {op.return_type}
+                        </span>
+                        <button
+                          className="tab-close"
+                          title="删除方法"
+                          onClick={() =>
+                            void onCommitBatch(`删除方法 ${op.name}`, [
+                              buildUpsertElementOp(selectedElement, {
+                                operations: selectedElement.operations.filter(
+                                  (_, i) => i !== idx
+                                ),
+                              }),
+                            ])
+                          }
+                        >
+                          <Icon name="close" size={11} />
+                        </button>
+                      </div>
+                      <div className="field-row-2" style={{ marginBottom: 0 }}>
+                        <input
+                          className="field-input"
+                          style={{ height: 22, fontSize: 11 }}
+                          defaultValue={op.name}
+                          placeholder="物理名 (英文)"
+                          title="方法物理名称 (英文)"
+                          onBlur={(e) => {
+                            const trimmed = e.target.value.trim();
+                            if (trimmed && trimmed !== op.name) {
+                              void onCommitBatch(`更新方法物理名 ${trimmed}`, [
+                                buildUpsertElementOp(selectedElement, {
+                                  operations: selectedElement.operations.map(
+                                    (o, i) =>
+                                      i === idx ? { ...o, name: trimmed } : o
+                                  ),
+                                }),
+                              ]);
+                            }
+                          }}
+                        />
+                        <input
+                          className="field-input"
+                          style={{ height: 22, fontSize: 11 }}
+                          defaultValue={op.logical_name ?? ""}
+                          placeholder="逻辑名 (中文)"
+                          title="方法逻辑名称 (中文)"
+                          onBlur={(e) => {
+                            const nextLog = e.target.value.trim() || null;
+                            if (nextLog !== (op.logical_name ?? null)) {
+                              void onCommitBatch(`更新方法逻辑名`, [
+                                buildUpsertElementOp(selectedElement, {
+                                  operations: selectedElement.operations.map(
+                                    (o, i) =>
+                                      i === idx
+                                        ? { ...o, logical_name: nextLog }
+                                        : o
+                                  ),
+                                }),
+                              ]);
+                            }
+                          }}
+                        />
+                      </div>
                     </div>
                   ))}
                 </>
@@ -2178,6 +2557,53 @@ export function RightInspector({
     if (activeTab === "view") {
       return (
         <>
+          {activeDiagram && (
+            <div className="er-panel-section" style={{ marginBottom: 10 }}>
+              <div className="er-panel-banner">当前图表命名</div>
+              <div className="field-group">
+                <label className="field-label">物理名称 (英文)</label>
+                <input
+                  key={`vdiag-name-${activeDiagram.id}-${activeDiagram.name}`}
+                  className="field-input"
+                  defaultValue={activeDiagram.name}
+                  onBlur={(e) => {
+                    const trimmed = e.target.value.trim();
+                    if (trimmed && trimmed !== activeDiagram.name) {
+                      void onCommitBatch(`更新图表物理名 ${trimmed}`, [
+                        {
+                          op: "update_diagram",
+                          id: activeDiagram.id,
+                          name: trimmed,
+                        },
+                      ]);
+                    }
+                  }}
+                />
+              </div>
+              <div className="field-group" style={{ marginBottom: 2 }}>
+                <label className="field-label">逻辑名称 (中文)</label>
+                <input
+                  key={`vdiag-log-${activeDiagram.id}-${activeDiagram.logical_name ?? ""}`}
+                  className="field-input"
+                  defaultValue={activeDiagram.logical_name ?? ""}
+                  placeholder="输入图表中文逻辑名称..."
+                  onBlur={(e) => {
+                    const nextLog = e.target.value.trim() || null;
+                    if (nextLog !== (activeDiagram.logical_name ?? null)) {
+                      void onCommitBatch(`更新图表逻辑名`, [
+                        {
+                          op: "update_diagram",
+                          id: activeDiagram.id,
+                          logical_name: nextLog,
+                        },
+                      ]);
+                    }
+                  }}
+                />
+              </div>
+            </div>
+          )}
+
           <div className="toggle-row">
             <span>需求覆盖透视镜 (Coverage Lens)</span>
             <button
@@ -2201,15 +2627,16 @@ export function RightInspector({
                   <button
                     key={mode}
                     className={`qe-btn${activeDiagram.er_display_mode === mode ? " primary" : ""}`}
-                    onClick={() =>
+                    onClick={() => {
+                      onExplicitErDisplayMode?.(activeDiagram.id);
                       void onCommitBatch(`切换 ER 显示模式为 ${lbl}`, [
                         {
                           op: "update_diagram",
                           id: activeDiagram.id,
                           er_display_mode: mode,
                         },
-                      ])
-                    }
+                      ]);
+                    }}
                   >
                     {lbl}
                   </button>
@@ -2338,7 +2765,7 @@ export function RightInspector({
     return (
       <>
         <div className="field-label">
-          「{selectedElement.name}」绑定需求 ({selectedElement.requirement_ids.length}
+          「{formatInlineBilingualName(selectedElement.name, selectedElement.logical_name, namingMode)}」绑定需求 ({selectedElement.requirement_ids.length}
           )
         </div>
         {reqList.length === 0 ? (

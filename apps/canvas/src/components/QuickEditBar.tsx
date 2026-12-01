@@ -10,9 +10,11 @@ import { parseMemberDsl } from "../api/tauriClient";
 import {
   buildQuickEditAddMemberOp,
   buildQuickEditRenameOps,
+  resolveDisplayName,
 } from "../store/workbenchHelpers";
 import type {
   BatchOp,
+  NamingMode,
   NodePresentation,
   SemanticElement,
 } from "../types/model";
@@ -22,6 +24,7 @@ export interface QuickEditBarProps {
   diagramId: string;
   node: NodePresentation | null;
   element: SemanticElement | null;
+  namingMode?: NamingMode;
   position: { left: number; top: number };
   busy: boolean;
   onClose: () => void;
@@ -34,6 +37,7 @@ export function QuickEditBar({
   diagramId,
   node,
   element,
+  namingMode = "logical",
   position,
   busy,
   onClose,
@@ -46,14 +50,18 @@ export function QuickEditBar({
 
   useEffect(() => {
     if (open && node) {
-      setNameInput(element?.name ?? node.custom_title ?? "");
+      setNameInput(
+        element
+          ? resolveDisplayName(element.name, element.logical_name, namingMode)
+          : (node.custom_title ?? "")
+      );
       setMemberInput("");
       setTimeout(() => {
         nameRef.current?.focus();
         nameRef.current?.select();
       }, 0);
     }
-  }, [open, node, element]);
+  }, [open, node, element, namingMode]);
 
   if (!open || !node) return null;
 
@@ -67,7 +75,13 @@ export function QuickEditBar({
       element.kind === "table");
 
   const handleRename = async () => {
-    const ops = buildQuickEditRenameOps(element, node, diagramId, nameInput);
+    const ops = buildQuickEditRenameOps(
+      element,
+      node,
+      diagramId,
+      nameInput,
+      namingMode
+    );
     if (ops.length > 0) {
       await onCommitBatch(`重命名为 ${nameInput.trim()}`, ops);
     }

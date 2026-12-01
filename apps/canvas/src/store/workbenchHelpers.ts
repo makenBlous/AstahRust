@@ -11,9 +11,11 @@ import type {
   DiagramDocument,
   DiagramKind,
   DiagramLevel,
+  NamingMode,
   NodePresentation,
   NodeViewOptions,
   ParsedMember,
+  Point2D,
   ProjectDocument,
   RelationKind,
   RequirementSpec,
@@ -82,6 +84,259 @@ const MODEL_TABS: InspectorTabMeta[] = [
 ];
 
 /**
+ * 根据全局命名视图模式解析主展示名称：
+ * - `"logical"`：存在非空 `logical_name` 时返回 `logical_name`，否则回退 `name`；
+ * - `"physical"`：始终返回英文物理标识 `name`；
+ * - `"both"`：主标题返回 `logical_name || name`。
+ */
+export function resolveDisplayName(
+  name: string,
+  logicalName: string | null | undefined,
+  mode: NamingMode
+): string {
+  const trimmedLogical = logicalName?.trim();
+  if (mode === "physical") return name;
+  return trimmedLogical || name;
+}
+
+/**
+ * 在 `"both"` 中英双语模式下解析副标签（英文物理名），仅当 `logical_name` 存在且与 `name` 不同时返回 `name`。
+ */
+export function resolveSecondaryName(
+  name: string,
+  logicalName: string | null | undefined,
+  mode: NamingMode
+): string {
+  if (mode !== "both") return "";
+  const trimmedLogical = logicalName?.trim();
+  return trimmedLogical && trimmedLogical !== name ? name : "";
+}
+
+/**
+ * 将主名与副名格式化为紧凑单行文本（用于树节点、标签页与连线标签等单行位置）。
+ */
+export function formatInlineBilingualName(
+  name: string,
+  logicalName: string | null | undefined,
+  mode: NamingMode
+): string {
+  const primary = resolveDisplayName(name, logicalName, mode);
+  const secondary = resolveSecondaryName(name, logicalName, mode);
+  return secondary ? `${primary} (${secondary})` : primary;
+}
+
+/**
+ * 剥离 DFD DataStore / Process 名称开头与左侧徽标重复的编号前缀（如 `"D1 "`）。
+ */
+export function stripLeadingCode(
+  title: string,
+  code: string | null | undefined
+): string {
+  const trimmedCode = code?.trim();
+  if (!trimmedCode) return title;
+  const escaped = trimmedCode.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const stripped = title
+    .replace(new RegExp(`^${escaped}(?:\\s+|[|·:：\\-]\\s*)`, "i"), "")
+    .trim();
+  return stripped || title;
+}
+
+export interface RoundedPolylineGeometry {
+  path: string;
+  labelX: number;
+  labelY: number;
+  srcTagX: number;
+  srcTagY: number;
+  tgtTagX: number;
+  tgtTagY: number;
+  srcTangent: Point2D;
+  tgtTangent: Point2D;
+}
+
+function stableHashIndex(key: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < key.length; i += 1) {
+    h ^= key.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+/**
+ * 将多段折线点集转换为带平滑 `Q` 圆角转角的 SVG Path，并计算防碰撞主标签坐标与两端端点标签锚点。
+ *
+ * 标签排布策略：
+ * - 在 `>= 3` 段折线中优先选择最长的中间非端头贴边线段作为标签主承载体；
+ * - 若同节点对或同走廊存在多条边（`slotCount > 1`），沿该线段在 `[0.35, 0.5, 0.65]` 区间错开落点。
+ */
+export function buildRoundedPolylinePath(
+  rawPts: ReadonlyArray<Point2D>,
+  radius = 6,
+  options?: {
+    slotIndex?: number;
+    slotCount?: number;
+    edgeId?: string;
+  }
+): RoundedPolylineGeometry {
+  if (rawPts.length === 0) {
+    return {
+      path: "",
+      labelX: 0,
+      labelY: 0,
+      srcTagX: 0,
+      srcTagY: 0,
+      tgtTagX: 0,
+      tgtTagY: 0,
+      srcTangent: { x: 1, y: 0 },
+      tgtTangent: { x: 1, y: 0 },
+    };
+  }
+  if (rawPts.length === 1) {
+    const p = rawPts[0];
+    return {
+      path: `M ${p.x} ${p.y}`,
+      labelX: p.x,
+      labelY: p.y,
+      srcTagX: p.x,
+      srcTagY: p.y,
+      tgtTagX: p.x,
+      tgtTagY: p.y,
+      srcTangent: { x: 1, y: 0 },
+      tgtTangent: { x: 1, y: 0 },
+    };
+  }
+
+  // 合并连续重合点（保留首尾语义）
+  const pts: Point2D[] = [rawPts[0]];
+  for (let i = 1; i < rawPts.length - 1; i += 1) {
+    const prev = pts[pts.length - 1];
+    if (Math.hypot(rawPts[i].x - prev.x, rawPts[i].y - prev.y) >= 0.5) {
+      pts.push(rawPts[i]);
+    }
+  }
+  const lastRaw = rawPts[rawPts.length - 1];
+  const lastKept = pts[pts.length - 1];
+  if (pts.length === 1 || Math.hypot(lastRaw.x - lastKept.x, lastRaw.y - lastKept.y) >= 0.5) {
+    pts.push(lastRaw);
+  }
+
+  const cmds: string[] = [`M ${pts[0].x} ${pts[0].y}`];
+  if (pts.length === 2) {
+    cmds.push(`L ${pts[1].x} ${pts[1].y}`);
+  } else {
+    for (let i = 1; i < pts.length - 1; i += 1) {
+      const a = pts[i - 1];
+      const b = pts[i];
+      const c = pts[i + 1];
+      const inDx = b.x - a.x;
+      const inDy = b.y - a.y;
+      const outDx = c.x - b.x;
+      const outDy = c.y - b.y;
+      const lenIn = Math.hypot(inDx, inDy);
+      const lenOut = Math.hypot(outDx, outDy);
+
+      if (lenIn < 1 || lenOut < 1 || radius <= 0) {
+        cmds.push(`L ${b.x} ${b.y}`);
+        continue;
+      }
+
+      const uxIn = inDx / lenIn;
+      const uyIn = inDy / lenIn;
+      const uxOut = outDx / lenOut;
+      const uyOut = outDy / lenOut;
+      const cross = Math.abs(uxIn * uyOut - uyIn * uxOut);
+      if (cross < 1e-3) {
+        // 共线点直接连直线，不生成冗余圆弧
+        cmds.push(`L ${b.x} ${b.y}`);
+        continue;
+      }
+
+      const r = Math.min(radius, lenIn * 0.4, lenOut * 0.4);
+      const entryX = b.x - uxIn * r;
+      const entryY = b.y - uyIn * r;
+      const exitX = b.x + uxOut * r;
+      const exitY = b.y + uyOut * r;
+      cmds.push(`L ${entryX} ${entryY} Q ${b.x} ${b.y} ${exitX} ${exitY}`);
+    }
+    const last = pts[pts.length - 1];
+    cmds.push(`L ${last.x} ${last.y}`);
+  }
+
+  // 选择主标签放置线段：优先从中间非端头线段选最长段
+  const segCount = pts.length - 1;
+  let bestSegIdx = 0;
+  let bestSegLen = -1;
+  if (segCount >= 3) {
+    for (let i = 1; i < segCount - 1; i += 1) {
+      const len = Math.hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y);
+      if (len > bestSegLen) {
+        bestSegLen = len;
+        bestSegIdx = i;
+      }
+    }
+  }
+  if (bestSegLen < 24) {
+    bestSegLen = -1;
+    for (let i = 0; i < segCount; i += 1) {
+      const len = Math.hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y);
+      if (len > bestSegLen) {
+        bestSegLen = len;
+        bestSegIdx = i;
+      }
+    }
+  }
+
+  const slotCount = Math.max(1, options?.slotCount ?? 1);
+  const slotIndex = Math.max(0, options?.slotIndex ?? 0);
+  const STAGGER_TS = [0.35, 0.5, 0.65] as const;
+  let labelT = 0.5;
+  if (slotCount > 1) {
+    if (slotCount === 2) {
+      labelT = slotIndex % 2 === 0 ? 0.35 : 0.65;
+    } else if (slotCount === 3) {
+      labelT = STAGGER_TS[slotIndex % 3];
+    } else {
+      const base = 0.26 + ((slotIndex % slotCount) / (slotCount - 1)) * 0.48;
+      const hashJitter = options?.edgeId
+        ? ((stableHashIndex(options.edgeId) % 3) - 1) * 0.02
+        : 0;
+      labelT = Math.max(0.24, Math.min(0.76, base + hashJitter));
+    }
+  }
+
+  const segA = pts[bestSegIdx];
+  const segB = pts[bestSegIdx + 1];
+  const labelX = segA.x + (segB.x - segA.x) * labelT;
+  const labelY = segA.y + (segB.y - segA.y) * labelT;
+
+  const firstDx = pts[1].x - pts[0].x;
+  const firstDy = pts[1].y - pts[0].y;
+  const firstLen = Math.hypot(firstDx, firstDy) || 1;
+  const srcTangent: Point2D = { x: firstDx / firstLen, y: firstDy / firstLen };
+
+  const n = pts.length;
+  const lastDx = pts[n - 1].x - pts[n - 2].x;
+  const lastDy = pts[n - 1].y - pts[n - 2].y;
+  const lastLen = Math.hypot(lastDx, lastDy) || 1;
+  const tgtTangent: Point2D = { x: lastDx / lastLen, y: lastDy / lastLen };
+
+  const srcTagDist = Math.min(26, Math.max(14, firstLen * 0.25));
+  const tgtTagDist = Math.min(26, Math.max(14, lastLen * 0.25));
+
+  return {
+    path: cmds.join(" "),
+    labelX,
+    labelY,
+    srcTagX: pts[0].x + srcTangent.x * srcTagDist,
+    srcTagY: pts[0].y + srcTangent.y * srcTagDist,
+    tgtTagX: pts[n - 1].x - tgtTangent.x * tgtTagDist,
+    tgtTagY: pts[n - 1].y - tgtTangent.y * tgtTagDist,
+    srcTangent,
+    tgtTangent,
+  };
+}
+
+/**
  * 判断右侧上下文多态检查器处于「需求模式」还是「模型模式」，并返回允许切换的 Tab 列表。
  */
 export function resolveInspectorMode(
@@ -93,7 +348,8 @@ export function resolveInspectorMode(
   const isModelSelection =
     selection.type === "node" ||
     selection.type === "edge" ||
-    selection.type === "element";
+    selection.type === "element" ||
+    selection.type === "package";
 
   const mode: InspectorMode = isReqSelection
     ? "requirement"
@@ -145,6 +401,7 @@ export function normalizeInspectorTab(
 export interface DiagramBreadcrumbItem {
   diagramId: string;
   name: string;
+  logicalName?: string | null;
   level: string;
   ownerElementId: string | null;
 }
@@ -170,6 +427,7 @@ export function buildDiagramBreadcrumbs(
     chain.unshift({
       diagramId: cursor.id,
       name: cursor.name,
+      logicalName: cursor.logical_name ?? null,
       level: cursor.level,
       ownerElementId: cursor.owner_element_id ?? null,
     });
@@ -272,6 +530,7 @@ export function searchCommandPaletteItems(
     const meta = getDiagramKindMeta(diag.kind);
     const s = Math.max(
       fuzzyMatchScore(query, diag.name),
+      fuzzyMatchScore(query, diag.logical_name ?? ""),
       fuzzyMatchScore(query, `${diag.level} ${meta.label}`)
     );
     if (s > 0) {
@@ -279,7 +538,9 @@ export function searchCommandPaletteItems(
         id: `diag:${diag.id}`,
         category: "diagram",
         categoryLabel: "图表",
-        title: diag.name,
+        title: diag.logical_name && diag.logical_name !== diag.name
+          ? `${diag.logical_name} (${diag.name})`
+          : diag.name,
         subtitle: `${diag.level} · ${meta.label} · ${diag.nodes.length} 节点`,
         diagramId: diag.id,
         targetId: diag.id,
@@ -332,13 +593,18 @@ export function searchCommandPaletteItems(
 
   // 包检索
   for (const pkg of proj.packages) {
-    const s = fuzzyMatchScore(query, pkg.name);
+    const s = Math.max(
+      fuzzyMatchScore(query, pkg.name),
+      fuzzyMatchScore(query, pkg.logical_name ?? "")
+    );
     if (s > 0) {
       results.push({
         id: `pkg:${pkg.id}`,
         category: "package",
         categoryLabel: "命名空间",
-        title: pkg.name,
+        title: pkg.logical_name && pkg.logical_name !== pkg.name
+          ? `${pkg.logical_name} (${pkg.name})`
+          : pkg.name,
         subtitle: `包 ID: ${pkg.id}`,
         targetId: pkg.id,
         score: s,
@@ -466,16 +732,20 @@ export function buildUpsertRequirementOp(
   };
 }
 
-/** QuickEdit 重命名提交指令（语义元素跨图同步，纯图形注记更新 custom_title） */
+/** QuickEdit 重命名提交指令（语义元素跨图同步，支持按命名模式更新物理名或逻辑名，纯图形注记更新 custom_title） */
 export function buildQuickEditRenameOps(
   element: SemanticElement | null,
   node: NodePresentation,
   diagramId: string,
-  newName: string
+  newName: string,
+  namingMode: NamingMode = "physical"
 ): BatchOp[] {
   const trimmed = newName.trim();
   if (!trimmed) return [];
   if (element) {
+    if (namingMode === "logical" && element.logical_name?.trim()) {
+      return [buildUpsertElementOp(element, { logical_name: trimmed })];
+    }
     return [buildUpsertElementOp(element, { name: trimmed })];
   }
   return [

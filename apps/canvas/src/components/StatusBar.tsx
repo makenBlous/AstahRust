@@ -2,9 +2,14 @@
  * 26px 底部状态栏组件：展示当前项目、图表层级/图种、选中对象与静态规则校验计数。
  */
 
-import { getDiagramKindMeta, BUILTIN_REQ_VIEW_ID } from "../store/workbenchHelpers";
+import {
+  getDiagramKindMeta,
+  BUILTIN_REQ_VIEW_ID,
+  resolveDisplayName,
+} from "../store/workbenchHelpers";
 import type {
   DiagramDocument,
+  NamingMode,
   ProjectDocument,
   ValidationIssue,
   WorkbenchSelection,
@@ -18,6 +23,7 @@ export interface StatusBarProps {
   selection: WorkbenchSelection;
   issues: ValidationIssue[];
   zoomPercent: number;
+  namingMode?: NamingMode;
   onOpenValidationDrawer: () => void;
 }
 
@@ -28,6 +34,7 @@ export function StatusBar({
   selection,
   issues,
   zoomPercent,
+  namingMode = "logical",
   onOpenValidationDrawer,
 }: StatusBarProps) {
   const unresolvedCount = issues.filter((i) => !i.resolved).length;
@@ -45,12 +52,21 @@ export function StatusBar({
       const el = selection.elementId
         ? project.elements[selection.elementId]
         : null;
-      selectionLabel = el ? `图元: ${el.name} (${el.kind})` : `节点: ${selection.nodeId}`;
+      selectionLabel = el
+        ? `图元: ${resolveDisplayName(el.name, el.logical_name, namingMode)} (${el.kind})`
+        : `节点: ${selection.nodeId}`;
     } else if (selection.type === "edge") {
       selectionLabel = `连线: ${selection.edgeId}`;
     } else if (selection.type === "element") {
       const el = project.elements[selection.elementId];
-      selectionLabel = el ? `元素: ${el.name}` : selection.elementId;
+      selectionLabel = el
+        ? `元素: ${resolveDisplayName(el.name, el.logical_name, namingMode)}`
+        : selection.elementId;
+    } else if (selection.type === "package") {
+      const pkg = project.packages.find((p) => p.id === selection.packageId);
+      selectionLabel = pkg
+        ? `包: ${resolveDisplayName(pkg.name, pkg.logical_name, namingMode)}`
+        : selection.packageId;
     } else if (selection.type === "requirement") {
       const req = project.requirements[selection.requirementId];
       selectionLabel = req ? `需求: ${req.code} ${req.title}` : selection.requirementId;
@@ -62,7 +78,11 @@ export function StatusBar({
   return (
     <footer className="statusbar">
       <div className="status-group">
-        <span style={{ fontWeight: 500 }}>{project?.name ?? "未打开项目"}</span>
+        <span style={{ fontWeight: 500 }}>
+          {project
+            ? resolveDisplayName(project.name, project.logical_name, namingMode)
+            : "未打开项目"}
+        </span>
         <span>·</span>
         <span>{viewLabel}</span>
         <span>·</span>

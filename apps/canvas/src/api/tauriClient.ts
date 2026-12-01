@@ -207,6 +207,7 @@ function buildPreviewTraceability(doc: ProjectDocument): TraceabilityReport {
 const browserPreviewSessions = new Map<string, SessionSnapshot>();
 const browserPreviewOrder: string[] = [];
 let browserActiveSessionId = "";
+let browserInitPromise: Promise<WorkbenchSnapshot> | null = null;
 
 /** 构建纯浏览器预览时的最小安全内存兜底快照 */
 function buildBrowserEmptyDemoSnapshot(): SessionSnapshot {
@@ -248,6 +249,7 @@ function buildBrowserWorkbenchSnapshot(): WorkbenchSnapshot {
     summaries.push({
       session_id: snap.session_id,
       title: snap.project.name,
+      logical_name: snap.project.logical_name ?? null,
       file_path: snap.file_path,
       is_demo: snap.is_demo,
       dirty: snap.dirty,
@@ -268,40 +270,54 @@ function buildBrowserWorkbenchSnapshot(): WorkbenchSnapshot {
 }
 
 async function initBrowserPreviewStore(): Promise<WorkbenchSnapshot> {
-  if (browserPreviewOrder.length === 0) {
-    try {
-      const resp = await fetch("/__examples/projects.json");
-      if (resp.ok) {
-        const items = (await resp.json()) as Array<{
-          filePath: string;
-          project: ProjectDocument;
-        }>;
-        for (const item of items) {
-          if (!item?.project) continue;
-          const sid = `example-${item.project.id || browserPreviewOrder.length + 1}`;
-          if (browserPreviewSessions.has(sid)) continue;
-          browserPreviewSessions.set(sid, {
-            session_id: sid,
-            file_path: item.filePath,
-            is_demo: false,
-            dirty: false,
-            project: item.project,
-            traceability: buildPreviewTraceability(item.project),
-            issues: [],
-            external_update: false,
-          });
-          browserPreviewOrder.push(sid);
-        }
-      }
-    } catch {
-      // 忽略网络不可用（如 Vitest 无服务上下文）
-    }
-    const demo = buildBrowserEmptyDemoSnapshot();
-    browserPreviewSessions.set(demo.session_id, demo);
-    browserPreviewOrder.push(demo.session_id);
-    browserActiveSessionId = browserPreviewOrder[0];
+  if (browserPreviewOrder.length > 0) {
+    return buildBrowserWorkbenchSnapshot();
   }
-  return buildBrowserWorkbenchSnapshot();
+  if (!browserInitPromise) {
+    browserInitPromise = (async () => {
+      try {
+        const resp = await fetch("/__examples/projects.json");
+        if (resp.ok) {
+          const items = (await resp.json()) as Array<{
+            filePath: string | null;
+            isDemo?: boolean;
+            project: ProjectDocument;
+          }>;
+          for (const item of items) {
+            if (!item?.project) continue;
+            const isDemo = Boolean(item.isDemo ?? !item.filePath);
+            const sid = isDemo
+              ? item.project.id || `demo-${browserPreviewOrder.length + 1}`
+              : `example-${item.project.id || browserPreviewOrder.length + 1}`;
+            if (browserPreviewSessions.has(sid)) continue;
+            browserPreviewSessions.set(sid, {
+              session_id: sid,
+              file_path: item.filePath ?? null,
+              is_demo: isDemo,
+              dirty: false,
+              project: item.project,
+              traceability: buildPreviewTraceability(item.project),
+              issues: [],
+              external_update: false,
+            });
+            browserPreviewOrder.push(sid);
+          }
+        }
+      } catch {
+        // 忽略网络不可用（如 Vitest 无服务上下文）
+      }
+      if (browserPreviewOrder.length === 0) {
+        const demo = buildBrowserEmptyDemoSnapshot();
+        browserPreviewSessions.set(demo.session_id, demo);
+        browserPreviewOrder.push(demo.session_id);
+      }
+      if (!browserActiveSessionId) {
+        browserActiveSessionId = browserPreviewOrder[0];
+      }
+      return buildBrowserWorkbenchSnapshot();
+    })();
+  }
+  return browserInitPromise;
 }
 
 function assertTauriForMutation(actionName: string): void {

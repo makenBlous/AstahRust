@@ -4,12 +4,14 @@
  */
 
 import { useEffect, useRef, useState } from "react";
-import type { JournalEntry, SessionSummary } from "../types/model";
+import { formatInlineBilingualName } from "../store/workbenchHelpers";
+import type { JournalEntry, NamingMode, SessionSummary } from "../types/model";
 import { Icon } from "./Icon";
 
 export interface TopBarProps {
   sessions: SessionSummary[];
   activeSessionId: string;
+  activeProjectTitle?: string;
   activeDirty: boolean;
   latestJournal: JournalEntry | null;
   journalCount: number;
@@ -18,6 +20,8 @@ export interface TopBarProps {
   bottomVisible: boolean;
   focusMode: boolean;
   theme: "light" | "dark";
+  namingMode: NamingMode;
+  onChangeNamingMode: (mode: NamingMode) => void;
   onSwitchSession: (sessionId: string) => void;
   onOpenProject: () => void;
   onCreateProject: () => void;
@@ -35,6 +39,7 @@ export interface TopBarProps {
 export function TopBar({
   sessions,
   activeSessionId,
+  activeProjectTitle,
   activeDirty,
   latestJournal,
   journalCount,
@@ -43,6 +48,8 @@ export function TopBar({
   bottomVisible,
   focusMode,
   theme,
+  namingMode,
+  onChangeNamingMode,
   onSwitchSession,
   onOpenProject,
   onCreateProject,
@@ -102,7 +109,7 @@ export function TopBar({
           <span style={{ fontSize: 10.5, color: "var(--text-muted)", fontWeight: 500 }}>
             项目:
           </span>
-          <span>{activeSession ? activeSession.title : "未命名项目"}</span>
+          <span>{activeProjectTitle || (activeSession ? activeSession.title : "未命名项目")}</span>
           {activeDirty && (
             <span style={{ color: "var(--status-warn)", fontSize: 10 }}>*</span>
           )}
@@ -145,6 +152,29 @@ export function TopBar({
       </div>
 
       <div className="topbar-right">
+        <div
+          className="naming-seg"
+          role="group"
+          aria-label="全局中英双语命名视图切换"
+          title="切换中文逻辑名 / 英文物理名（代码中标识符）/ 中英双语"
+        >
+          {(
+            [
+              ["logical", "逻辑名"],
+              ["physical", "物理名"],
+              ["both", "双语"],
+            ] as const
+          ).map(([mode, label]) => (
+            <button
+              key={mode}
+              type="button"
+              className={`naming-seg-btn${namingMode === mode ? " active" : ""}`}
+              onClick={() => onChangeNamingMode(mode)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
         <button
           className={`icon-btn${!focusMode && leftVisible ? " active" : ""}`}
           onClick={onToggleLeft}
@@ -252,7 +282,11 @@ export function TopBar({
                                 whiteSpace: "nowrap",
                               }}
                             >
-                              {s.title}
+                              {formatInlineBilingualName(
+                                s.title,
+                                s.logical_name,
+                                namingMode
+                              )}
                             </span>
                             <span
                               className={`ws-mini-tag${s.is_demo ? "" : " real"}`}

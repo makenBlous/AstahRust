@@ -54,6 +54,7 @@ import {
   BUILTIN_REQ_VIEW_ID,
   buildDeleteElementOp,
   buildRemoveNodePresentationOp,
+  resolveDisplayName,
   type PaletteActionDef,
   type PaletteItem,
   type ToolboxItem,
@@ -66,6 +67,7 @@ import type {
   DiagramLevel,
   JavaCodeOptions,
   JavaExportReport,
+  NamingMode,
   NodeMoveUpdate,
   ProjectDocument,
   ScaffoldSelection,
@@ -78,16 +80,20 @@ import type {
 function pickFeaturedDiagramIds(snapshot: SessionSnapshot): string[] {
   const priorityKinds: DiagramKind[] = [
     "use-case",
-    "activity",
+    "data-flow",
     "class",
-    "entity-relationship",
     "sequence",
+    "activity",
+    "entity-relationship",
     "component",
   ];
   const all = Object.values(snapshot.project.diagrams);
   const picked: string[] = [];
   for (const kind of priorityKinds) {
-    const match = all.find((d) => d.kind === kind && !picked.includes(d.id));
+    const match =
+      all.find(
+        (d) => d.kind === kind && d.level === "L0" && !picked.includes(d.id)
+      ) ?? all.find((d) => d.kind === kind && !picked.includes(d.id));
     if (match) picked.push(match.id);
     if (picked.length >= 4) break;
   }
@@ -109,12 +115,22 @@ function deriveOpenTabs(
   if (!base.includes(BUILTIN_REQ_VIEW_ID)) {
     base.unshift(BUILTIN_REQ_VIEW_ID);
   }
-  const initialSeeds =
-    snapshot.project.open_diagram_ids.length > 0
-      ? snapshot.project.open_diagram_ids
-      : !prevTabs
-        ? pickFeaturedDiagramIds(snapshot)
-        : [];
+  let initialSeeds: string[] = [];
+  if (!prevTabs) {
+    const rawOpen = snapshot.project.open_diagram_ids.filter((id) =>
+      validIds.has(id)
+    );
+    initialSeeds =
+      rawOpen.length > 0 && rawOpen.length <= 5
+        ? rawOpen
+        : pickFeaturedDiagramIds(snapshot);
+  } else if (
+    snapshot.project.active_diagram_id &&
+    validIds.has(snapshot.project.active_diagram_id) &&
+    !base.includes(snapshot.project.active_diagram_id)
+  ) {
+    initialSeeds = [snapshot.project.active_diagram_id];
+  }
   for (const did of initialSeeds) {
     if (validIds.has(did) && !base.includes(did)) {
       base.push(did);
@@ -138,6 +154,10 @@ export function App() {
   >({});
 
   const [theme, setTheme] = useState<"light" | "dark">("light");
+  const [namingMode, setNamingMode] = useState<NamingMode>("logical");
+  const [explicitErDiagrams, setExplicitErDiagrams] = useState<
+    Record<string, boolean>
+  >({});
   const [leftVisible, setLeftVisible] = useState(true);
   const [rightVisible, setRightVisible] = useState(true);
   const [bottomVisible, setBottomVisible] = useState(false);
@@ -979,6 +999,11 @@ export function App() {
         detail: "工程纸面浅色 ↔ StarUML 风格暗色",
       },
       {
+        id: "toggle_naming_mode",
+        label: "切换命名视图：逻辑名 ↔ 物理名 ↔ 双语",
+        detail: "全局切换中文逻辑名 / 英文物理标识符 / 中英双语展示",
+      },
+      {
         id: "open_val",
         label: "查看全量模型校验问题",
         detail: "展开底部抽屉检查 10 类正反向规则",
@@ -1040,6 +1065,16 @@ export function App() {
           break;
         case "toggle_theme":
           setTheme((t) => (t === "light" ? "dark" : "light"));
+          break;
+        case "toggle_naming_mode":
+          setExplicitErDiagrams({});
+          setNamingMode((prev) =>
+            prev === "logical"
+              ? "physical"
+              : prev === "physical"
+                ? "both"
+                : "logical"
+          );
           break;
         case "open_val":
           setFocusMode(false);
@@ -1121,6 +1156,11 @@ export function App() {
       <TopBar
         sessions={sessions}
         activeSessionId={activeSessionId}
+        activeProjectTitle={resolveDisplayName(
+          project.name,
+          project.logical_name,
+          namingMode
+        )}
         activeDirty={snapshot.dirty}
         latestJournal={latestJournal}
         journalCount={project.journal.length}
@@ -1129,6 +1169,11 @@ export function App() {
         bottomVisible={bottomVisible}
         focusMode={focusMode}
         theme={theme}
+        namingMode={namingMode}
+        onChangeNamingMode={(mode) => {
+          setExplicitErDiagrams({});
+          setNamingMode(mode);
+        }}
         onSwitchSession={(sid) => void handleSwitchSession(sid)}
         onOpenProject={() => void handleOpenProject()}
         onCreateProject={() => void handleCreateProject()}
@@ -1216,6 +1261,7 @@ export function App() {
           glossaryOpen={glossaryOpen}
           selection={selection}
           activeTool={activeTool}
+          namingMode={namingMode}
           onSelectReqView={(subTab, openGls) => {
             activateTab(BUILTIN_REQ_VIEW_ID);
             setReqSubTab(subTab);
@@ -1236,6 +1282,9 @@ export function App() {
               showToast("该语义元素尚未投影至任何画布 (×0)");
             }
           }}
+          onSelectPackage={(packageId) =>
+            setSelection({ type: "package", packageId })
+          }
           onActivateDiagram={(diagId, highlightElId) =>
             activateTab(diagId, highlightElId)
           }
@@ -1255,6 +1304,7 @@ export function App() {
             project={project}
             openTabIds={openTabIds}
             activeTabId={activeTabId}
+            namingMode={namingMode}
             busy={busy}
             createDiagramModalRequest={createDiagramModalRequest}
             onSelectTab={(tid) => activateTab(tid)}
@@ -1292,10 +1342,15 @@ export function App() {
               selection={selection}
               activeTool={activeTool}
               coverageLens={coverageLens}
+              namingMode={namingMode}
+              erModeExplicit={Boolean(explicitErDiagrams[activeDiagram.id])}
               busy={busy}
               focusNodeRequest={focusNodeRequest}
               onSelect={setSelection}
               onActivateDiagram={(diagId, elId) => activateTab(diagId, elId)}
+              onExplicitErDisplayMode={(diagId) =>
+                setExplicitErDiagrams((prev) => ({ ...prev, [diagId]: true }))
+              }
               onCancelTool={() => setActiveTool(null)}
               onToggleCoverageLens={() => setCoverageLens((v) => !v)}
               onCommitBatch={handleCommitBatchVoid}
@@ -1336,8 +1391,12 @@ export function App() {
           activeDiagram={activeDiagram}
           selection={selection}
           coverageLens={coverageLens}
+          namingMode={namingMode}
           busy={busy}
           onToggleCoverageLens={() => setCoverageLens((v) => !v)}
+          onExplicitErDisplayMode={(diagId) =>
+            setExplicitErDiagrams((prev) => ({ ...prev, [diagId]: true }))
+          }
           onSelectRequirement={(reqId) => {
             activateTab(BUILTIN_REQ_VIEW_ID);
             setReqSubTab("split");
@@ -1370,6 +1429,7 @@ export function App() {
         selection={selection}
         issues={snapshot.issues}
         zoomPercent={zoomPercent}
+        namingMode={namingMode}
         onOpenValidationDrawer={() => {
           setFocusMode(false);
           setBottomVisible(true);

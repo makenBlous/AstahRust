@@ -15,10 +15,17 @@
 
 import { useState, type CSSProperties, type DragEvent } from "react";
 import { Handle, NodeResizer, Position, type Node, type NodeProps } from "@xyflow/react";
+import {
+  formatInlineBilingualName,
+  resolveDisplayName,
+  resolveSecondaryName,
+  stripLeadingCode,
+} from "../../store/workbenchHelpers";
 import type {
   DiagramDocument,
   DiagramKind,
   ErDisplayMode,
+  NamingMode,
   NodePresentation,
   SemanticElement,
   TraceabilityRow,
@@ -37,6 +44,8 @@ export interface PolymorphicNodeData extends Record<string, unknown> {
   element: SemanticElement | null;
   diagramKind?: DiagramKind;
   erDisplayMode?: ErDisplayMode;
+  namingMode?: NamingMode;
+  isFrameOnly?: boolean;
   childDiagrams: DiagramDocument[];
   coverageLens: boolean;
   traceRowMap: Record<string, TraceabilityRow>;
@@ -273,7 +282,10 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
   const {
     presentation,
     element,
+    diagramKind,
     erDisplayMode: rawErDisplayMode,
+    namingMode: rawNamingMode,
+    isFrameOnly,
     childDiagrams,
     coverageLens,
     traceRowMap,
@@ -286,12 +298,31 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
   } = data;
 
   const erDisplayMode: ErDisplayMode = rawErDisplayMode ?? "both";
+  const namingMode: NamingMode = rawNamingMode ?? "logical";
   const [dragOverReq, setDragOverReq] = useState(false);
   const [resizingSize, setResizingSize] = useState<{ w: number; h: number } | null>(
     null
   );
 
   const kind = normalizeNodeType(presentation.node_type, element);
+  const isTimingTrack = kind === "lifeline" && diagramKind === "timing";
+  const isFrameOnlyContainer =
+    Boolean(isFrameOnly) ||
+    isTimingTrack ||
+    kind === "combined-fragment" ||
+    kind === "system-boundary" ||
+    kind === "swimlane" ||
+    kind === "package";
+
+  const resolveTitle = (fallback: string): string =>
+    element
+      ? resolveDisplayName(element.name, element.logical_name, namingMode)
+      : presentation.custom_title?.trim() || fallback;
+
+  const resolveSubTitle = (): string =>
+    element
+      ? resolveSecondaryName(element.name, element.logical_name, namingMode)
+      : "";
   const tint = presentation.view.color_token || "default";
   const isOrphanWithLens =
     coverageLens && element !== null && element.requirement_ids.length === 0;
@@ -550,6 +581,14 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
           boxShadow: "none",
         }
       : {}),
+    ...(isFrameOnlyContainer || kind === "lifeline" ? { pointerEvents: "none" } : {}),
+    ...(isFrameOnlyContainer &&
+    kind !== "combined-fragment" &&
+    kind !== "swimlane" &&
+    kind !== "system-boundary" &&
+    !isTimingTrack
+      ? { background: "rgba(128, 128, 128, 0.02)" }
+      : {}),
     ...(dragOverReq
       ? {
           outline: "2px solid var(--accent)",
@@ -573,6 +612,7 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
         ? "visible"
         : "hidden",
     ...surfaceLayoutStyle,
+    ...(isFrameOnlyContainer || kind === "lifeline" ? { pointerEvents: "none" } : {}),
   };
 
   /** 渲染标准化边框连接点：容器禁用；生命线头框+干线；椭圆菱形4切点；常规矩形四边12锚点 */
@@ -615,6 +655,17 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
     );
 
     if (kind === "lifeline") {
+      if (isTimingTrack) {
+        return (
+          <>
+            {compatHandles}
+            <Handle type="source" position={Position.Top} id="top-2" />
+            <Handle type="source" position={Position.Right} id="right-2" />
+            <Handle type="source" position={Position.Bottom} id="bottom-2" />
+            <Handle type="source" position={Position.Left} id="left-2" />
+          </>
+        );
+      }
       return (
         <>
           {compatHandles}
@@ -643,7 +694,7 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
               right: "auto",
               top: 38,
               bottom: 0,
-              width: 16,
+              width: 8,
               height: "calc(100% - 38px)",
               transform: "translateX(-50%)",
               border: "none",
@@ -801,7 +852,9 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
       );
     }
     if (kind === "port") {
-      const portLabel = element?.name ?? presentation.custom_title ?? "";
+      const portLabel = element
+        ? formatInlineBilingualName(element.name, element.logical_name, namingMode)
+        : (presentation.custom_title?.trim() ?? "");
       return (
         <div
           title={portLabel || "端口"}
@@ -833,9 +886,9 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
     }
     if (kind === "decision") {
       const label =
-        presentation.custom_title ??
+        presentation.custom_title?.trim() ||
         (element?.name && element.name !== "判断" && element.name !== "分支"
-          ? element.name
+          ? formatInlineBilingualName(element.name, element.logical_name, namingMode)
           : "");
       return (
         <>
@@ -930,11 +983,8 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
       );
     }
     if (kind === "er-attribute") {
-      const title =
-        element?.logical_name ||
-        element?.name ||
-        presentation.custom_title ||
-        "属性";
+      const title = resolveTitle("属性");
+      const subTitle = resolveSubTitle();
       const isPk = element?.stereotypes.includes("pk") ?? false;
       const isMultivalued = element?.stereotypes.includes("multivalued") ?? false;
       const isDerived = element?.stereotypes.includes("derived") ?? false;
@@ -953,6 +1003,7 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
             height: "100%",
             position: "relative",
             display: "flex",
+            flexDirection: "column",
             alignItems: "center",
             justifyContent: "center",
             padding: "4px 12px",
@@ -1007,15 +1058,28 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
           >
             {title}
           </span>
+          {subTitle && (
+            <span
+              className="uml-sub-label"
+              style={{
+                position: "relative",
+                zIndex: 1,
+                fontSize: 9.5,
+                maxWidth: "100%",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+            >
+              {subTitle}
+            </span>
+          )}
         </div>
       );
     }
     if (kind === "er-relationship") {
-      const title =
-        element?.logical_name ||
-        element?.name ||
-        presentation.custom_title ||
-        "联系";
+      const title = resolveTitle("联系");
+      const subTitle = resolveSubTitle();
       const isIdentifying = element?.stereotypes.includes("identifying") ?? false;
       const w = Math.max(48, nodeW);
       const h = Math.max(32, nodeH);
@@ -1030,6 +1094,7 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
             height: "100%",
             position: "relative",
             display: "flex",
+            flexDirection: "column",
             alignItems: "center",
             justifyContent: "center",
             padding: "4px 18px",
@@ -1076,15 +1141,28 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
           >
             {title}
           </span>
+          {subTitle && (
+            <span
+              className="uml-sub-label"
+              style={{
+                position: "relative",
+                zIndex: 1,
+                fontSize: 9.5,
+                maxWidth: "100%",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+            >
+              {subTitle}
+            </span>
+          )}
         </div>
       );
     }
     if (isConceptualEr) {
-      const title =
-        element?.logical_name ||
-        element?.name ||
-        presentation.custom_title ||
-        "实体";
+      const title = resolveTitle("实体");
+      const subTitle = resolveSubTitle();
       const isWeak = element?.stereotypes.includes("weak") ?? false;
       return (
         <div
@@ -1093,6 +1171,7 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
             height: "100%",
             position: "relative",
             display: "flex",
+            flexDirection: "column",
             alignItems: "center",
             justifyContent: "center",
             padding: "8px 14px",
@@ -1122,6 +1201,11 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
           >
             {title}
           </span>
+          {subTitle && (
+            <span className="uml-sub-label" style={{ position: "relative", zIndex: 1 }}>
+              {subTitle}
+            </span>
+          )}
         </div>
       );
     }
@@ -1166,10 +1250,13 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
       );
     }
     if (kind === "package") {
-      const pkgTitle = presentation.custom_title ?? element?.name ?? "Package";
+      const pkgTitle = element
+        ? formatInlineBilingualName(element.name, element.logical_name, namingMode)
+        : (presentation.custom_title?.trim() || "Package");
       return (
         <>
           <div
+            className="frame-hit-zone"
             style={{
               alignSelf: "flex-start",
               minWidth: 72,
@@ -1188,6 +1275,7 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
               overflow: "hidden",
               textOverflow: "ellipsis",
               whiteSpace: "nowrap",
+              pointerEvents: "auto",
             }}
           >
             {pkgTitle}
@@ -1198,16 +1286,20 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
               background: "var(--boundary-bg)",
               border: `1.2px solid ${selected ? "var(--accent)" : "var(--node-border)"}`,
               borderRadius: "0 3px 3px 3px",
+              pointerEvents: "none",
             }}
           />
         </>
       );
     }
     if (kind === "swimlane") {
-      const laneTitle = presentation.custom_title ?? element?.name ?? "泳道";
+      const laneTitle = element
+        ? formatInlineBilingualName(element.name, element.logical_name, namingMode)
+        : (presentation.custom_title?.trim() || "泳道");
       return (
         <>
           <div
+            className="frame-hit-zone"
             style={{
               height: 28,
               padding: "0 10px",
@@ -1219,16 +1311,18 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
               fontSize: 11.5,
               fontWeight: 600,
               color: "var(--text-primary)",
+              pointerEvents: "auto",
             }}
           >
             {laneTitle}
           </div>
-          <div style={{ flex: 1 }} />
+          <div style={{ flex: 1, pointerEvents: "none" }} />
         </>
       );
     }
     if (kind === "component") {
-      const title = element?.name ?? presentation.custom_title ?? "Component";
+      const title = resolveTitle("Component");
+      const subTitle = resolveSubTitle();
       const stereo = element?.stereotypes[0] || "«component»";
       return (
         <div
@@ -1281,24 +1375,28 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
             />
           </svg>
           <div
+            className={isFrameOnlyContainer ? "frame-hit-zone" : undefined}
             style={{
-              flex: 1,
+              flex: isFrameOnlyContainer ? undefined : 1,
               display: "flex",
               flexDirection: "column",
               alignItems: "center",
-              justifyContent: "center",
+              justifyContent: isFrameOnlyContainer ? "flex-start" : "center",
               padding: "10px 26px 10px 12px",
               textAlign: "center",
+              pointerEvents: isFrameOnlyContainer ? "auto" : undefined,
             }}
           >
             <div className="uml-stereotype">{stereo}</div>
             <div className="uml-name">{title}</div>
+            {subTitle && <div className="uml-sub-label">{subTitle}</div>}
           </div>
         </div>
       );
     }
     if (kind === "node") {
-      const title = element?.name ?? presentation.custom_title ?? "Node";
+      const title = resolveTitle("Node");
+      const subTitle = resolveSubTitle();
       const stereo = element?.stereotypes[0] || "«device»";
       const w = Math.max(80, nodeW);
       const h = Math.max(44, nodeH);
@@ -1357,19 +1455,31 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
               display: "flex",
               flexDirection: "column",
               alignItems: "center",
-              justifyContent: "center",
+              justifyContent: isFrameOnlyContainer ? "flex-start" : "center",
               padding: "6px 10px",
               textAlign: "center",
+              pointerEvents: isFrameOnlyContainer ? "none" : undefined,
             }}
           >
-            <div className="uml-stereotype">{stereo}</div>
-            <div className="uml-name">{title}</div>
+            <div
+              className={isFrameOnlyContainer ? "frame-hit-zone" : undefined}
+              style={
+                isFrameOnlyContainer
+                  ? { pointerEvents: "auto", padding: "2px 8px" }
+                  : undefined
+              }
+            >
+              <div className="uml-stereotype">{stereo}</div>
+              <div className="uml-name">{title}</div>
+              {subTitle && <div className="uml-sub-label">{subTitle}</div>}
+            </div>
           </div>
         </div>
       );
     }
     if (isDocumentShape) {
-      const title = element?.name ?? presentation.custom_title ?? "文档";
+      const title = resolveTitle("文档");
+      const subTitle = resolveSubTitle();
       const w = Math.max(60, nodeW);
       const h = Math.max(40, nodeH);
       const wavePath = `M 1 1 H ${w - 1} V ${h - 10} Q ${w * 0.75} ${h - 19}, ${w * 0.5} ${h - 9} T 1 ${h - 7} Z`;
@@ -1410,11 +1520,17 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
           <div className="uml-name" style={{ position: "relative", zIndex: 1 }}>
             {title}
           </div>
+          {subTitle && (
+            <div className="uml-sub-label" style={{ position: "relative", zIndex: 1 }}>
+              {subTitle}
+            </div>
+          )}
         </div>
       );
     }
     if (kind === "artifact") {
-      const title = element?.name ?? presentation.custom_title ?? "Artifact";
+      const title = resolveTitle("Artifact");
+      const subTitle = resolveSubTitle();
       const stereo = element?.stereotypes[0] || "«artifact»";
       return (
         <div
@@ -1457,11 +1573,13 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
           </svg>
           <div className="uml-stereotype">{stereo}</div>
           <div className="uml-name">{title}</div>
+          {subTitle && <div className="uml-sub-label">{subTitle}</div>}
         </div>
       );
     }
     if (isIoParallelogram) {
-      const title = element?.name ?? presentation.custom_title ?? "输入 / 输出";
+      const title = resolveTitle("输入 / 输出");
+      const subTitle = resolveSubTitle();
       const w = Math.max(60, nodeW);
       const h = Math.max(36, nodeH);
       const skew = Math.min(18, Math.round(w * 0.14));
@@ -1507,16 +1625,25 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
           >
             {title}
           </div>
+          {subTitle && (
+            <div className="uml-sub-label" style={{ position: "relative", zIndex: 1 }}>
+              {subTitle}
+            </div>
+          )}
         </div>
       );
     }
     if (kind === "object-node") {
-      const title = element?.name ?? presentation.custom_title ?? "Object";
+      const title = resolveTitle("Object");
+      const subTitle = resolveSubTitle();
       const attrSummary =
         element && element.attributes.length > 0
           ? element.attributes
               .slice(0, 2)
-              .map((a) => `${a.name}: ${a.data_type}`)
+              .map(
+                (a) =>
+                  `${resolveDisplayName(a.name, a.logical_name, namingMode)}: ${a.data_type}`
+              )
               .join(", ")
           : element?.description || "";
       return (
@@ -1539,6 +1666,7 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
             }}
           >
             {title}
+            {subTitle && <div className="uml-sub-label">{subTitle}</div>}
           </div>
           {attrSummary && (
             <div
@@ -1561,7 +1689,8 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
       );
     }
     if (kind === "action") {
-      const title = element?.name ?? presentation.custom_title ?? "动作";
+      const title = resolveTitle("动作");
+      const subTitle = resolveSubTitle();
       return (
         <div
           style={{
@@ -1570,17 +1699,16 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
             color: "var(--text-primary)",
           }}
         >
-          {title}
+          <div>{title}</div>
+          {subTitle && <div className="uml-sub-label">{subTitle}</div>}
         </div>
       );
     }
     if (kind === "requirement" || kind === "test-case") {
       const isTestCase = kind === "test-case";
       const badge = isTestCase ? "«testCase»" : "«requirement»";
-      const title =
-        element?.name ??
-        presentation.custom_title ??
-        (isTestCase ? "测试用例" : "系统需求");
+      const title = resolveTitle(isTestCase ? "测试用例" : "系统需求");
+      const subTitle = resolveSubTitle();
       const code = element?.code ?? "";
       const desc = element?.description ?? "";
       return (
@@ -1598,6 +1726,7 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
               {code ? `${code} ` : ""}
               {title}
             </div>
+            {subTitle && <div className="uml-sub-label">{subTitle}</div>}
           </div>
           <div className="uml-compartment">
             <div
@@ -1616,7 +1745,8 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
       );
     }
     if (kind === "mind-topic") {
-      const title = element?.name ?? presentation.custom_title ?? "主题节点";
+      const title = resolveTitle("主题节点");
+      const subTitle = resolveSubTitle();
       return (
         <div
           style={{
@@ -1625,15 +1755,18 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
             color: "var(--text-primary)",
           }}
         >
-          {title}
+          <div>{title}</div>
+          {subTitle && <div className="uml-sub-label">{subTitle}</div>}
         </div>
       );
     }
     if (kind === "text") {
       const content =
-        presentation.custom_title ??
-        element?.description ??
-        element?.name ??
+        presentation.custom_title?.trim() ||
+        element?.description?.trim() ||
+        (element
+          ? resolveDisplayName(element.name, element.logical_name, namingMode).trim()
+          : "") ||
         "文本注释";
       return (
         <div
@@ -1651,9 +1784,11 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
     }
     if (kind === "note") {
       const content =
-        presentation.custom_title ??
-        element?.description ??
-        element?.name ??
+        presentation.custom_title?.trim() ||
+        element?.description?.trim() ||
+        (element
+          ? resolveDisplayName(element.name, element.logical_name, namingMode).trim()
+          : "") ||
         "注解";
       return (
         <div
@@ -1677,7 +1812,8 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
       );
     }
     if (kind === "state") {
-      const title = element?.name ?? presentation.custom_title ?? "State";
+      const title = resolveTitle("State");
+      const subTitle = resolveSubTitle();
       const sb = element?.state_behaviors;
       const lines: string[] = [];
       if (sb?.entry) lines.push(`entry / ${sb.entry}`);
@@ -1696,12 +1832,14 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
                     borderBottom: "none",
                     flex: 1,
                     display: "flex",
+                    flexDirection: "column",
                     alignItems: "center",
                     justifyContent: "center",
                   }
             }
           >
-            {title}
+            <div>{title}</div>
+            {subTitle && <div className="uml-sub-label">{subTitle}</div>}
           </div>
           {showBehaviors && (
             <div className="state-behaviors" style={{ textAlign: "left" }}>
@@ -1714,6 +1852,9 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
       );
     }
     if (kind === "process") {
+      const rawProcTitle = resolveTitle("加工");
+      const procTitle = stripLeadingCode(rawProcTitle, element?.code);
+      const subTitle = resolveSubTitle();
       return (
         <>
           <div
@@ -1725,25 +1866,32 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
           >
             <span>{element?.code || "P0"}</span>
           </div>
-          <div className="dfd-proc-body">
-            {element?.name ?? presentation.custom_title ?? "加工"}
+          <div className="dfd-proc-body" style={{ flexDirection: "column" }}>
+            <span>{procTitle}</span>
+            {subTitle && <span className="uml-sub-label">{subTitle}</span>}
           </div>
         </>
       );
     }
     if (kind === "external-entity") {
+      const title = resolveTitle("外部实体");
+      const subTitle = resolveSubTitle();
       return (
         <>
           <div style={{ fontSize: 10, color: "var(--text-muted)" }}>
             «外部实体»
           </div>
           <div style={{ fontSize: 12, fontWeight: 600, marginTop: 1 }}>
-            {element?.name ?? presentation.custom_title ?? "外部实体"}
+            {title}
           </div>
+          {subTitle && <div className="uml-sub-label">{subTitle}</div>}
         </>
       );
     }
     if (kind === "data-store") {
+      const rawStoreTitle = resolveTitle("数据存储");
+      const storeTitle = stripLeadingCode(rawStoreTitle, element?.code);
+      const subTitle = resolveSubTitle();
       return (
         <>
           <div
@@ -1755,26 +1903,39 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
           >
             {element?.code || "D?"}
           </div>
-          <div className="dfd-store-name">
-            {element?.name ?? presentation.custom_title ?? "数据存储"}
+          <div
+            className="dfd-store-name"
+            style={{ flexDirection: "column", justifyContent: "center", alignItems: "flex-start" }}
+          >
+            <span>{storeTitle}</span>
+            {subTitle && <span className="uml-sub-label">{subTitle}</span>}
           </div>
         </>
       );
     }
     if (kind === "system-boundary") {
+      const boundaryTitle = element
+        ? formatInlineBilingualName(element.name, element.logical_name, namingMode)
+        : (presentation.custom_title?.trim() || "系统边界");
       return (
         <div
+          className="frame-hit-zone"
           style={{
+            display: "inline-block",
             fontSize: 11.5,
             fontWeight: 600,
             color: "var(--text-secondary)",
+            pointerEvents: "auto",
+            padding: "2px 6px",
           }}
         >
-          {presentation.custom_title ?? element?.name ?? "系统边界"}
+          {boundaryTitle}
         </div>
       );
     }
     if (kind === "actor") {
+      const actorTitle = resolveTitle("参与者");
+      const subTitle = resolveSubTitle();
       return (
         <>
           {/* Astah 黄金比例小人：头直径 1/3 高度，双臂位于 45% 高度、展宽 2/3，双腿从 2/3 高度分叉 */}
@@ -1812,24 +1973,93 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
               color: "var(--text-primary)",
             }}
           >
-            {element?.name ?? presentation.custom_title ?? "参与者"}
+            <div>{actorTitle}</div>
+            {subTitle && <div className="uml-sub-label">{subTitle}</div>}
           </div>
         </>
       );
     }
     if (kind === "use-case") {
+      const ucTitle = resolveTitle("用例");
+      const subTitle = resolveSubTitle();
       return (
         <div style={{ fontSize: 12, fontWeight: 500 }}>
-          {element?.name ?? presentation.custom_title ?? "用例"}
+          <div>{ucTitle}</div>
+          {subTitle && <div className="uml-sub-label">{subTitle}</div>}
         </div>
       );
     }
     if (kind === "lifeline") {
+      if (isTimingTrack) {
+        const trackTitle = element
+          ? resolveDisplayName(element.name, element.logical_name, namingMode)
+          : (presentation.custom_title?.trim() || "Track");
+        const trackSub = element
+          ? resolveSecondaryName(element.name, element.logical_name, namingMode)
+          : "";
+        return (
+          <div
+            className="timing-track-shell"
+            style={{
+              position: "relative",
+              width: "100%",
+              height: "100%",
+              display: "flex",
+              alignItems: "stretch",
+              border: `1.2px solid ${selected ? "var(--accent)" : "var(--border-strong)"}`,
+              borderRadius: 4,
+              background: "var(--fragment-bg)",
+              pointerEvents: "none",
+            }}
+          >
+            <div
+              className="frame-hit-zone timing-track-label"
+              style={{
+                width: 160,
+                flexShrink: 0,
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "center",
+                justifyContent: "center",
+                padding: "6px 10px",
+                borderRight: "1.2px solid var(--border-strong)",
+                background: "var(--node-header)",
+                textAlign: "center",
+                pointerEvents: "auto",
+              }}
+            >
+              <div className="uml-name" style={{ fontSize: 11.5 }}>{trackTitle}</div>
+              {trackSub && <div className="uml-sub-label">{trackSub}</div>}
+            </div>
+            <div
+              style={{
+                flex: 1,
+                position: "relative",
+                pointerEvents: "none",
+              }}
+            >
+              <div
+                style={{
+                  position: "absolute",
+                  left: 10,
+                  right: 10,
+                  top: "50%",
+                  borderTop: "1px dashed var(--border-default)",
+                  pointerEvents: "none",
+                }}
+              />
+            </div>
+          </div>
+        );
+      }
+
       const stereo = element?.stereotypes[0] ?? "";
       const isActorLifeline =
         element?.stereotypes.includes("actor") ||
         stereo.toLowerCase().includes("actor");
-      const lifelineName = element?.name ?? presentation.custom_title ?? "Object";
+      const lifelineName = element
+        ? formatInlineBilingualName(element.name, element.logical_name, namingMode)
+        : (presentation.custom_title?.trim() || "Object");
       const stemHeight =
         destroyedAtOffset != null ? Math.max(0, destroyedAtOffset - 38) : undefined;
 
@@ -1842,6 +2072,7 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
             display: "flex",
             flexDirection: "column",
             alignItems: "center",
+            pointerEvents: "none",
           }}
         >
           <div
@@ -1854,6 +2085,8 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
               alignItems: "center",
               justifyContent: "center",
               padding: "3px 8px",
+              pointerEvents: "auto",
+              cursor: "move",
             }}
           >
             {isActorLifeline ? (
@@ -1862,6 +2095,7 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
                   display: "flex",
                   alignItems: "center",
                   gap: 5,
+                  maxWidth: "100%",
                 }}
               >
                 <svg
@@ -1872,14 +2106,32 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
                   <circle cx="12" cy="6" r="3.5" />
                   <path d="M12 9.5v9M5 13h14M12 18.5l-5 8M12 18.5l5 8" />
                 </svg>
-                <div className="uml-name" style={{ marginTop: 0 }}>
+                <div
+                  className="uml-name"
+                  style={{
+                    marginTop: 0,
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                  }}
+                >
                   :{lifelineName}
                 </div>
               </div>
             ) : (
               <>
                 {stereo && <div className="uml-stereotype">{stereo}</div>}
-                <div className="uml-name">:{lifelineName}</div>
+                <div
+                  className="uml-name"
+                  style={{
+                    maxWidth: "100%",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                  }}
+                >
+                  :{lifelineName}
+                </div>
               </>
             )}
           </div>
@@ -1953,9 +2205,19 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
     if (kind === "combined-fragment") {
       return (
         <>
-          <div style={{ pointerEvents: "auto", alignSelf: "flex-start" }}>
+          <div
+            className="frame-hit-zone"
+            style={{
+              pointerEvents: "auto",
+              alignSelf: "flex-start",
+              display: "inline-flex",
+              alignItems: "center",
+              flexWrap: "nowrap",
+              maxWidth: "calc(100% - 8px)",
+            }}
+          >
             <span className="fragment-pentagon">
-              {presentation.custom_title ?? element?.name ?? "alt"}
+              {presentation.custom_title?.trim() || element?.name || "alt"}
             </span>
             <span className="fragment-guard">
               {presentation.custom_guard ?? "[条件]"}
@@ -1963,7 +2225,9 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
           </div>
           {presentation.custom_else && (
             <div className="fragment-divider" style={{ pointerEvents: "none" }}>
-              {presentation.custom_else}
+              <span className="fragment-divider-label">
+                {presentation.custom_else}
+              </span>
             </div>
           )}
         </>
@@ -1971,7 +2235,8 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
     }
 
     // 默认 UML Class / Interface / AbstractClass / Service / ValueObject / Enum / ER Domain
-    const title = element?.name ?? presentation.custom_title ?? "Class";
+    const title = resolveTitle("Class");
+    const subTitle = resolveSubTitle();
     const isAbstract =
       kind === "abstract-class" ||
       element?.kind === "abstract_class" ||
@@ -2008,7 +2273,10 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
 
     return (
       <>
-        <div className="uml-box-header">
+        <div
+          className={`uml-box-header${isFrameOnlyContainer ? " frame-hit-zone" : ""}`}
+          style={isFrameOnlyContainer ? { pointerEvents: "auto" } : undefined}
+        >
           {stereo && <div className="uml-stereotype">{stereo}</div>}
           <div
             className={`uml-name${isAbstract ? " abstract" : ""}`}
@@ -2016,6 +2284,7 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
           >
             {title}
           </div>
+          {subTitle && <div className="uml-sub-label">{subTitle}</div>}
         </div>
 
         {element?.kind === "enum" ? (
@@ -2043,6 +2312,11 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
                 ) : (
                   visibleAttrs.map((a, idx) => {
                     const mod = parseMemberModifiers(a.name);
+                    const attrDisplay = formatInlineBilingualName(
+                      mod.displayName,
+                      a.logical_name,
+                      namingMode
+                    );
                     return (
                       <div
                         key={`${a.name}-${idx}`}
@@ -2052,7 +2326,7 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
                           fontStyle: mod.isAbstract ? "italic" : undefined,
                         }}
                       >
-                        {visibilitySymbol(a.visibility)} {mod.displayName}: {a.data_type}
+                        {visibilitySymbol(a.visibility)} {attrDisplay}: {a.data_type}
                         {a.multiplicity ? `[${a.multiplicity}]` : ""}
                         {a.default_value ? ` = ${a.default_value}` : ""}
                       </div>
@@ -2072,6 +2346,11 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
                 ) : (
                   visibleOps.map((op, idx) => {
                     const mod = parseMemberModifiers(op.name);
+                    const opDisplay = formatInlineBilingualName(
+                      mod.displayName,
+                      op.logical_name,
+                      namingMode
+                    );
                     const paramsStr = op.params
                       .map((p) => `${p.name}: ${p.data_type}`)
                       .join(", ");
@@ -2084,7 +2363,7 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
                           fontStyle: mod.isAbstract ? "italic" : undefined,
                         }}
                       >
-                        {visibilitySymbol(op.visibility)} {mod.displayName}({paramsStr}
+                        {visibilitySymbol(op.visibility)} {opDisplay}({paramsStr}
                         ): {op.return_type}
                       </div>
                     );
@@ -2102,7 +2381,9 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
     <div
       className={`diagram-node ${extraClass}${selected ? " selected" : ""}${
         isLinkSource ? " link-source" : ""
-      }${isOrphanWithLens ? " coverage-orphan" : ""}`}
+      }${isOrphanWithLens ? " coverage-orphan" : ""}${
+        element?.agent_added ? " agent-added" : ""
+      }`}
       data-tint={tint}
       style={outerBoxStyle}
       onDragOver={handleDragOver}
@@ -2136,7 +2417,68 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
         {renderBody()}
       </div>
 
+      {isFrameOnlyContainer && (
+        <>
+          <div
+            className="frame-hit-zone"
+            style={{
+              position: "absolute",
+              top: -4,
+              left: 0,
+              right: 0,
+              height: 8,
+              zIndex: 4,
+              pointerEvents: "auto",
+            }}
+          />
+          <div
+            className="frame-hit-zone"
+            style={{
+              position: "absolute",
+              bottom: -4,
+              left: 0,
+              right: 0,
+              height: 8,
+              zIndex: 4,
+              pointerEvents: "auto",
+            }}
+          />
+          <div
+            className="frame-hit-zone"
+            style={{
+              position: "absolute",
+              top: 0,
+              bottom: 0,
+              left: -4,
+              width: 8,
+              zIndex: 4,
+              pointerEvents: "auto",
+            }}
+          />
+          <div
+            className="frame-hit-zone"
+            style={{
+              position: "absolute",
+              top: 0,
+              bottom: 0,
+              right: -4,
+              width: 8,
+              zIndex: 4,
+              pointerEvents: "auto",
+            }}
+          />
+        </>
+      )}
+
       {renderHandles()}
+      {element?.agent_added && (
+        <span
+          className="agent-added-pill"
+          title="由代码现状反向同步新增或标记（支持审查后决定保留或 Ctrl+Z 回滚）"
+        >
+          ⚡ Agent 新增
+        </span>
+      )}
       {renderCoverageBadge()}
 
       {childDiagrams.length > 0 && (

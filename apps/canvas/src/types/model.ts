@@ -151,6 +151,7 @@ export interface RequirementSpec {
 export interface PackageNode {
   id: string;
   name: string;
+  logical_name?: string | null;
   parent_id?: string | null;
 }
 
@@ -159,6 +160,7 @@ export type Visibility = "public" | "private" | "protected" | "package";
 export interface AttributeDef {
   visibility: Visibility;
   name: string;
+  logical_name?: string | null;
   data_type: string;
   multiplicity?: string | null;
   default_value?: string | null;
@@ -172,6 +174,7 @@ export interface ParameterDef {
 export interface OperationDef {
   visibility: Visibility;
   name: string;
+  logical_name?: string | null;
   params: ParameterDef[];
   return_type: string;
 }
@@ -251,6 +254,7 @@ export interface SemanticRelation {
   id: string;
   kind: RelationKind;
   name: string;
+  logical_name?: string | null;
   source_id: string;
   target_id: string;
   stereotype?: string | null;
@@ -281,6 +285,9 @@ export type DiagramKind =
 export type DiagramLevel = "L0" | "L1" | "L2";
 
 export type ErDisplayMode = "conceptual" | "logical" | "physical" | "both";
+
+/** 全局中英双语命名切换模式 */
+export type NamingMode = "logical" | "physical" | "both";
 
 export type EdgeRouteStyle = "straight" | "orthogonal";
 
@@ -334,6 +341,7 @@ export interface DiagramDocument {
   id: string;
   kind: DiagramKind;
   name: string;
+  logical_name?: string | null;
   level: DiagramLevel;
   owner_package_id?: string | null;
   owner_element_id?: string | null;
@@ -364,6 +372,7 @@ export interface ProjectDocument {
   schema_version: number;
   id: string;
   name: string;
+  logical_name?: string | null;
   description: string;
   next_seq: number;
   source_documents: Record<string, SourceDocument>;
@@ -489,6 +498,7 @@ export type BatchOp =
       ref_id?: string | null;
       id?: string | null;
       name: string;
+      logical_name?: string | null;
       parent_id?: string | null;
     }
   | { op: "delete_package"; id: string }
@@ -583,6 +593,7 @@ export type BatchOp =
       id?: string | null;
       kind: RelationKind;
       name?: string;
+      logical_name?: string | null;
       source_id: string;
       target_id: string;
       stereotype?: string | null;
@@ -598,6 +609,7 @@ export type BatchOp =
       id?: string | null;
       kind: DiagramKind;
       name: string;
+      logical_name?: string | null;
       level?: DiagramLevel;
       owner_package_id?: string | null;
       owner_element_id?: string | null;
@@ -608,6 +620,7 @@ export type BatchOp =
       op: "update_diagram";
       id: string;
       name?: string;
+      logical_name?: string | null;
       level?: DiagramLevel;
       owner_package_id?: string | null;
       owner_element_id?: string | null;
@@ -705,6 +718,7 @@ export interface NodeMoveUpdate {
 export interface SessionSummary {
   session_id: string;
   title: string;
+  logical_name?: string | null;
   file_path?: string | null;
   is_demo: boolean;
   dirty: boolean;
@@ -736,6 +750,7 @@ export type WorkbenchSelection =
   | { type: "node"; nodeId: string; elementId: string | null }
   | { type: "edge"; edgeId: string; relationId: string | null }
   | { type: "element"; elementId: string }
+  | { type: "package"; packageId: string }
   | { type: "requirement"; requirementId: string }
   | { type: "source"; sourceDocId: string; clauseId: string };
 

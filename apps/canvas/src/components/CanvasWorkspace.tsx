@@ -57,7 +57,9 @@ import {
   buildToggleRequirementBindingOp,
   buildUpsertElementOp,
   computeSequenceMessageNumbers,
+  formatInlineBilingualName,
   getChildDiagramsOfElement,
+  resolveDisplayName,
   type SequenceNumberingMode,
 } from "../store/workbenchHelpers";
 import type {
@@ -66,8 +68,10 @@ import type {
   DiagramKind,
   DiagramLevel,
   ErDisplayMode,
+  NamingMode,
   NodeMoveUpdate,
   NodePresentation,
+  Point2D,
   ProjectDocument,
   RelationKind,
   SemanticRelation,
@@ -106,10 +110,13 @@ export interface CanvasWorkspaceProps {
   selection: WorkbenchSelection;
   activeTool: ToolboxItem | null;
   coverageLens: boolean;
+  namingMode: NamingMode;
+  erModeExplicit?: boolean;
   busy: boolean;
   focusNodeRequest: { nodeId: string; nonce: number } | null;
   onSelect: (sel: WorkbenchSelection) => void;
   onActivateDiagram: (diagramId: string, highlightElementId?: string | null) => void;
+  onExplicitErDisplayMode?: (diagramId: string) => void;
   onCancelTool: () => void;
   onToggleCoverageLens: () => void;
   onCommitBatch: (summary: string, ops: BatchOp[]) => Promise<void>;
@@ -435,6 +442,40 @@ function defaultEdgeLabelForKind(kind: RelationKind): string {
   }
 }
 
+function findLongestNonTerminalMidpoint(
+  pts: ReadonlyArray<Point2D>
+): { mid: Point2D; isHoriz: boolean } | null {
+  if (pts.length < 2) return null;
+  const segCount = pts.length - 1;
+  let bestIdx = 0;
+  let bestLen = -1;
+  if (segCount >= 3) {
+    for (let i = 1; i < segCount - 1; i += 1) {
+      const len = Math.hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y);
+      if (len > bestLen) {
+        bestLen = len;
+        bestIdx = i;
+      }
+    }
+  }
+  if (bestLen < 24) {
+    bestLen = -1;
+    for (let i = 0; i < segCount; i += 1) {
+      const len = Math.hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y);
+      if (len > bestLen) {
+        bestLen = len;
+        bestIdx = i;
+      }
+    }
+  }
+  const a = pts[bestIdx];
+  const b = pts[bestIdx + 1];
+  return {
+    mid: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 },
+    isHoriz: Math.abs(b.x - a.x) >= Math.abs(b.y - a.y),
+  };
+}
+
 function CanvasInner({
   project,
   traceability,
@@ -442,10 +483,13 @@ function CanvasInner({
   selection,
   activeTool,
   coverageLens,
+  namingMode,
+  erModeExplicit = false,
   busy,
   focusNodeRequest,
   onSelect,
   onActivateDiagram,
+  onExplicitErDisplayMode,
   onCancelTool,
   onToggleCoverageLens,
   onCommitBatch,
@@ -792,6 +836,13 @@ function CanvasInner({
     [activeDiagram.nodes, onCommitBatch, onSelect, project.elements]
   );
 
+  const effectiveErDisplayMode: ErDisplayMode =
+    activeDiagram.kind === "entity-relationship" &&
+    activeDiagram.er_display_mode !== "conceptual" &&
+    !erModeExplicit
+      ? namingMode
+      : activeDiagram.er_display_mode;
+
   // 将后端 DiagramDocument 同步为 React Flow 节点与边
   useEffect(() => {
     const selectedNodeId = selection.type === "node" ? selection.nodeId : null;
@@ -822,8 +873,15 @@ function CanvasInner({
           ? getChildDiagramsOfElement(project, np.element_id)
           : [];
         const isContainer = CONTAINER_NODE_TYPES.has(np.node_type.toLowerCase());
+        const isCombinedFragment =
+          np.node_type.toLowerCase() === "combined-fragment" ||
+          np.node_type.toLowerCase() === "combined_fragment" ||
+          np.node_type.toLowerCase() === "fragment";
         const isDynamicParent = !isContainer && dynamicParentIds.has(np.id);
+        const isFrameOnlyContainer = isContainer || isDynamicParent;
         const isLifeline = np.node_type.toLowerCase() === "lifeline";
+        const isTimingTrack = isLifeline && activeDiagram.kind === "timing";
+        const isSeqLifeline = isLifeline && !isTimingTrack;
         return {
           id: np.id,
           type: "polymorphic",
@@ -832,13 +890,33 @@ function CanvasInner({
           ...(prevNode?.measured ? { measured: prevNode.measured } : {}),
           ...(prevNode?.width !== undefined ? { width: prevNode.width } : {}),
           ...(prevNode?.height !== undefined ? { height: prevNode.height } : {}),
+          ...(isFrameOnlyContainer || isTimingTrack
+            ? {
+                className: "rf-frame-only-node",
+                dragHandle: ".frame-hit-zone",
+              }
+            : isSeqLifeline
+              ? {
+                  className: "rf-frame-only-node",
+                  dragHandle: ".lifeline-head",
+                }
+              : {}),
           selected: selectedNodeId === np.id,
-          zIndex: isContainer ? 0 : isDynamicParent ? 1 : 5,
+          // 组合片段内部腹地 100% 穿透，置于生命线(5)之上确保 alt/guard/else 标签不被激活条遮挡
+          zIndex: isCombinedFragment
+            ? 6
+            : isContainer || isTimingTrack
+              ? 0
+              : isDynamicParent
+                ? 1
+                : 5,
           data: {
             presentation: np,
             element,
             diagramKind: activeDiagram.kind,
-            erDisplayMode: activeDiagram.er_display_mode,
+            erDisplayMode: effectiveErDisplayMode,
+            namingMode,
+            isFrameOnly: isFrameOnlyContainer,
             childDiagrams,
             coverageLens,
             traceRowMap,
@@ -879,6 +957,79 @@ function CanvasInner({
       pairBuckets.set(pairKey, list);
     }
 
+    // 针对多段 waypoints 边按最长中间走廊聚簇，同时纳入直线边中点聚簇，用于标签错位防重叠
+    const corridorCandidates: Array<{
+      edgeId: string;
+      mid: Point2D;
+      isHoriz: boolean;
+      isStraightEdge: boolean;
+    }> = [];
+    if (activeDiagram.kind !== "sequence") {
+      for (const ep of validEdges) {
+        if (ep.source_node_id === ep.target_node_id) {
+          continue;
+        }
+        const pairKey =
+          ep.source_node_id <= ep.target_node_id
+            ? `${ep.source_node_id}::${ep.target_node_id}`
+            : `${ep.target_node_id}::${ep.source_node_id}`;
+        if ((pairBuckets.get(pairKey)?.length ?? 1) > 1) continue;
+        if (ep.waypoints.length >= 3) {
+          const info = findLongestNonTerminalMidpoint(ep.waypoints);
+          if (info) {
+            corridorCandidates.push({
+              edgeId: ep.id,
+              mid: info.mid,
+              isHoriz: info.isHoriz,
+              isStraightEdge: false,
+            });
+          }
+        } else if (ep.style === "straight") {
+          const sr = nodeRectById[ep.source_node_id];
+          const tr = nodeRectById[ep.target_node_id];
+          if (sr && tr) {
+            corridorCandidates.push({
+              edgeId: ep.id,
+              mid: {
+                x: (sr.x + sr.w / 2 + tr.x + tr.w / 2) / 2,
+                y: (sr.y + sr.h / 2 + tr.y + tr.h / 2) / 2,
+              },
+              isHoriz: true,
+              isStraightEdge: true,
+            });
+          }
+        }
+      }
+    }
+    const corridorSlots = new Map<string, { index: number; count: number }>();
+    const visitedCorridor = new Array<boolean>(corridorCandidates.length).fill(false);
+    for (let i = 0; i < corridorCandidates.length; i += 1) {
+      if (visitedCorridor[i]) continue;
+      visitedCorridor[i] = true;
+      const base = corridorCandidates[i];
+      const group = [base.edgeId];
+      for (let j = i + 1; j < corridorCandidates.length; j += 1) {
+        if (visitedCorridor[j]) continue;
+        const cand = corridorCandidates[j];
+        if (base.isStraightEdge !== cand.isStraightEdge) continue;
+        const dxLim = base.isStraightEdge ? 140 : 64;
+        const dyLim = base.isStraightEdge ? 34 : 42;
+        if (
+          (base.isStraightEdge || base.isHoriz === cand.isHoriz) &&
+          Math.abs(base.mid.x - cand.mid.x) < dxLim &&
+          Math.abs(base.mid.y - cand.mid.y) < dyLim
+        ) {
+          visitedCorridor[j] = true;
+          group.push(cand.edgeId);
+        }
+      }
+      if (group.length > 1) {
+        group.forEach((eid, idx) => {
+          corridorSlots.set(eid, { index: idx, count: group.length });
+        });
+      }
+    }
+
     const mappedEdges: ModelingFlowEdge[] = validEdges.map((ep) => {
       const pairKey =
         ep.source_node_id <= ep.target_node_id
@@ -887,6 +1038,7 @@ function CanvasInner({
       const bucket = pairBuckets.get(pairKey) ?? [ep.id];
       const parallelCount = bucket.length;
       const parallelIndex = Math.max(0, bucket.indexOf(ep.id));
+      const corridor = corridorSlots.get(ep.id);
       return {
         id: ep.id,
         type: "modeling",
@@ -902,8 +1054,11 @@ function CanvasInner({
             ? (project.relations[ep.relation_id] ?? null)
             : null,
           diagramKind: activeDiagram.kind,
+          namingMode,
           parallelIndex,
           parallelCount,
+          corridorIndex: corridor?.index ?? 0,
+          corridorCount: corridor?.count ?? 1,
           sequenceNumber: seqNumbers[ep.id],
           sourceNodeRect: nodeRectById[ep.source_node_id],
           targetNodeRect: nodeRectById[ep.target_node_id],
@@ -921,6 +1076,8 @@ function CanvasInner({
     project,
     selection,
     coverageLens,
+    namingMode,
+    effectiveErDisplayMode,
     traceRowMap,
     pendingLinkSourceNodeId,
     sequenceLifelineStates,
@@ -1324,8 +1481,12 @@ function CanvasInner({
         targetNodeId: params.targetNodeId,
         sourceHandle: params.sourceHandle ?? null,
         targetHandle: params.targetHandle ?? null,
-        sourceTitle: sourceElement?.name ?? sourceNode.custom_title ?? "源图元",
-        targetTitle: targetElement?.name ?? targetNode.custom_title ?? "目标图元",
+        sourceTitle: sourceElement
+          ? resolveDisplayName(sourceElement.name, sourceElement.logical_name, namingMode)
+          : (sourceNode.custom_title ?? "源图元"),
+        targetTitle: targetElement
+          ? resolveDisplayName(targetElement.name, targetElement.logical_name, namingMode)
+          : (targetNode.custom_title ?? "目标图元"),
         options,
         sequenceY: params.sequenceY ?? null,
       });
@@ -1334,6 +1495,7 @@ function CanvasInner({
       activeDiagram.kind,
       activeDiagram.nodes,
       createEdgeBetweenNodes,
+      namingMode,
       project.elements,
       showBriefNotice,
     ]
@@ -2099,124 +2261,136 @@ function CanvasInner({
         </defs>
       </svg>
 
-      {/* 左上情境子图面包屑 */}
-      {breadcrumbs.length > 1 && (
-        <div className="hierarchy-breadcrumb">
-          <button
-            className="bc-link"
-            onClick={() => onActivateDiagram(breadcrumbs[0].diagramId)}
-          >
-            {project.name}
-          </button>
-          {breadcrumbs.map((crumb, idx) => (
-            <span
-              key={crumb.diagramId}
-              style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
-            >
-              <span style={{ color: "var(--text-muted)" }}>›</span>
-              {idx < breadcrumbs.length - 1 ? (
-                <>
-                  <button
-                    className="bc-link"
-                    onClick={() => onActivateDiagram(crumb.diagramId)}
-                  >
-                    {crumb.name}
-                  </button>
-                  {breadcrumbs[idx + 1]?.ownerElementId &&
-                    project.elements[breadcrumbs[idx + 1].ownerElementId!] && (
-                      <>
-                        <span style={{ color: "var(--text-muted)" }}>›</span>
-                        <span
-                          style={{
-                            color: "var(--accent-text)",
-                            fontWeight: 500,
-                          }}
-                        >
-                          {
-                            project.elements[
-                              breadcrumbs[idx + 1].ownerElementId!
-                            ].name
-                          }
-                        </span>
-                      </>
-                    )}
-                </>
-              ) : (
-                <span className="bc-current">{crumb.name}</span>
+      {/* 顶部画布 HUD：左侧情境子图面包屑 + 右侧 ER / 时序图模式胶囊（绝不互相遮挡） */}
+      {(breadcrumbs.length > 1 ||
+        activeDiagram.kind === "entity-relationship" ||
+        activeDiagram.kind === "sequence") && (
+        <div className="canvas-top-hud">
+          {breadcrumbs.length > 1 ? (
+            <div className="hierarchy-breadcrumb">
+              <button
+                className="bc-link"
+                onClick={() => onActivateDiagram(breadcrumbs[0].diagramId)}
+              >
+                {resolveDisplayName(project.name, project.logical_name, namingMode)}
+              </button>
+              {breadcrumbs.map((crumb, idx) => (
+                <span
+                  key={crumb.diagramId}
+                  style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+                >
+                  <span style={{ color: "var(--text-muted)" }}>›</span>
+                  {idx < breadcrumbs.length - 1 ? (
+                    <>
+                      <button
+                        className="bc-link"
+                        onClick={() => onActivateDiagram(crumb.diagramId)}
+                      >
+                        {resolveDisplayName(crumb.name, crumb.logicalName, namingMode)}
+                      </button>
+                      {breadcrumbs[idx + 1]?.ownerElementId &&
+                        project.elements[breadcrumbs[idx + 1].ownerElementId!] && (
+                          <>
+                            <span style={{ color: "var(--text-muted)" }}>›</span>
+                            <span
+                              style={{
+                                color: "var(--accent-text)",
+                                fontWeight: 500,
+                              }}
+                            >
+                              {resolveDisplayName(
+                                project.elements[breadcrumbs[idx + 1].ownerElementId!].name,
+                                project.elements[breadcrumbs[idx + 1].ownerElementId!]
+                                  .logical_name,
+                                namingMode
+                              )}
+                            </span>
+                          </>
+                        )}
+                    </>
+                  ) : (
+                    <span className="bc-current">
+                      {resolveDisplayName(crumb.name, crumb.logicalName, namingMode)}
+                    </span>
+                  )}
+                </span>
+              ))}
+              {activeDiagram.parent_diagram_id && (
+                <button
+                  className="bc-back-btn"
+                  onClick={() =>
+                    onActivateDiagram(
+                      activeDiagram.parent_diagram_id!,
+                      activeDiagram.owner_element_id ?? null
+                    )
+                  }
+                >
+                  ↑ 返回父图
+                </button>
               )}
-            </span>
-          ))}
-          {activeDiagram.parent_diagram_id && (
-            <button
-              className="bc-back-btn"
-              onClick={() =>
-                onActivateDiagram(
-                  activeDiagram.parent_diagram_id!,
-                  activeDiagram.owner_element_id ?? null
-                )
-              }
-            >
-              ↑ 返回父图
-            </button>
+            </div>
+          ) : (
+            <div />
           )}
-        </div>
-      )}
 
-      {/* 顶部 ER 视图模式切换胶囊（概念 ER / 逻辑 ER / 物理 ER / 双名） */}
-      {activeDiagram.kind === "entity-relationship" && (
-        <div className="er-mode-capsule" title="切换 ER 图表示法与命名模式">
-          {(
-            [
-              ["conceptual", "概念 ER (实体-属性-联系)"],
-              ["logical", "逻辑 ER (IE)"],
-              ["physical", "物理 ER"],
-              ["both", "双名"],
-            ] as Array<[ErDisplayMode, string]>
-          ).map(([mode, label]) => (
-            <button
-              key={mode}
-              type="button"
-              disabled={busy}
-              className={`er-mode-btn${
-                activeDiagram.er_display_mode === mode ? " active" : ""
-              }`}
-              onClick={() =>
-                void onCommitBatch(`切换 ER 显示模式为 ${label}`, [
-                  {
-                    op: "update_diagram",
-                    id: activeDiagram.id,
-                    er_display_mode: mode,
-                  },
-                ])
-              }
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-      )}
+          {/* 顶部 ER 视图模式切换胶囊（概念 ER / 逻辑 ER / 物理 ER / 双名） */}
+          {activeDiagram.kind === "entity-relationship" && (
+            <div className="er-mode-capsule" title="切换 ER 图表示法与命名模式">
+              {(
+                [
+                  ["conceptual", "概念 ER (实体-属性-联系)"],
+                  ["logical", "逻辑 ER (IE)"],
+                  ["physical", "物理 ER"],
+                  ["both", "双名"],
+                ] as Array<[ErDisplayMode, string]>
+              ).map(([mode, label]) => (
+                <button
+                  key={mode}
+                  type="button"
+                  disabled={busy}
+                  className={`er-mode-btn${
+                    effectiveErDisplayMode === mode ? " active" : ""
+                  }`}
+                  onClick={() => {
+                    onExplicitErDisplayMode?.(activeDiagram.id);
+                    void onCommitBatch(`切换 ER 显示模式为 ${label}`, [
+                      {
+                        op: "update_diagram",
+                        id: activeDiagram.id,
+                        er_display_mode: mode,
+                      },
+                    ]);
+                  }}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
 
-      {/* 顶部时序图消息序号模式切换胶囊 */}
-      {activeDiagram.kind === "sequence" && (
-        <div className="er-mode-capsule" title="切换时序图消息序号格式">
-          {(
-            [
-              ["hierarchical", "层级序号 (1.1)"],
-              ["flat", "顺序号 (1,2)"],
-              ["none", "无序号"],
-            ] as Array<[SequenceNumberingMode, string]>
-          ).map(([mode, label]) => (
-            <button
-              key={mode}
-              type="button"
-              className={`er-mode-btn${
-                seqNumberingMode === mode ? " active" : ""
-              }`}
-              onClick={() => setSeqNumberingMode(mode)}
-            >
-              {label}
-            </button>
-          ))}
+          {/* 顶部时序图消息序号模式切换胶囊 */}
+          {activeDiagram.kind === "sequence" && (
+            <div className="er-mode-capsule" title="切换时序图消息序号格式">
+              {(
+                [
+                  ["hierarchical", "层级序号 (1.1)"],
+                  ["flat", "顺序号 (1,2)"],
+                  ["none", "无序号"],
+                ] as Array<[SequenceNumberingMode, string]>
+              ).map(([mode, label]) => (
+                <button
+                  key={mode}
+                  type="button"
+                  className={`er-mode-btn${
+                    seqNumberingMode === mode ? " active" : ""
+                  }`}
+                  onClick={() => setSeqNumberingMode(mode)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
@@ -2335,6 +2509,7 @@ function CanvasInner({
         diagramId={activeDiagram.id}
         node={quickEditNode}
         element={quickEditElement}
+        namingMode={namingMode}
         position={quickEditPos}
         busy={busy}
         onClose={() => setQuickEditNodeId(null)}
@@ -2469,7 +2644,7 @@ function CanvasInner({
                 onActivateDiagram(sd.id);
               }}
             >
-              ↳ 下钻至：{sd.name}
+              ↳ 下钻至：{formatInlineBilingualName(sd.name, sd.logical_name, namingMode)}
             </button>
           ))}
           <button
@@ -2785,7 +2960,7 @@ function CanvasInner({
                 onActivateDiagram(sd.id);
               }}
             >
-              <span>{sd.name}</span>
+              <span>{formatInlineBilingualName(sd.name, sd.logical_name, namingMode)}</span>
               <span className="kbd-hint">
                 {getDiagramKindMeta(sd.kind).shortBadge}
               </span>
@@ -2801,6 +2976,7 @@ export interface DiagramTabsBarProps {
   project: ProjectDocument;
   openTabIds: string[];
   activeTabId: string;
+  namingMode: NamingMode;
   busy: boolean;
   createDiagramModalRequest?: {
     nonce: number;
@@ -2843,6 +3019,7 @@ export function DiagramTabsBar({
   project,
   openTabIds,
   activeTabId,
+  namingMode,
   busy,
   createDiagramModalRequest,
   onSelectTab,
@@ -2894,7 +3071,9 @@ export function DiagramTabsBar({
         if (!isBuiltin && !diag) return null;
 
         const active = tabId === activeTabId;
-        const title = isBuiltin ? "📄 项目需求" : diag!.name;
+        const title = isBuiltin
+          ? "📄 项目需求"
+          : formatInlineBilingualName(diag!.name, diag!.logical_name, namingMode);
         const tag = isBuiltin
           ? "需求"
           : getDiagramKindMeta(diag!.kind).shortBadge;
@@ -3028,7 +3207,7 @@ export function DiagramTabsBar({
                     <option value="">（项目根层级 / 无归属包）</option>
                     {project.packages.map((pkg) => (
                       <option key={pkg.id} value={pkg.id}>
-                        {pkg.name}
+                        {formatInlineBilingualName(pkg.name, pkg.logical_name, namingMode)}
                       </option>
                     ))}
                   </select>

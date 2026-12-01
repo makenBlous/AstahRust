@@ -23,9 +23,11 @@ import {
   buildElementDiagramIndex,
   buildProjectExistingElementToDiagramOps,
   buildUpsertElementOp,
+  formatInlineBilingualName,
   getChildDiagramsOfElement,
   getDiagramKindMeta,
   getToolboxGroups,
+  resolveDisplayName,
   type ToolboxItem,
 } from "../store/workbenchHelpers";
 import type {
@@ -33,6 +35,7 @@ import type {
   DiagramDocument,
   DiagramKind,
   DiagramLevel,
+  NamingMode,
   PackageNode,
   ProjectDocument,
   RequirementSpec,
@@ -56,9 +59,11 @@ export interface LeftSidebarProps {
   glossaryOpen: boolean;
   selection: WorkbenchSelection;
   activeTool: ToolboxItem | null;
+  namingMode: NamingMode;
   onSelectReqView: (subTab: ReqSubTabKey, openGlossary?: boolean) => void;
   onSelectRequirement: (reqId: string) => void;
   onSelectElement: (elementId: string, jumpDiagramId?: string) => void;
+  onSelectPackage?: (packageId: string) => void;
   onActivateDiagram: (diagramId: string, highlightElementId?: string | null) => void;
   onSelectTool: (tool: ToolboxItem | null) => void;
   onCommitBatch?: (summary: string, ops: BatchOp[]) => Promise<ProjectDocument | null>;
@@ -212,9 +217,11 @@ export function LeftSidebar({
   glossaryOpen,
   selection,
   activeTool,
+  namingMode,
   onSelectReqView,
   onSelectRequirement,
   onSelectElement,
+  onSelectPackage,
   onActivateDiagram,
   onSelectTool,
   onCommitBatch,
@@ -645,30 +652,74 @@ export function LeftSidebar({
     );
   };
 
-  // 渲染单个图表树节点
-  const renderDiagramTreeItem = (diag: DiagramDocument, indentPx = 0) => {
+  // 渲染单个图表树节点（支持同包内 L0 -> L1 -> L2 嵌套子图展开）
+  const renderDiagramTreeItem = (
+    diag: DiagramDocument,
+    indentPx = 0,
+    pkgDiagramMap?: Map<string, DiagramDocument[]>
+  ): ReactNode => {
     const meta = getDiagramKindMeta(diag.kind);
+    const diagLabel = formatInlineBilingualName(
+      diag.name,
+      diag.logical_name,
+      namingMode
+    );
+    const subDiags = pkgDiagramMap?.get(diag.id) ?? [];
+    const subKey = `__diag_children__:${diag.id}`;
+    const subCollapsed = collapsedPkgs[subKey] ?? true;
     return (
-      <div
-        key={diag.id}
-        className={`tree-item${activeTabId === diag.id ? " active" : ""}`}
-        style={indentPx > 0 ? { paddingLeft: indentPx } : undefined}
-        onClick={() => onActivateDiagram(diag.id)}
-        onContextMenu={(ev) =>
-          openContextMenuAt(ev, { kind: "diagram", diagram: diag })
-        }
-        title={`${diag.name}（${meta.label} · ${diag.level}，右键可新建下钻子图或管理）`}
-      >
-        <span className="tree-item-left">
-          <Icon name="diagram" size={12} />
-          <span className="tree-item-name">{diag.name}</span>
-        </span>
-        <span className="ref-badge">{meta.short}</span>
+      <div key={diag.id}>
+        <div
+          className={`tree-item${activeTabId === diag.id ? " active" : ""}`}
+          style={indentPx > 0 ? { paddingLeft: indentPx } : undefined}
+          onClick={() => onActivateDiagram(diag.id)}
+          onContextMenu={(ev) =>
+            openContextMenuAt(ev, { kind: "diagram", diagram: diag })
+          }
+          title={`${diagLabel}（${meta.label} · ${diag.level}，右键可新建下钻子图或管理）`}
+        >
+          <span className="tree-item-left">
+            {subDiags.length > 0 && (
+              <button
+                type="button"
+                className="icon-btn"
+                style={{ width: 14, height: 14, padding: 0, flexShrink: 0 }}
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  togglePkg(subKey);
+                }}
+                title={`展开/收起 ${subDiags.length} 张下钻子图`}
+              >
+                <Icon
+                  name={subCollapsed ? "chevronRight" : "chevronDown"}
+                  size={10}
+                />
+              </button>
+            )}
+            <Icon name="diagram" size={12} />
+            <span className="tree-item-name">{diagLabel}</span>
+          </span>
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
+            {subDiags.length > 0 && (
+              <span className="ref-badge sub" title="包含下钻子图">
+                +{subDiags.length}
+              </span>
+            )}
+            <span className="ref-badge">{meta.short}</span>
+          </span>
+        </div>
+        {subDiags.length > 0 && !subCollapsed && (
+          <div>
+            {subDiags.map((cd) =>
+              renderDiagramTreeItem(cd, indentPx + 14, pkgDiagramMap)
+            )}
+          </div>
+        )}
       </div>
     );
   };
 
-  // 递归渲染多级 PackageNode（子包 + 包直属图表 + 包内语义元素）
+  // 递归渲染多级 PackageNode（子包 + 分层包直属图表 + 折叠模型元素目录）
   const renderPackageTree = (parentId: string | null): ReactNode => {
     const pkgs: PackageNode[] = project.packages.filter(
       (pk) => (pk.parent_id ?? null) === parentId
@@ -678,112 +729,158 @@ export function LeftSidebar({
       const pkgDiagrams = allDiagrams.filter(
         (d) => d.owner_package_id === pkg.id
       );
+      const pkgDiagIdSet = new Set(pkgDiagrams.map((d) => d.id));
+      const pkgDiagChildMap = new Map<string, DiagramDocument[]>();
+      const rootPkgDiagrams: DiagramDocument[] = [];
+      for (const d of pkgDiagrams) {
+        if (d.parent_diagram_id && pkgDiagIdSet.has(d.parent_diagram_id)) {
+          const list = pkgDiagChildMap.get(d.parent_diagram_id) ?? [];
+          list.push(d);
+          pkgDiagChildMap.set(d.parent_diagram_id, list);
+        } else {
+          rootPkgDiagrams.push(d);
+        }
+      }
       const elems = allElements.filter((el) => el.package_id === pkg.id);
+      const elemFolderKey = `__pkg_elems__:${pkg.id}`;
+      const elemsCollapsed = collapsedPkgs[elemFolderKey] ?? true;
+      const pkgDisplay = formatInlineBilingualName(
+        pkg.name,
+        pkg.logical_name,
+        namingMode
+      );
       return (
         <div className="pkg-node" key={pkg.id}>
           <div
             className="pkg-row"
-            onClick={() => togglePkg(pkg.id)}
+            onClick={() => {
+              togglePkg(pkg.id);
+              onSelectPackage?.(pkg.id);
+            }}
             onContextMenu={(ev) =>
               openContextMenuAt(ev, { kind: "package", pkg })
             }
-            title={`${pkg.name}（右键可建子包、各类图表或模型元素）`}
+            title={`${pkgDisplay}（右键可建子包、各类图表或模型元素）`}
           >
             <Icon name={collapsed ? "chevronRight" : "chevronDown"} size={12} />
             <Icon name="folder" size={13} />
-            <span className="tree-item-name">{pkg.name}</span>
+            <span className="tree-item-name" style={{ flex: 1 }}>
+              {pkgDisplay}
+            </span>
+            {(pkgDiagrams.length > 0 || elems.length > 0) && (
+              <span className="ref-badge">
+                {pkgDiagrams.length}图
+              </span>
+            )}
           </div>
           {!collapsed && (
             <div className="tree-children">
               {renderPackageTree(pkg.id)}
-              {pkgDiagrams.map((diag) => renderDiagramTreeItem(diag))}
-              {elems.map((el) => {
-                const refs = elemDiagIndex[el.id] ?? [];
-                const childDiags = getChildDiagramsOfElement(project, el.id);
-                const isActive = selectedElementId === el.id;
-                const erKindLabel = getErSemanticKindLabel(
-                  el,
-                  refs,
-                  project.diagrams
-                );
-                return (
-                  <div key={el.id}>
-                    <div
-                      className={`tree-item${isActive ? " active" : ""}`}
-                      draggable
-                      onDragStart={(ev) => {
-                        ev.dataTransfer.setData(
-                          "application/x-astahrust-element-id",
-                          el.id
-                        );
-                        ev.dataTransfer.effectAllowed = "copy";
-                      }}
-                      onClick={() => onSelectElement(el.id, refs[0])}
-                      onContextMenu={(ev) =>
-                        openContextMenuAt(ev, { kind: "element", element: el })
-                      }
-                      title={
-                        refs.length > 0
-                          ? `${erKindLabel ? `[${erKindLabel}] ` : ""}点击定位至图表（共 ${refs.length} 处投影，可拖入当前画布）`
-                          : `${erKindLabel ? `[${erKindLabel}] ` : ""}尚未投影到画布 (×0)，可拖入画布或右键投射`
-                      }
-                    >
-                      <span className="tree-item-left">
-                        <Icon name={iconNameForSemanticKind(el.kind)} size={12} />
-                        <span className="tree-item-name">
-                          {el.code ? `${el.code} ` : ""}
-                          {el.name}
-                        </span>
-                      </span>
-                      <span
-                        style={{
-                          display: "inline-flex",
-                          alignItems: "center",
-                          gap: 3,
-                        }}
-                      >
-                        {erKindLabel && (
-                          <span className="ref-badge" title={`模型类型：${erKindLabel}`}>
-                            {erKindLabel}
-                          </span>
-                        )}
-                        {childDiags.length > 0 && (
-                          <span
-                            className="ref-badge sub"
-                            title="下挂子图数量"
-                          >
-                            ⊞{childDiags.length}
-                          </span>
-                        )}
-                        <span
-                          className={`ref-badge${refs.length === 0 ? " zero" : ""}`}
-                          title="跨图投影计数"
-                        >
-                          ×{refs.length}
-                        </span>
-                      </span>
-                    </div>
-                    {childDiags.map((cd) => (
-                      <div
-                        key={cd.id}
-                        className={`tree-item${activeTabId === cd.id ? " active" : ""}`}
-                        style={{ paddingLeft: 18, fontSize: 11 }}
-                        onClick={() => onActivateDiagram(cd.id)}
-                        onContextMenu={(ev) =>
-                          openContextMenuAt(ev, { kind: "diagram", diagram: cd })
-                        }
-                      >
-                        <span className="tree-item-left">
-                          <span style={{ color: "var(--text-muted)" }}>↳</span>
-                          <Icon name="diagram" size={11} />
-                          <span className="tree-item-name">{cd.name}</span>
-                        </span>
-                        <span className="ref-badge">{cd.level}</span>
-                      </div>
-                    ))}
+              {rootPkgDiagrams.map((diag) =>
+                renderDiagramTreeItem(diag, 0, pkgDiagChildMap)
+              )}
+              {elems.length > 0 && (
+                <div className="pkg-node" style={{ marginTop: 1 }}>
+                  <div
+                    className="tree-subpkg-row"
+                    onClick={() => togglePkg(elemFolderKey)}
+                    title="展开/收起包内语义模型元素（可拖拽投射至画布）"
+                  >
+                    <span className="tree-subpkg-left">
+                      <Icon
+                        name={elemsCollapsed ? "chevronRight" : "chevronDown"}
+                        size={11}
+                      />
+                      <Icon name="class" size={11} />
+                      <span className="tree-item-name">模型元素</span>
+                    </span>
+                    <span className="ref-badge">{elems.length}</span>
                   </div>
-                );
-              })}
+                  {!elemsCollapsed && (
+                    <div className="tree-children">
+                      {elems.map((el) => {
+                        const refs = elemDiagIndex[el.id] ?? [];
+                        const childDiags = getChildDiagramsOfElement(project, el.id);
+                        const isActive = selectedElementId === el.id;
+                        const erKindLabel = getErSemanticKindLabel(
+                          el,
+                          refs,
+                          project.diagrams
+                        );
+                        const elDisplay = formatInlineBilingualName(
+                          el.name,
+                          el.logical_name,
+                          namingMode
+                        );
+                        return (
+                          <div
+                            key={el.id}
+                            className={`tree-item${isActive ? " active" : ""}`}
+                            draggable
+                            onDragStart={(ev) => {
+                              ev.dataTransfer.setData(
+                                "application/x-astahrust-element-id",
+                                el.id
+                              );
+                              ev.dataTransfer.effectAllowed = "copy";
+                            }}
+                            onClick={() => onSelectElement(el.id, refs[0])}
+                            onContextMenu={(ev) =>
+                              openContextMenuAt(ev, { kind: "element", element: el })
+                            }
+                            title={
+                              refs.length > 0
+                                ? `${erKindLabel ? `[${erKindLabel}] ` : ""}点击定位至图表（共 ${refs.length} 处投影，可拖入当前画布）`
+                                : `${erKindLabel ? `[${erKindLabel}] ` : ""}尚未投影到画布 (×0)，可拖入画布或右键投射`
+                            }
+                          >
+                            <span className="tree-item-left">
+                              <Icon
+                                name={iconNameForSemanticKind(el.kind)}
+                                size={12}
+                              />
+                              <span className="tree-item-name">
+                                {el.code ? `${el.code} ` : ""}
+                                {elDisplay}
+                              </span>
+                            </span>
+                            <span
+                              style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 3,
+                              }}
+                            >
+                              {erKindLabel && (
+                                <span
+                                  className="ref-badge"
+                                  title={`模型类型：${erKindLabel}`}
+                                >
+                                  {erKindLabel}
+                                </span>
+                              )}
+                              {childDiags.length > 0 && (
+                                <span
+                                  className="ref-badge sub"
+                                  title="下挂子图数量"
+                                >
+                                  ⊞{childDiags.length}
+                                </span>
+                              )}
+                              <span
+                                className={`ref-badge${refs.length === 0 ? " zero" : ""}`}
+                                title="跨图投影计数"
+                              >
+                                ×{refs.length}
+                              </span>
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -801,10 +898,18 @@ export function LeftSidebar({
     );
     return children.map((d) => {
       const meta = getDiagramKindMeta(d.kind);
-      const ownerName =
+      const ownerEl =
         d.owner_element_id && project.elements[d.owner_element_id]
-          ? project.elements[d.owner_element_id].name
-          : "";
+          ? project.elements[d.owner_element_id]
+          : null;
+      const ownerName = ownerEl
+        ? resolveDisplayName(ownerEl.name, ownerEl.logical_name, namingMode)
+        : "";
+      const diagDisplay = formatInlineBilingualName(
+        d.name,
+        d.logical_name,
+        namingMode
+      );
       return (
         <div key={d.id}>
           <div
@@ -820,8 +925,8 @@ export function LeftSidebar({
                 <span style={{ color: "var(--text-muted)" }}>└</span>
               )}
               <Icon name="diagram" size={12} />
-              <span className="tree-item-name" title={d.name}>
-                {d.name}
+              <span className="tree-item-name" title={diagDisplay}>
+                {diagDisplay}
               </span>
             </span>
             <span className="ref-badge">
@@ -1439,7 +1544,11 @@ export function LeftSidebar({
                       whiteSpace: "nowrap",
                     }}
                   >
-                    {project.name}
+                    {formatInlineBilingualName(
+                      project.name,
+                      project.logical_name,
+                      namingMode
+                    )}
                   </span>
                   <span
                     style={{
@@ -1630,7 +1739,13 @@ export function LeftSidebar({
                                 name={iconNameForSemanticKind(el.kind)}
                                 size={12}
                               />
-                              <span className="tree-item-name">{el.name}</span>
+                              <span className="tree-item-name">
+                                {formatInlineBilingualName(
+                                  el.name,
+                                  el.logical_name,
+                                  namingMode
+                                )}
+                              </span>
                             </span>
                             <span
                               style={{
@@ -1813,8 +1928,13 @@ export function LeftSidebar({
                 ) : (
                   <>
                     <div className="field-label">
-                      「{selectedElement.name}」关联需求 (
-                      {selectedElement.requirement_ids.length})
+                      「
+                      {formatInlineBilingualName(
+                        selectedElement.name,
+                        selectedElement.logical_name,
+                        namingMode
+                      )}
+                      」关联需求 ({selectedElement.requirement_ids.length})
                     </div>
                     {selectedElement.requirement_ids.length === 0 ? (
                       <div
@@ -1872,7 +1992,13 @@ export function LeftSidebar({
                         >
                           <span className="tree-item-left">
                             <Icon name="diagram" size={12} />
-                            <span className="tree-item-name">{d.name}</span>
+                            <span className="tree-item-name">
+                              {formatInlineBilingualName(
+                                d.name,
+                                d.logical_name,
+                                namingMode
+                              )}
+                            </span>
                           </span>
                           <span className="ref-badge">跳转</span>
                         </div>

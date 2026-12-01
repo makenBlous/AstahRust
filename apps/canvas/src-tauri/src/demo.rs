@@ -82,6 +82,7 @@ fn make_rel(
         id: id.to_string(),
         kind,
         name: name.to_string(),
+        logical_name: None,
         source_id: source_id.to_string(),
         target_id: target_id.to_string(),
         stereotype: None,
@@ -134,36 +135,43 @@ fn build_order_center_demo() -> ProjectDocument {
         PackageNode {
             id: "pkg-oc-01".to_string(),
             name: "01_业务上下文".to_string(),
+            logical_name: None,
             parent_id: None,
         },
         PackageNode {
             id: "pkg-oc-02".to_string(),
             name: "02_用例模型".to_string(),
+            logical_name: None,
             parent_id: None,
         },
         PackageNode {
             id: "pkg-oc-03".to_string(),
             name: "03_领域模型".to_string(),
+            logical_name: None,
             parent_id: None,
         },
         PackageNode {
             id: "pkg-oc-03-domain".to_string(),
             name: "domain".to_string(),
+            logical_name: Some("领域模型".to_string()),
             parent_id: Some("pkg-oc-03".to_string()),
         },
         PackageNode {
             id: "pkg-oc-03-lifecycle".to_string(),
             name: "lifecycle".to_string(),
+            logical_name: Some("生命周期".to_string()),
             parent_id: Some("pkg-oc-03".to_string()),
         },
         PackageNode {
             id: "pkg-oc-04".to_string(),
             name: "04_数据存储".to_string(),
+            logical_name: None,
             parent_id: None,
         },
         PackageNode {
             id: "pkg-oc-04-persistence".to_string(),
             name: "persistence".to_string(),
+            logical_name: Some("持久化层".to_string()),
             parent_id: Some("pkg-oc-04".to_string()),
         },
     ];
@@ -348,6 +356,7 @@ fn build_order_center_demo() -> ProjectDocument {
     el_cls_policy_iface.operations = vec![OperationDef {
         visibility: Visibility::Public,
         name: "calculateDiscount".to_string(),
+        logical_name: None,
         params: vec![ParameterDef {
             name: "orderAmount".to_string(),
             data_type: "Decimal".to_string(),
@@ -363,6 +372,7 @@ fn build_order_center_demo() -> ProjectDocument {
     el_cls_policy_impl.operations = vec![OperationDef {
         visibility: Visibility::Public,
         name: "calculateDiscount".to_string(),
+        logical_name: None,
         params: vec![ParameterDef {
             name: "orderAmount".to_string(),
             data_type: "Decimal".to_string(),
@@ -385,6 +395,7 @@ fn build_order_center_demo() -> ProjectDocument {
         AttributeDef {
             visibility: Visibility::Private,
             name: "orderId".to_string(),
+            logical_name: None,
             data_type: "String".to_string(),
             multiplicity: None,
             default_value: None,
@@ -392,6 +403,7 @@ fn build_order_center_demo() -> ProjectDocument {
         AttributeDef {
             visibility: Visibility::Private,
             name: "status".to_string(),
+            logical_name: None,
             data_type: "OrderStatus".to_string(),
             multiplicity: None,
             default_value: Some("Pending".to_string()),
@@ -399,6 +411,7 @@ fn build_order_center_demo() -> ProjectDocument {
         AttributeDef {
             visibility: Visibility::Private,
             name: "totalAmount".to_string(),
+            logical_name: None,
             data_type: "Decimal".to_string(),
             multiplicity: None,
             default_value: Some("0.00".to_string()),
@@ -408,12 +421,14 @@ fn build_order_center_demo() -> ProjectDocument {
         OperationDef {
             visibility: Visibility::Public,
             name: "submit".to_string(),
+            logical_name: None,
             params: vec![],
             return_type: "void".to_string(),
         },
         OperationDef {
             visibility: Visibility::Public,
             name: "cancel".to_string(),
+            logical_name: None,
             params: vec![ParameterDef {
                 name: "reason".to_string(),
                 data_type: "String".to_string(),
@@ -431,6 +446,7 @@ fn build_order_center_demo() -> ProjectDocument {
         AttributeDef {
             visibility: Visibility::Private,
             name: "skuId".to_string(),
+            logical_name: None,
             data_type: "String".to_string(),
             multiplicity: None,
             default_value: None,
@@ -438,6 +454,7 @@ fn build_order_center_demo() -> ProjectDocument {
         AttributeDef {
             visibility: Visibility::Private,
             name: "quantity".to_string(),
+            logical_name: None,
             data_type: "Int".to_string(),
             multiplicity: None,
             default_value: None,
@@ -452,6 +469,7 @@ fn build_order_center_demo() -> ProjectDocument {
     el_cls_coupon.attributes = vec![AttributeDef {
         visibility: Visibility::Private,
         name: "couponCode".to_string(),
+        logical_name: None,
         data_type: "String".to_string(),
         multiplicity: None,
         default_value: None,
@@ -473,6 +491,7 @@ fn build_order_center_demo() -> ProjectDocument {
         OperationDef {
             visibility: Visibility::Public,
             name: "placeOrder".to_string(),
+            logical_name: None,
             params: vec![ParameterDef {
                 name: "buyerId".to_string(),
                 data_type: "String".to_string(),
@@ -482,6 +501,7 @@ fn build_order_center_demo() -> ProjectDocument {
         OperationDef {
             visibility: Visibility::Public,
             name: "closeExpiredOrders".to_string(),
+            logical_name: None,
             params: vec![],
             return_type: "Int".to_string(),
         },
@@ -1367,11 +1387,13 @@ fn build_smart_academic_demo() -> ProjectDocument {
         PackageNode {
             id: "pkg-sa-01".to_string(),
             name: "01_选课用例".to_string(),
+            logical_name: None,
             parent_id: None,
         },
         PackageNode {
             id: "pkg-sa-02".to_string(),
             name: "02_教务领域".to_string(),
+            logical_name: None,
             parent_id: None,
         },
     ];
@@ -1451,6 +1473,7 @@ fn build_smart_academic_demo() -> ProjectDocument {
     el_cls_stu.attributes = vec![AttributeDef {
         visibility: Visibility::Private,
         name: "studentNo".to_string(),
+        logical_name: None,
         data_type: "String".to_string(),
         multiplicity: None,
         default_value: None,
@@ -1465,6 +1488,7 @@ fn build_smart_academic_demo() -> ProjectDocument {
         AttributeDef {
             visibility: Visibility::Private,
             name: "courseCode".to_string(),
+            logical_name: None,
             data_type: "String".to_string(),
             multiplicity: None,
             default_value: None,
@@ -1472,6 +1496,7 @@ fn build_smart_academic_demo() -> ProjectDocument {
         AttributeDef {
             visibility: Visibility::Private,
             name: "capacity".to_string(),
+            logical_name: None,
             data_type: "Int".to_string(),
             multiplicity: None,
             default_value: None,
@@ -1480,6 +1505,7 @@ fn build_smart_academic_demo() -> ProjectDocument {
     el_cls_course.operations = vec![OperationDef {
         visibility: Visibility::Public,
         name: "reserveSeat".to_string(),
+        logical_name: None,
         params: vec![],
         return_type: "bool".to_string(),
     }];
@@ -1496,6 +1522,7 @@ fn build_smart_academic_demo() -> ProjectDocument {
     el_cls_enroll.operations = vec![OperationDef {
         visibility: Visibility::Public,
         name: "withdraw".to_string(),
+        logical_name: None,
         params: vec![],
         return_type: "void".to_string(),
     }];
@@ -1513,6 +1540,7 @@ fn build_smart_academic_demo() -> ProjectDocument {
     el_svc_enroll.operations = vec![OperationDef {
         visibility: Visibility::Public,
         name: "enroll".to_string(),
+        logical_name: None,
         params: vec![
             ParameterDef {
                 name: "studentId".to_string(),

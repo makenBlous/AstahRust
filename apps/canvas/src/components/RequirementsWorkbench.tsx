@@ -266,22 +266,25 @@ export function RequirementsWorkbench({
           <button
             className={`req-quiet-btn${glossaryOpen ? " active" : ""}`}
             onClick={() => onToggleGlossary(!glossaryOpen)}
+            title="打开候选领域对象与统一术语词典"
           >
-            候选领域对象词典 ({glossaryList.length})
+            领域词典 ({glossaryList.length})
           </button>
           <button
             className={`req-quiet-btn${importOpen ? " active" : ""}`}
             onClick={() => setImportOpen((v) => !v)}
+            title="粘贴需求文本或导入 .docx 需求文档"
           >
-            + 粘贴/导入需求
+            + 导入需求
           </button>
           <button
             className={`req-scaffold-btn${allSynced ? " synced" : ""}`}
             onClick={onOpenScaffoldWizard}
+            title="打开 L0 ➔ L1 ➔ L2 三阶渐进建模草图生成向导"
           >
             {allSynced
-              ? "✓ 模型已全部同步"
-              : `生成建模草图 (${pendingCount > 0 ? `${pendingCount} 项待落地` : `${confirmCount} 项待确认`}) ➔`}
+              ? "✓ 模型已同步"
+              : `生成草图 (${pendingCount > 0 ? `${pendingCount} 待落地` : `${confirmCount} 待确认`}) ➔`}
           </button>
         </div>
       </div>

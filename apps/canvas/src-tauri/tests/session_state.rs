@@ -379,7 +379,7 @@ fn anban_real_project_opens_exports_all_22_diagrams_and_checks_java_sync() {
     let sid = wb.active_session_id;
 
     assert!(wb.active.issues.is_empty(), "应零校验问题，实际: {:?}", wb.active.issues);
-    assert_eq!(wb.active.project.diagrams.len(), 22, "应包含 22 张业务图");
+    assert_eq!(wb.active.project.diagrams.len(), 31, "应包含 31 张业务分层图");
     assert_eq!(wb.active.project.requirements.len(), 145, "应包含 145 条细粒度确认态需求");
 
     let kinds: BTreeSet<DiagramKind> = wb
@@ -453,7 +453,7 @@ fn with_demos_and_examples_auto_mounts_anban_first() {
     );
     let first = &wb.sessions[0];
     assert!(!first.is_demo, "首项应为磁盘实战测试项目");
-    assert_eq!(first.diagram_count, 22, "安伴实战测试项目应包含 22 张图");
+    assert_eq!(first.diagram_count, 31, "安伴实战测试项目应包含 31 张图");
     assert_eq!(wb.active_session_id, first.session_id, "默认应优先激活首项实战测试项目");
     assert_eq!(wb.active.project.requirements.len(), 145);
 

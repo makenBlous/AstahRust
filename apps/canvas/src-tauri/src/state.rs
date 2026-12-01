@@ -35,6 +35,8 @@ use crate::demo::build_demo_projects;
 pub struct SessionSummary {
     pub session_id: String,
     pub title: String,
+    #[serde(default)]
+    pub logical_name: Option<String>,
     pub file_path: Option<String>,
     pub is_demo: bool,
     pub dirty: bool,
@@ -1081,6 +1083,7 @@ fn build_session_summaries(inner: &AppStateInner) -> Vec<SessionSummary> {
         .map(|s| SessionSummary {
             session_id: s.session_id.clone(),
             title: s.project.name.clone(),
+            logical_name: s.project.logical_name.clone(),
             file_path: s.file_path.as_ref().map(|p| display_path(p)),
             is_demo: s.is_demo,
             dirty: s.dirty,
