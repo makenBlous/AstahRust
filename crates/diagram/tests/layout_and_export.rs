@@ -1319,3 +1319,60 @@ fn orthogonal_routing_avoids_multi_obstacles_and_separates_corridor_tracks() {
     assert!(sq_svg.contains("2: notify()"));
     assert!(!sq_svg.contains("4a:"));
 }
+
+#[test]
+fn sequence_multi_fragment_preserves_ranges_and_wraps_long_labels_within_left_margin() {
+    let mut doc = ProjectDocument::new("p_frag_safe", "SeqFragSafe", "");
+    doc.elements
+        .insert("l1".into(), SemanticElement::minimal("l1", SemanticKind::Lifeline, "User"));
+    doc.elements
+        .insert("l2".into(), SemanticElement::minimal("l2", SemanticKind::Lifeline, "Service"));
+    let mut cf = SemanticElement::minimal("cf", SemanticKind::CombinedFragment, "alt");
+    cf.logical_name = Some("条件分支 (alt)".into());
+    doc.elements.insert("cf".into(), cf);
+
+    let mut diag =
+        DiagramDocument::empty("d_frag", DiagramKind::Sequence, "MultiFrag", DiagramLevel::L1);
+    let n1 = NodePresentation::for_element("n1", "l1", "lifeline", 0.0, 0.0);
+    let n2 = NodePresentation::for_element("n2", "l2", "lifeline", 0.0, 0.0);
+    // 片段仅覆盖第2~4条消息（第1条消息在片段外上方），且带有超长中文守卫与备选条件
+    let mut f1 = NodePresentation::for_element("f1", "cf", "combined_fragment", 28.0, 155.0);
+    f1.w = 420.0;
+    f1.h = 160.0;
+    f1.divider_ratio = Some(0.45);
+    f1.custom_guard = Some("口头拒绝['别说话'] -> 写入两小时静默锁并停播".into());
+    f1.custom_else = Some("沉默未确认或价格版本变更 -> 立即作废令牌并中止代办".into());
+
+    let mut m1 = make_edge("m1", RelationKind::SyncMessage, "n1", "n2", "preCheck()");
+    m1.y_offset = Some(120.0);
+    let mut m2 = make_edge("m2", RelationKind::SyncMessage, "n1", "n2", "muteLock()");
+    m2.y_offset = Some(185.0);
+    let mut m3 = make_edge("m3", RelationKind::SyncMessage, "n1", "n2", "startDialog()");
+    m3.y_offset = Some(245.0);
+    let mut m4 = make_edge("m4", RelationKind::ReturnMessage, "n2", "n1", "proposal()");
+    m4.y_offset = Some(295.0);
+
+    diag.nodes = vec![n1, n2, f1];
+    diag.edges = vec![m1, m2, m3, m4];
+    doc.diagrams.insert("d_frag".into(), diag);
+
+    auto_layout_diagram(&mut doc, "d_frag", false).unwrap();
+    let d = &doc.diagrams["d_frag"];
+    let ll0_cx = d.nodes[0].x + d.nodes[0].w / 2.0;
+    let frag = &d.nodes[2];
+    // 第1条消息在片段上方之外，片段不应强行覆盖第1条消息，且左侧至少保留 >=160px 安全留白
+    assert!(frag.y > d.edges[0].y_offset.unwrap());
+    assert!(frag.y < d.edges[1].y_offset.unwrap());
+    assert!(frag.y + frag.h > d.edges[3].y_offset.unwrap());
+    assert!(d.nodes[0].x - frag.x >= 160.0);
+    assert!(ll0_cx - frag.x >= 220.0);
+
+    let svg = export_svg(&doc, "d_frag").unwrap();
+    assert!(svg.contains(">alt<"));
+    assert!(!svg.contains("条件分支 (alt)"));
+    // 分割线长标签自动折行成多行 <text> 保持在最左生命线左侧安全区内
+    let frag_g_start = svg.find(r#"data-node-id="f1""#).unwrap();
+    let frag_g_end = svg[frag_g_start..].find("</g>").unwrap() + frag_g_start;
+    let frag_svg = &svg[frag_g_start..frag_g_end];
+    assert!(frag_svg.matches("<text ").count() >= 5);
+}

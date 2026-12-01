@@ -623,6 +623,7 @@ pub fn auto_layout_diagram(
     for node in &mut diag.nodes {
         let el = node.element_id.as_deref().and_then(|id| elements.get(id));
         let acts_as_container = is_container_node(el, node)
+            || is_combined_fragment(el, node)
             || (diag_kind != DiagramKind::Sequence
                 && diag_kind != DiagramKind::Timing
                 && parent_ids.contains(&node.id));
@@ -719,7 +720,7 @@ fn layout_sequence(
 
     let seq_start_x = if !fragment_indices.is_empty() {
         // 存在 CombinedFragment 时右移生命线起点，在最左生命线左侧保留充足的 alt/guard/else 阅读净空区
-        CANVAS_MARGIN_X + 64.0
+        CANVAS_MARGIN_X + 136.0
     } else {
         CANVAS_MARGIN_X
     };
@@ -745,6 +746,9 @@ fn layout_sequence(
         cursor_x += step_x;
     }
 
+    // 记录重排前每条消息的旧 y_offset，用于精确映射既有 CombinedFragment 覆盖区间
+    let old_edge_ys: Vec<Option<f64>> = diag.edges.iter().map(|e| e.y_offset).collect();
+
     // 按当前 y_offset 升序（无 y_offset 按数组顺序在后）递增分配消息 y_offset
     let mut msg_order: Vec<usize> = (0..diag.edges.len()).collect();
     msg_order.sort_by(|&a, &b| {
@@ -764,11 +768,7 @@ fn layout_sequence(
         .iter()
         .filter_map(|e| e.y_offset)
         .fold(SEQ_MSG_START_Y, f64::max);
-    let required_lifeline_h = (max_msg_y + 72.0).max(260.0);
-    for &idx in &lifeline_indices {
-        let n = &mut diag.nodes[idx];
-        n.h = n.h.max(required_lifeline_h);
-    }
+    let mut required_lifeline_h = (max_msg_y + 72.0).max(260.0);
 
     // 为消息边生成中心线连接控制点
     let node_centers: BTreeMap<String, (f64, f64)> = diag
@@ -798,7 +798,7 @@ fn layout_sequence(
         }
     }
 
-    // 自适应定位 CombinedFragment 组合片段包围所覆盖的生命线左右边界
+    // 自适应定位 CombinedFragment 组合片段包围所覆盖的生命线左右边界与归属消息区间
     if !lifeline_indices.is_empty() && !fragment_indices.is_empty() {
         let min_ll_x = lifeline_indices
             .iter()
@@ -810,9 +810,10 @@ fn layout_sequence(
             .fold(f64::NEG_INFINITY, f64::max);
 
         let frag_count = fragment_indices.len();
-        let msg_span_top = SEQ_MSG_START_Y - 28.0;
+        let msg_span_top = (SEQ_MSG_START_Y - 24.0).max(SEQ_TOP_Y + 48.0);
         let msg_span_bottom = (max_msg_y + 34.0).max(msg_span_top + 110.0);
         let slice_h = ((msg_span_bottom - msg_span_top) / frag_count as f64).max(110.0);
+        let mut prev_frag_bottom = SEQ_TOP_Y + 48.0;
 
         for (f_rank, &frag_idx) in fragment_indices.iter().enumerate() {
             let frag_id = diag.nodes[frag_idx].id.clone();
@@ -820,8 +821,66 @@ fn layout_sequence(
             let prev_y = diag.nodes[frag_idx].y;
             let prev_w = diag.nodes[frag_idx].w;
             let prev_h = diag.nodes[frag_idx].h;
+            let prev_ratio = diag.nodes[frag_idx].divider_ratio.unwrap_or(0.52).clamp(0.15, 0.85);
+            let has_else = diag.nodes[frag_idx]
+                .custom_else
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
             let is_pinned = preserve_pinned && diag.nodes[frag_idx].pinned;
-            let frag_y = msg_span_top + f_rank as f64 * (slice_h + 14.0);
+            let default_frag_y = msg_span_top + f_rank as f64 * (slice_h + 14.0);
+
+            // 若已有有效的历史垂直区间，尽量按原先框住的消息起止索引保持语义范围
+            let mut matched_msg_indices: Vec<usize> = Vec::new();
+            if prev_h > 0.0 && prev_y > 0.0 {
+                for (ei, old_y_opt) in old_edge_ys.iter().enumerate() {
+                    if let Some(oy) = old_y_opt {
+                        if *oy >= prev_y - 6.0 && *oy <= prev_y + prev_h + 6.0 {
+                            matched_msg_indices.push(ei);
+                        }
+                    }
+                }
+            }
+
+            let (frag_y, frag_h, next_ratio) = if !matched_msg_indices.is_empty() {
+                let min_new_y = matched_msg_indices
+                    .iter()
+                    .filter_map(|&ei| diag.edges[ei].y_offset)
+                    .fold(f64::INFINITY, f64::min);
+                let max_new_y = matched_msg_indices
+                    .iter()
+                    .filter_map(|&ei| diag.edges[ei].y_offset)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let y0 = (min_new_y - 36.0)
+                    .max(SEQ_TOP_Y + 48.0)
+                    .max(if f_rank > 0 { prev_frag_bottom + 14.0 } else { 0.0 });
+                let y1 = (max_new_y + 28.0).max(y0 + 110.0);
+                let h = y1 - y0;
+
+                let ratio = if has_else {
+                    let old_div_y = prev_y + prev_h * prev_ratio;
+                    let top_max = matched_msg_indices
+                        .iter()
+                        .filter(|&&ei| old_edge_ys[ei].unwrap_or(0.0) <= old_div_y)
+                        .filter_map(|&ei| diag.edges[ei].y_offset)
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    let bot_min = matched_msg_indices
+                        .iter()
+                        .filter(|&&ei| old_edge_ys[ei].unwrap_or(0.0) > old_div_y)
+                        .filter_map(|&ei| diag.edges[ei].y_offset)
+                        .fold(f64::INFINITY, f64::min);
+                    if top_max.is_finite() && bot_min.is_finite() && bot_min > top_max {
+                        let div_y = (top_max + bot_min) * 0.5 - 10.0;
+                        Some(((div_y - y0) / h).clamp(0.18, 0.82))
+                    } else {
+                        diag.nodes[frag_idx].divider_ratio
+                    }
+                } else {
+                    None
+                };
+                (y0, h, ratio)
+            } else {
+                (default_frag_y, slice_h, diag.nodes[frag_idx].divider_ratio)
+            };
 
             // 1) 若已有节点将此片段设为父节点，优先包裹其子生命线
             let mut covered_ids: BTreeSet<String> = lifeline_indices
@@ -835,16 +894,8 @@ fn layout_sequence(
             // 2) 未显式指定子生命线时：结合原水平重叠与落在片段垂直区间附近的消息相关生命线，
             //    避免 alt/opt 框悬空窄过单条生命线
             if covered_ids.is_empty() {
-                let y_lo = if prev_h > 0.0 && prev_y > 0.0 {
-                    prev_y.min(frag_y) - 24.0
-                } else {
-                    frag_y - 24.0
-                };
-                let y_hi = if prev_h > 0.0 && prev_y > 0.0 {
-                    (prev_y + prev_h).max(frag_y + slice_h) + 24.0
-                } else {
-                    frag_y + slice_h + 24.0
-                };
+                let y_lo = frag_y - 12.0;
+                let y_hi = frag_y + frag_h + 12.0;
 
                 for edge in &diag.edges {
                     let ey = edge.y_offset.unwrap_or(SEQ_MSG_START_Y);
@@ -904,26 +955,34 @@ fn layout_sequence(
                 .collect();
 
             let (left_x, right_x) = if covered_xs.len() < 2 && lifeline_indices.len() >= 2 {
-                (min_ll_x - 96.0, max_ll_right + 32.0)
+                (min_ll_x - 168.0, max_ll_right + 32.0)
             } else if covered_xs.is_empty() {
-                (min_ll_x - 96.0, max_ll_right + 32.0)
+                (min_ll_x - 168.0, max_ll_right + 32.0)
             } else {
                 let l = covered_xs.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
                 let r = covered_xs
                     .iter()
                     .map(|p| p.1)
                     .fold(f64::NEG_INFINITY, f64::max);
-                (l - 96.0, r + 32.0)
+                (l - 168.0, r + 32.0)
             };
 
             let frag = &mut diag.nodes[frag_idx];
             if !is_pinned {
                 frag.x = left_x.max(16.0);
                 frag.y = frag_y;
+                frag.w = (right_x - frag.x).max(200.0);
+                frag.h = frag_h;
+                frag.divider_ratio = next_ratio;
             }
-            frag.w = (right_x - frag.x).max(200.0);
-            frag.h = slice_h;
+            prev_frag_bottom = frag.y + frag.h;
+            required_lifeline_h = required_lifeline_h.max(prev_frag_bottom - SEQ_TOP_Y + 36.0);
         }
+    }
+
+    for &idx in &lifeline_indices {
+        let n = &mut diag.nodes[idx];
+        n.h = n.h.max(required_lifeline_h);
     }
 
     // 放置其余辅助注记节点至生命线右侧避免遮挡

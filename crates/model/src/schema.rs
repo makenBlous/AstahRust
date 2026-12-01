@@ -825,6 +825,9 @@ pub struct NodePresentation {
     pub custom_guard: Option<String>,
     #[serde(default)]
     pub custom_else: Option<String>,
+    /// `CombinedFragment` (`alt`) 分割线相对高度比例（`0.15..=0.85`），未设置时默认 `0.52`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub divider_ratio: Option<f64>,
     pub node_type: String,
     pub x: f64,
     pub y: f64,
@@ -855,6 +858,7 @@ impl NodePresentation {
             custom_title: None,
             custom_guard: None,
             custom_else: None,
+            divider_ratio: None,
             node_type: node_type.into(),
             x,
             y,

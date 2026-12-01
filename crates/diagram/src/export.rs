@@ -127,11 +127,22 @@ pub fn export_svg(doc: &ProjectDocument, diagram_id: &str) -> Result<String, Str
         (BTreeMap::new(), BTreeMap::new())
     };
 
-    // Z-order 3.8: 时序图组合片段（CombinedFragment）置于激活条之上（主矩形透明 fill="none"，标签带白底衬防遮挡）
+    // Z-order 3.8: 时序图组合片段（CombinedFragment）置于激活条之上（主矩形透明 fill="none"，标签收容于最左生命线左侧空白安全区并带白底衬防遮挡）
+    let min_lifeline_cx = if diag.kind == DiagramKind::Sequence {
+        diag.nodes
+            .iter()
+            .filter_map(|n| {
+                let el = n.element_id.as_deref().and_then(|id| doc.elements.get(id));
+                is_sequence_lifeline(el, n).then_some(n.x + n.w / 2.0)
+            })
+            .reduce(f64::min)
+    } else {
+        None
+    };
     for node in &diag.nodes {
         let el = node.element_id.as_deref().and_then(|id| doc.elements.get(id));
         if matches!(resolve_node_kind(el, node), Some(SemanticKind::CombinedFragment)) {
-            render_combined_fragment_svg(&mut svg, node, el);
+            render_combined_fragment_svg(&mut svg, node, el, min_lifeline_cx);
         }
     }
 
@@ -289,12 +300,56 @@ fn render_container_svg(svg: &mut String, node: &NodePresentation, el: Option<&S
     svg.push_str("  </g>\n");
 }
 
+fn normalize_bracketed_condition(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
+        trimmed.to_string()
+    } else {
+        format!("[{trimmed}]")
+    }
+}
+
+fn wrap_fragment_lines(text: &str, max_width: f64, ascii_char_px: f64) -> Vec<String> {
+    if estimate_text_width(text, ascii_char_px) <= max_width {
+        return vec![text.to_string()];
+    }
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut current_w = 0.0;
+    for ch in text.chars() {
+        let ch_w = if ch.is_ascii() {
+            ascii_char_px
+        } else {
+            ascii_char_px * 1.8
+        };
+        if !current.is_empty() && current_w + ch_w > max_width {
+            lines.push(current);
+            current = String::new();
+            current_w = 0.0;
+        }
+        current.push(ch);
+        current_w += ch_w;
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
 fn render_combined_fragment_svg(
     svg: &mut String,
     node: &NodePresentation,
     el: Option<&SemanticElement>,
+    min_lifeline_cx: Option<f64>,
 ) {
-    let operator = escape_xml(node_display_title(el, node));
+    let raw_operator = node
+        .custom_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| el.map(|e| e.name.trim()).filter(|s| !s.is_empty()))
+        .unwrap_or("alt");
+    let operator = escape_xml(raw_operator);
     let guard = node.custom_guard.as_deref().unwrap_or("");
     let _ = writeln!(svg, r#"  <g data-node-id="{}">"#, escape_xml(&node.id));
     let _ = writeln!(
@@ -302,7 +357,7 @@ fn render_combined_fragment_svg(
         r##"    <rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" fill="none" stroke="#475569" stroke-width="1.3"/>"##,
         node.x, node.y, node.w, node.h
     );
-    let tag_w = (operator.len() as f64 * 8.5 + 24.0).clamp(48.0, 120.0);
+    let tag_w = (estimate_text_width(raw_operator, 7.6) + 20.0).clamp(40.0, 96.0);
     let _ = writeln!(
         svg,
         r##"    <polygon points="{:.1},{:.1} {:.1},{:.1} {:.1},{:.1} {:.1},{:.1} {:.1},{:.1}" fill="#E2E8F0" stroke="#475569" stroke-width="1.2"/>"##,
@@ -324,29 +379,54 @@ fn render_combined_fragment_svg(
         node.y + 16.0
     );
     if !guard.trim().is_empty() {
-        let guard_text = format!("[{}]", guard);
-        let guard_bg_w = (estimate_text_width(&guard_text, 6.4) + 10.0).max(28.0);
-        let guard_x = node.x + tag_w + 10.0;
+        let guard_text = normalize_bracketed_condition(guard);
+        let guard_x = node.x + tag_w + 8.0;
+        let guard_max_w = match min_lifeline_cx {
+            Some(cx) if cx > guard_x + 48.0 => (cx - 10.0 - guard_x).max(96.0),
+            _ => (node.w - tag_w - 20.0).max(120.0),
+        };
+        let lines = wrap_fragment_lines(&guard_text, guard_max_w, 6.4);
+        let max_line_w = lines
+            .iter()
+            .map(|l| estimate_text_width(l, 6.4))
+            .fold(20.0, f64::max);
+        let guard_bg_w = (max_line_w + 10.0).min(guard_max_w + 8.0).max(28.0);
+        let guard_bg_h = lines.len() as f64 * 14.0 + 3.0;
         let _ = writeln!(
             svg,
-            r##"    <rect x="{:.1}" y="{:.1}" width="{:.1}" height="16.0" rx="3" fill="#FFFFFF" fill-opacity="0.94"/>"##,
+            r##"    <rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="3" fill="#FFFFFF" fill-opacity="0.94"/>"##,
             guard_x - 4.0,
-            node.y + 4.0,
-            guard_bg_w
+            node.y + 3.0,
+            guard_bg_w,
+            guard_bg_h
         );
-        let _ = writeln!(
-            svg,
-            r##"    <text x="{:.1}" y="{:.1}" font-size="11" fill="#334155">{}</text>"##,
-            guard_x,
-            node.y + 16.0,
-            escape_xml(&guard_text)
-        );
+        for (li, line) in lines.iter().enumerate() {
+            let _ = writeln!(
+                svg,
+                r##"    <text x="{:.1}" y="{:.1}" font-size="11" fill="#334155">{}</text>"##,
+                guard_x,
+                node.y + 15.0 + li as f64 * 14.0,
+                escape_xml(line)
+            );
+        }
     }
     if let Some(else_cond) = &node.custom_else {
         if !else_cond.trim().is_empty() {
-            let mid_y = node.y + node.h * 0.52;
-            let else_text = format!("[{}]", else_cond);
-            let else_bg_w = (estimate_text_width(&else_text, 6.4) + 10.0).max(28.0);
+            let ratio = node.divider_ratio.unwrap_or(0.52).clamp(0.15, 0.85);
+            let mid_y = node.y + node.h * ratio;
+            let else_text = normalize_bracketed_condition(else_cond);
+            let else_x = node.x + 10.0;
+            let else_max_w = match min_lifeline_cx {
+                Some(cx) if cx > else_x + 48.0 => (cx - 10.0 - else_x).max(110.0),
+                _ => (node.w - 20.0).max(140.0),
+            };
+            let lines = wrap_fragment_lines(&else_text, else_max_w, 6.4);
+            let max_line_w = lines
+                .iter()
+                .map(|l| estimate_text_width(l, 6.4))
+                .fold(20.0, f64::max);
+            let else_bg_w = (max_line_w + 10.0).min(else_max_w + 8.0).max(28.0);
+            let else_bg_h = lines.len() as f64 * 14.0 + 3.0;
             let _ = writeln!(
                 svg,
                 r##"    <line x1="{:.1}" y1="{mid_y:.1}" x2="{:.1}" y2="{mid_y:.1}" stroke="#64748B" stroke-width="1.2" stroke-dasharray="5,4"/>"##,
@@ -355,18 +435,21 @@ fn render_combined_fragment_svg(
             );
             let _ = writeln!(
                 svg,
-                r##"    <rect x="{:.1}" y="{:.1}" width="{:.1}" height="16.0" rx="3" fill="#FFFFFF" fill-opacity="0.94"/>"##,
-                node.x + 6.0,
+                r##"    <rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="3" fill="#FFFFFF" fill-opacity="0.94"/>"##,
+                else_x - 4.0,
                 mid_y + 3.0,
-                else_bg_w
+                else_bg_w,
+                else_bg_h
             );
-            let _ = writeln!(
-                svg,
-                r##"    <text x="{:.1}" y="{:.1}" font-size="11" fill="#334155">{}</text>"##,
-                node.x + 10.0,
-                mid_y + 15.0,
-                escape_xml(&else_text)
-            );
+            for (li, line) in lines.iter().enumerate() {
+                let _ = writeln!(
+                    svg,
+                    r##"    <text x="{:.1}" y="{:.1}" font-size="11" fill="#334155">{}</text>"##,
+                    else_x,
+                    mid_y + 15.0 + li as f64 * 14.0,
+                    escape_xml(line)
+                );
+            }
         }
     }
     svg.push_str("  </g>\n");
