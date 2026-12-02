@@ -3256,7 +3256,10 @@ fn build_domain_model(
             .get(tbl_name)
             .cloned()
             .unwrap_or_else(|| "core".to_string());
-        let pkg_id = domain_pkg_ids.get(&dom).cloned();
+        let pkg_id = domain_pkg_ids
+            .get(&dom)
+            .cloned()
+            .or_else(|| Some(root_pkg_id.clone()));
         let mut el = SemanticElement::minimal(&id, SemanticKind::Table, tbl_name);
         el.origin = Some(ModelLayer::Reversed);
         el.logical_name = tbl.logical_name.clone();
@@ -3356,7 +3359,10 @@ fn build_domain_model(
         let pkg_id = if is_folded {
             Some(infra_pkg_id.clone())
         } else {
-            domain_pkg_ids.get(dom).cloned()
+            domain_pkg_ids
+                .get(dom)
+                .cloned()
+                .or_else(|| Some(root_pkg_id.clone()))
         };
 
         let sem_kind = match ty.role {
@@ -3857,7 +3863,7 @@ fn generate_l0_component_diagram(
     );
     diag.logical_name = Some("L0 系统业务子域组件全景图".to_string());
     diag.owner_package_id = Some(model.root_pkg_id.clone());
-    diag.agent_added = true;
+    diag.agent_added = false;
 
     let macros = cluster_macro_domains(&model.business_domains, &model.raw_domain_calls, max_nodes);
     let mut sub_to_macro: HashMap<String, usize> = HashMap::new();
@@ -3986,7 +3992,7 @@ fn generate_l0_dataflow_diagram(
     diag.logical_name = Some("L0 全域业务子域与数据流向图".to_string());
     diag.owner_package_id = Some(model.root_pkg_id.clone());
     diag.parent_diagram_id = Some(parent_l0_id.to_string());
-    diag.agent_added = true;
+    diag.agent_added = false;
 
     // 外部客户端与网关
     let ext_id = doc.allocate_id("el");
@@ -4193,7 +4199,7 @@ fn generate_l1_domain_class_diagrams(
         diag.logical_name = Some(logical);
         diag.owner_package_id = pkg_id.clone();
         diag.parent_diagram_id = Some(l0_parent_id.to_string());
-        diag.agent_added = true;
+        diag.agent_added = false;
 
         let mut el_to_node: HashMap<String, String> = HashMap::new();
         for eid in &slice {
@@ -4319,7 +4325,7 @@ fn generate_l1_domain_er_diagrams(
         diag.er_display_mode = ErDisplayMode::Physical;
         diag.owner_package_id = pkg_id.clone();
         diag.parent_diagram_id = Some(l0_parent_id.to_string());
-        diag.agent_added = true;
+        diag.agent_added = false;
 
         let mut el_to_node: HashMap<String, String> = HashMap::new();
         for tid in &slice {
@@ -4667,7 +4673,7 @@ fn generate_l2_sequence_diagrams(
                 .cloned()
                 .unwrap_or_else(|| l0_fallback_id.to_string()),
         );
-        diag.agent_added = true;
+        diag.agent_added = false;
 
         let mut lifeline_nodes: HashMap<String, String> = HashMap::new();
         let caller_node_id = doc.allocate_id("node");
@@ -4843,11 +4849,16 @@ fn generate_l2_statemachine_diagrams(
                 .cloned()
                 .unwrap_or_else(|| l0_fallback_id.to_string()),
         );
-        diag.agent_added = true;
+        diag.agent_added = false;
 
         let init_el = doc.allocate_id("el");
         let mut init_st = SemanticElement::minimal(&init_el, SemanticKind::InitialState, "Start");
         init_st.origin = Some(ModelLayer::Reversed);
+        init_st.package_id = model
+            .domain_pkg_ids
+            .get(&dom)
+            .cloned()
+            .or_else(|| Some(model.root_pkg_id.clone()));
         doc.elements.insert(init_el.clone(), init_st);
         let init_node = doc.allocate_id("node");
         diag.nodes.push(NodePresentation::for_element(
@@ -4861,6 +4872,11 @@ fn generate_l2_statemachine_diagrams(
         let final_el = doc.allocate_id("el");
         let mut final_st = SemanticElement::minimal(&final_el, SemanticKind::FinalState, "End");
         final_st.origin = Some(ModelLayer::Reversed);
+        final_st.package_id = model
+            .domain_pkg_ids
+            .get(&dom)
+            .cloned()
+            .or_else(|| Some(model.root_pkg_id.clone()));
         doc.elements.insert(final_el.clone(), final_st);
         let final_node = doc.allocate_id("node");
         diag.nodes.push(NodePresentation::for_element(
@@ -4879,7 +4895,11 @@ fn generate_l2_statemachine_diagrams(
             let mut st = SemanticElement::minimal(&sid, SemanticKind::State, lit);
             st.origin = Some(ModelLayer::Reversed);
             st.logical_name = Some(synthesize_logical_name(lit, None));
-            st.package_id = model.domain_pkg_ids.get(&dom).cloned();
+            st.package_id = model
+                .domain_pkg_ids
+                .get(&dom)
+                .cloned()
+                .or_else(|| Some(model.root_pkg_id.clone()));
             st.state_behaviors = Some(StateBehaviors::default());
             doc.elements.insert(sid.clone(), st);
 

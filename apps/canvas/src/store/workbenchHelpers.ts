@@ -2713,6 +2713,27 @@ const NON_DESIGN_ANNOTATION_KINDS = new Set<SemanticKind>([
   "text",
 ]);
 
+const TREE_HIDDEN_PSEUDO_KINDS = new Set<SemanticKind>([
+  "initial_state",
+  "final_state",
+  "initial_node",
+  "final_node",
+  "fork_join",
+  "decision",
+  "choice_state",
+  "combined_fragment",
+  "system_boundary",
+  "swimlane",
+  "note",
+  "text",
+]);
+
+/** 判断语义元素是否应在模型树「模型元素」与「未归类模型元素」中隐藏（纯画布伪节点与差距汇总卡） */
+export function isTreeHiddenPseudoElement(el: SemanticElement): boolean {
+  if (el.tags?.gap_summary_node === "true") return true;
+  return TREE_HIDDEN_PSEUDO_KINDS.has(el.kind);
+}
+
 const TRACE_FLOW_ELEMENT_KINDS = new Set<SemanticKind>([
   "actor",
   "use_case",
@@ -3730,6 +3751,13 @@ export function buildNodeGapVisualMap(
 
   for (const el of Object.values(doc.elements ?? {})) {
     const gapRole = el.tags?.gap_role;
+    if (
+      el.kind === "text" ||
+      gapRole === "legend" ||
+      gapRole === "column_header"
+    ) {
+      continue;
+    }
     if (gapRole === "unimplemented_hub") {
       result[el.id] = {
         status: "unimplemented_hub",
@@ -3747,6 +3775,56 @@ export function buildNodeGapVisualMap(
         extraItems: [],
         subdomain,
         counterpartDiagramId: findSubdomainDiagramId(doc, el, subdomain) ?? undefined,
+      };
+      continue;
+    }
+    if (gapRole === "aligned_code_pkg") {
+      const subdomain = el.tags?.subdomain?.trim() || undefined;
+      result[el.id] = {
+        status: "aligned",
+        missingItems: [],
+        extraItems: [],
+        subdomain,
+        counterpartDiagramId: findSubdomainDiagramId(doc, el, subdomain) ?? undefined,
+      };
+      continue;
+    }
+    if (gapRole === "aligned") {
+      const subdomain = el.tags?.subdomain?.trim() || undefined;
+      const validRevId = (el.realized_by_ids ?? []).find((rid) => {
+        const rev = doc.elements?.[rid];
+        return Boolean(rev && isReversedElement(doc, rev));
+      });
+      result[el.id] = {
+        status: "aligned",
+        missingItems: [],
+        extraItems: [],
+        subdomain,
+        counterpartElementId: validRevId,
+        counterpartDiagramId: validRevId
+          ? elemDiagIndex[validRevId]?.[0]
+          : (findSubdomainDiagramId(doc, el, subdomain) ?? undefined),
+      };
+      continue;
+    }
+    if (gapRole === "drift_or_partial") {
+      const subdomain = el.tags?.subdomain?.trim() || undefined;
+      const validRevId = (el.realized_by_ids ?? []).find((rid) => {
+        const rev = doc.elements?.[rid];
+        return Boolean(rev && isReversedElement(doc, rev));
+      });
+      const designDrift = designDriftMap.get(el.id);
+      const counterpartId = designDrift?.reversed_element_ids[0] ?? validRevId;
+      result[el.id] = {
+        status: "drift",
+        missingItems: designDrift ? [...designDrift.missing_in_code] : [],
+        extraItems: designDrift ? [...designDrift.extra_in_code] : [],
+        subdomain,
+        counterpartElementId: counterpartId,
+        counterpartDiagramId:
+          pickDiagramForElement(designDrift?.reversed_diagram_ids, counterpartId) ??
+          findSubdomainDiagramId(doc, el, subdomain) ??
+          undefined,
       };
       continue;
     }

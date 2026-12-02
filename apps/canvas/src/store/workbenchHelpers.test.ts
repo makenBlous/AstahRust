@@ -29,6 +29,7 @@ import {
   getToolboxGroups,
   getValidRelationsForConnection,
   isGapViewDiagram,
+  isTreeHiddenPseudoElement,
   normalizeInspectorTab,
   resolveDisplayName,
   resolveNodeGapVisualInfo,
@@ -2317,5 +2318,188 @@ describe("workbenchHelpers", () => {
       resolveNodeGapVisualInfo(doc, gap, doc.elements["el-plain-note"]).status,
       "none"
     );
+  });
+
+  it("isTreeHiddenPseudoElement 隐藏纯画布控制/辅助伪节点与差距汇总卡，保留真实建模元素", () => {
+    const makeStubEl = (
+      kind: SemanticElement["kind"],
+      tags: Record<string, string> = {}
+    ): SemanticElement => ({
+      id: `el-${kind}`,
+      kind,
+      name: kind,
+      stereotypes: [],
+      description: "",
+      attributes: [],
+      operations: [],
+      columns: [],
+      enum_literals: [],
+      requirement_ids: [],
+      tags,
+      agent_added: false,
+    });
+
+    const hiddenKinds: SemanticElement["kind"][] = [
+      "initial_state",
+      "final_state",
+      "initial_node",
+      "final_node",
+      "fork_join",
+      "decision",
+      "choice_state",
+      "combined_fragment",
+      "system_boundary",
+      "swimlane",
+      "note",
+      "text",
+    ];
+    for (const k of hiddenKinds) {
+      assert.equal(isTreeHiddenPseudoElement(makeStubEl(k)), true, `kind=${k}`);
+    }
+
+    assert.equal(
+      isTreeHiddenPseudoElement(makeStubEl("component", { gap_summary_node: "true" })),
+      true
+    );
+    assert.equal(isTreeHiddenPseudoElement(makeStubEl("class")), false);
+    assert.equal(isTreeHiddenPseudoElement(makeStubEl("service")), false);
+    assert.equal(isTreeHiddenPseudoElement(makeStubEl("use_case")), false);
+    assert.equal(isTreeHiddenPseudoElement(makeStubEl("table")), false);
+  });
+
+  it("buildNodeGapVisualMap 支持 aligned_code_pkg / drift_or_partial / aligned 且隔离图例与列头", () => {
+    const doc: ProjectDocument = {
+      id: "proj-gap-roles",
+      name: "GapRoles",
+      packages: [
+        { id: "pkg-gap", name: "80_gap_views", parent_id: null, layer: "design" },
+        { id: "pkg-rev", name: "90_code_reality", parent_id: null, layer: "reversed" },
+        { id: "pkg-rev-auth", name: "auth", parent_id: "pkg-rev", layer: "reversed" },
+      ],
+      requirements: {},
+      elements: {
+        "el-legend": {
+          id: "el-legend",
+          kind: "component",
+          name: "图例卡",
+          package_id: "pkg-gap",
+          stereotypes: [],
+          description: "",
+          attributes: [],
+          operations: [],
+          columns: [],
+          enum_literals: [],
+          requirement_ids: [],
+          tags: { gap_summary_node: "true", gap_role: "legend" },
+          agent_added: false,
+        },
+        "el-col-header": {
+          id: "el-col-header",
+          kind: "component",
+          name: "列头",
+          package_id: "pkg-gap",
+          stereotypes: [],
+          description: "",
+          attributes: [],
+          operations: [],
+          columns: [],
+          enum_literals: [],
+          requirement_ids: [],
+          tags: { gap_summary_node: "true", gap_role: "column_header" },
+          agent_added: false,
+        },
+        "el-plain-text": {
+          id: "el-plain-text",
+          kind: "text",
+          name: "文字标题",
+          package_id: "pkg-gap",
+          stereotypes: [],
+          description: "",
+          attributes: [],
+          operations: [],
+          columns: [],
+          enum_literals: [],
+          requirement_ids: [],
+          tags: {},
+          agent_added: false,
+        },
+        "el-aligned-pkg": {
+          id: "el-aligned-pkg",
+          kind: "component",
+          name: "auth 代码包",
+          package_id: "pkg-gap",
+          stereotypes: [],
+          description: "",
+          attributes: [],
+          operations: [],
+          columns: [],
+          enum_literals: [],
+          requirement_ids: [],
+          tags: {
+            gap_summary_node: "true",
+            gap_role: "aligned_code_pkg",
+            subdomain: "auth",
+          },
+          agent_added: false,
+        },
+        "el-partial-card": {
+          id: "el-partial-card",
+          kind: "component",
+          name: "订单模块",
+          package_id: "pkg-gap",
+          stereotypes: [],
+          description: "",
+          attributes: [],
+          operations: [],
+          columns: [],
+          enum_literals: [],
+          requirement_ids: [],
+          tags: {
+            gap_summary_node: "true",
+            gap_role: "drift_or_partial",
+            subdomain: "auth",
+          },
+          agent_added: false,
+        },
+        "el-aligned-card": {
+          id: "el-aligned-card",
+          kind: "component",
+          name: "用户服务",
+          package_id: "pkg-gap",
+          stereotypes: [],
+          description: "",
+          attributes: [],
+          operations: [],
+          columns: [],
+          enum_literals: [],
+          requirement_ids: [],
+          tags: {
+            gap_summary_node: "true",
+            gap_role: "aligned",
+          },
+          agent_added: false,
+        },
+      },
+      relations: {},
+      diagrams: {
+        "diag-rev-auth": {
+          ...makeDiagram("diag-rev-auth", "class", "auth 现状图", "L1"),
+          owner_package_id: "pkg-rev-auth",
+        },
+      },
+      open_diagram_ids: [],
+      journal: [],
+    };
+
+    const gap = computeBrowserArchitectureGap(doc);
+    const map = buildNodeGapVisualMap(doc, gap);
+
+    assert.equal(map["el-legend"], undefined);
+    assert.equal(map["el-col-header"], undefined);
+    assert.equal(map["el-plain-text"], undefined);
+    assert.equal(map["el-aligned-pkg"]?.status, "aligned");
+    assert.equal(map["el-aligned-pkg"]?.counterpartDiagramId, "diag-rev-auth");
+    assert.equal(map["el-partial-card"]?.status, "drift");
+    assert.equal(map["el-aligned-card"]?.status, "aligned");
   });
 });

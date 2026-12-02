@@ -2202,6 +2202,22 @@ function CanvasInner({
         onClick: () => void;
       }> = [];
 
+      if (el.tags?.gap_role === "aligned_code_pkg") {
+        const sub = info.subdomain ?? el.tags?.subdomain ?? "";
+        const subDiagId =
+          info.counterpartDiagramId ?? findSubdomainDiagramId(project, el, sub);
+        if (subDiagId) {
+          actions.push({
+            key: "open_subdomain",
+            label: "↳ 看子域图",
+            primary: true,
+            title: "打开子域详图",
+            onClick: () => onActivateDiagram(subDiagId),
+          });
+        }
+        return actions;
+      }
+
       if (info.status === "unimplemented") {
         if (onCopyContract) {
           actions.push({

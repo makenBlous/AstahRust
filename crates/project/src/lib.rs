@@ -28,7 +28,7 @@ pub use docx::{
     extract_docx, extract_docx_with_prefix, slice_plain_text_clauses, DocxDocument, DocxSection,
 };
 pub use gap_analysis::{compute_architecture_gap, is_reversed_element, is_reversed_package};
-pub use gap_visual::rebuild_gap_visual_diagrams;
+pub use gap_visual::{assign_orphan_elements_to_diagram_packages, rebuild_gap_visual_diagrams};
 pub use java_code::{
     export_java_modules, inspect_java_drift, sync_java_to_model, CodeDriftReport, DriftItem,
     ExportedJavaFile, JavaCodeOptions, JavaExportReport, JavaSyncResult,

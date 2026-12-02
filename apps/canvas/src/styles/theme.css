@@ -409,14 +409,41 @@ button, input, select, textarea {
 }
 .left-sidebar .nav-section.collapsed { flex: 0 0 auto !important; }
 
+.sidebar-sash-h {
+  height: 5px;
+  cursor: ns-resize;
+  flex: 0 0 auto;
+  position: relative;
+  background: transparent;
+  z-index: 5;
+}
+.sidebar-sash-h::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 2px;
+  height: 1px;
+  background: var(--border-subtle);
+  transition: height 0.1s ease, top 0.1s ease, background 0.1s ease;
+}
+.sidebar-sash-h:hover::after,
+.sidebar-sash-h.dragging::after {
+  top: 1px;
+  height: 2px;
+  background: var(--accent);
+}
 .toolbox-section {
   display: flex;
   flex-direction: column;
   flex: 0 1 auto;
   min-height: 0;
-  max-height: min(46%, 328px);
+  max-height: calc(100% - 140px);
   border-top: 1px solid var(--border-subtle);
   background: var(--bg-panel);
+}
+.sidebar-sash-h + .toolbox-section {
+  border-top: none;
 }
 .toolbox-section.collapsed {
   flex: 0 0 auto !important;
@@ -1455,6 +1482,19 @@ button, input, select, textarea {
 .tree-group-label {
   font-size: 10px; font-weight: 600; color: var(--text-muted);
   padding: 4px 4px 3px; display: flex; align-items: center; justify-content: space-between;
+}
+.hier-batch-btn {
+  border: none;
+  background: transparent;
+  padding: 0 2px;
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.hier-batch-btn:hover {
+  color: var(--accent-text);
+  text-decoration: underline;
 }
 .pkg-node { margin-bottom: 2px; }
 .pkg-row {

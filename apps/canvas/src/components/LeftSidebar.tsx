@@ -10,6 +10,7 @@
 import {
   useEffect,
   useMemo,
+  useRef,
   useState,
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
@@ -28,8 +29,11 @@ import {
   getDiagramKindMeta,
   getToolboxGroups,
   hasReversedLayer,
+  isGapViewDiagram,
+  isGapViewPackage,
   isReversedDiagram,
   isReversedPackage,
+  isTreeHiddenPseudoElement,
   resolveDisplayName,
   type ToolboxItem,
 } from "../store/workbenchHelpers";
@@ -210,6 +214,9 @@ const QUICK_ELEMENT_TEMPLATES: Array<{
   { kind: "data_store", label: "数据存储", defaultName: "数据存储", icon: "store" },
 ];
 
+const TOOLBOX_HEIGHT_STORAGE_KEY = "astahrust.toolboxHeight";
+const DEFAULT_TOOLBOX_HEIGHT = 250;
+
 export function LeftSidebar({
   hidden,
   project,
@@ -230,9 +237,23 @@ export function LeftSidebar({
   onCommitBatch,
   onRequestCreateDiagram,
 }: LeftSidebarProps) {
+  const sidebarRef = useRef<HTMLElement | null>(null);
   const [navTab, setNavTab] = useState<NavTabKey>("tree");
   const [navCollapsed, setNavCollapsed] = useState(false);
   const [toolboxCollapsed, setToolboxCollapsed] = useState(false);
+  const [toolboxHeight, setToolboxHeight] = useState<number>(() => {
+    try {
+      const raw = window.localStorage.getItem(TOOLBOX_HEIGHT_STORAGE_KEY);
+      const parsed = raw ? Number(raw) : NaN;
+      if (Number.isFinite(parsed)) {
+        return Math.max(110, Math.min(560, Math.round(parsed)));
+      }
+    } catch {
+      // 忽略 localStorage 不可用场景
+    }
+    return DEFAULT_TOOLBOX_HEIGHT;
+  });
+  const [isResizingToolbox, setIsResizingToolbox] = useState(false);
   const [nodesExpanded, setNodesExpanded] = useState(true);
   const [edgesExpanded, setEdgesExpanded] = useState(true);
   const [collapsedPkgs, setCollapsedPkgs] = useState<Record<string, boolean>>({
@@ -256,6 +277,58 @@ export function LeftSidebar({
       ...prev,
       [key]: !(prev[key] ?? defaultCollapsed),
     }));
+  };
+
+  const updateToolboxHeight = (nextH: number, persist = true) => {
+    const clamped = Math.round(Math.max(96, Math.min(560, nextH)));
+    setToolboxHeight(clamped);
+    if (persist) {
+      try {
+        window.localStorage.setItem(TOOLBOX_HEIGHT_STORAGE_KEY, String(clamped));
+      } catch {
+        // 忽略 localStorage 异常
+      }
+    }
+  };
+
+  const handleToolboxResizeStart = (ev: ReactMouseEvent<HTMLDivElement>) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    setIsResizingToolbox(true);
+    let latestHeight = toolboxHeight;
+
+    const computeNextHeight = (clientY: number) => {
+      const sidebarRect = sidebarRef.current?.getBoundingClientRect();
+      const maxH = Math.max(96, (sidebarRect?.height || 700) - 140);
+      const bottom = sidebarRect?.bottom ?? window.innerHeight;
+      return Math.round(Math.max(96, Math.min(maxH, bottom - clientY)));
+    };
+
+    const onMouseMove = (moveEv: MouseEvent) => {
+      latestHeight = computeNextHeight(moveEv.clientY);
+      setToolboxHeight(latestHeight);
+    };
+
+    const onMouseUp = () => {
+      setIsResizingToolbox(false);
+      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("mouseup", onMouseUp);
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+      try {
+        window.localStorage.setItem(
+          TOOLBOX_HEIGHT_STORAGE_KEY,
+          String(latestHeight)
+        );
+      } catch {
+        // 忽略 localStorage 异常
+      }
+    };
+
+    document.body.style.cursor = "ns-resize";
+    document.body.style.userSelect = "none";
+    window.addEventListener("mousemove", onMouseMove);
+    window.addEventListener("mouseup", onMouseUp);
   };
 
   // 切换项目时将逆向空间包与需求分类默认保持折叠，保持首屏目录清爽
@@ -768,7 +841,12 @@ export function LeftSidebar({
           rootPkgDiagrams.push(d);
         }
       }
-      const elems = allElements.filter((el) => el.package_id === pkg.id);
+      const isGapPkg = pkg.name === "80_gap_views" || isGapViewPackage(project, pkg);
+      const elems = isGapPkg
+        ? []
+        : allElements.filter(
+            (el) => el.package_id === pkg.id && !isTreeHiddenPseudoElement(el)
+          );
       const elemFolderKey = `__pkg_elems__:${pkg.id}`;
       const elemsCollapsed = collapsedPkgs[elemFolderKey] ?? true;
       const pkgDisplay = formatInlineBilingualName(
@@ -920,11 +998,12 @@ export function LeftSidebar({
     });
   };
 
-  // 递归渲染 L0 -> L1 -> L2 图层级树（支持按 To-Be / As-Is 分组作用域）
+  // 递归渲染 L0 -> L1 -> L2 图层级树（支持父级独立折叠与防标题挤压）
   const renderDiagramHierarchy = (
     parentDiagId: string | null,
     depth: number,
-    scopedDiagrams: DiagramDocument[] = allDiagrams
+    scopedDiagrams: DiagramDocument[] = allDiagrams,
+    visited: Set<string> = new Set()
   ): ReactNode => {
     const scopedIdSet = new Set(scopedDiagrams.map((d) => d.id));
     const children = scopedDiagrams.filter((d) =>
@@ -933,6 +1012,10 @@ export function LeftSidebar({
         : d.parent_diagram_id === parentDiagId
     );
     return children.map((d) => {
+      if (visited.has(d.id)) return null;
+      const nextVisited = new Set(visited);
+      nextVisited.add(d.id);
+
       const meta = getDiagramKindMeta(d.kind);
       const ownerEl =
         d.owner_element_id && project.elements[d.owner_element_id]
@@ -946,31 +1029,80 @@ export function LeftSidebar({
         d.logical_name,
         namingMode
       );
+      const subDiags = scopedDiagrams.filter(
+        (child) => child.parent_diagram_id === d.id && !nextVisited.has(child.id)
+      );
+      const defaultNodeCollapsed = subDiags.length > 3;
+      const hierKey = "__hier_node__:" + d.id;
+      const nodeCollapsed = collapsedPkgs[hierKey] ?? defaultNodeCollapsed;
+      const rowTitle = ownerName
+        ? `${diagDisplay}（所属：${ownerName} · ${meta.label}）`
+        : `${diagDisplay}（${meta.label}）`;
+
       return (
         <div key={d.id}>
           <div
             className={`tree-item${activeTabId === d.id ? " active" : ""}`}
-            style={{ paddingLeft: 6 + depth * 14 }}
+            style={{ paddingLeft: 6 + depth * 12 }}
             onClick={() => onActivateDiagram(d.id)}
             onContextMenu={(ev) =>
               openContextMenuAt(ev, { kind: "diagram", diagram: d })
             }
+            title={rowTitle}
           >
-            <span className="tree-item-left">
-              {depth > 0 && (
-                <span style={{ color: "var(--text-muted)" }}>└</span>
+            <span className="tree-item-left" style={{ flex: 1 }}>
+              {subDiags.length > 0 ? (
+                <button
+                  type="button"
+                  className="icon-btn"
+                  style={{ width: 14, height: 14, padding: 0, flexShrink: 0 }}
+                  onClick={(ev) => {
+                    ev.stopPropagation();
+                    togglePkg(hierKey, defaultNodeCollapsed);
+                  }}
+                  title={nodeCollapsed ? "展开子图" : "收起子图"}
+                >
+                  <Icon
+                    name={nodeCollapsed ? "chevronRight" : "chevronDown"}
+                    size={10}
+                  />
+                </button>
+              ) : (
+                <span
+                  style={{
+                    width: 14,
+                    height: 14,
+                    flexShrink: 0,
+                    display: "inline-flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    color: "var(--text-muted)",
+                    fontSize: 10,
+                  }}
+                >
+                  {depth > 0 ? "└" : null}
+                </span>
               )}
               <Icon name="diagram" size={12} />
-              <span className="tree-item-name" title={diagDisplay}>
-                {diagDisplay}
-              </span>
+              <span className="tree-item-name">{diagDisplay}</span>
             </span>
-            <span className="ref-badge">
-              {ownerName ? `${ownerName} · ` : ""}
-              {meta.short}
+            <span
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 3,
+                flexShrink: 0,
+              }}
+            >
+              {subDiags.length > 0 && (
+                <span className="ref-badge sub">+{subDiags.length}</span>
+              )}
+              <span className="ref-badge">{meta.short}</span>
             </span>
           </div>
-          {renderDiagramHierarchy(d.id, depth + 1, scopedDiagrams)}
+          {subDiags.length > 0 &&
+            !nodeCollapsed &&
+            renderDiagramHierarchy(d.id, depth + 1, scopedDiagrams, nextVisited)}
         </div>
       );
     });
@@ -1519,7 +1651,7 @@ export function LeftSidebar({
   );
 
   return (
-    <aside className={`left-sidebar${hidden ? " hidden" : ""}`}>
+    <aside ref={sidebarRef} className={`left-sidebar${hidden ? " hidden" : ""}`}>
       {/* 上区：模型导航器 */}
       <div className={`dock-section nav-section${navCollapsed ? " collapsed" : ""}`}>
         <div
@@ -1736,14 +1868,17 @@ export function LeftSidebar({
                 )}
 
                 {/* 无包归属游离元素 */}
-                {allElements.filter((el) => !el.package_id).length > 0 && (
-                  <div className="pkg-node" style={{ marginTop: 4 }}>
-                    <div className="tree-group-label">
-                      <span>未归类模型元素</span>
-                    </div>
-                    {allElements
-                      .filter((el) => !el.package_id)
-                      .map((el) => {
+                {(() => {
+                  const unownedElements = allElements.filter(
+                    (el) => !el.package_id && !isTreeHiddenPseudoElement(el)
+                  );
+                  if (unownedElements.length === 0) return null;
+                  return (
+                    <div className="pkg-node" style={{ marginTop: 4 }}>
+                      <div className="tree-group-label">
+                        <span>未归类模型元素</span>
+                      </div>
+                      {unownedElements.map((el) => {
                         const refs = elemDiagIndex[el.id] ?? [];
                         const erKindLabel = getErSemanticKindLabel(
                           el,
@@ -1807,25 +1942,65 @@ export function LeftSidebar({
                           </div>
                         );
                       })}
-                  </div>
-                )}
+                    </div>
+                  );
+                })()}
               </>
             )}
 
             {navTab === "hierarchy" && (() => {
-              const designDiagrams = allDiagrams.filter(
-                (d) => !isReversedDiagram(project, d)
+              const gapDiagrams = allDiagrams.filter((d) =>
+                isGapViewDiagram(project, d)
               );
-              const reversedDiagrams = allDiagrams.filter((d) =>
-                isReversedDiagram(project, d)
+              const reversedDiagrams = allDiagrams.filter(
+                (d) => !isGapViewDiagram(project, d) && isReversedDiagram(project, d)
+              );
+              const designDiagrams = allDiagrams.filter(
+                (d) => !isGapViewDiagram(project, d) && !isReversedDiagram(project, d)
               );
               const toBeCollapsed = collapsedPkgs.__hier_tobe__ ?? false;
+              const diffCollapsed = collapsedPkgs.__hier_diff__ ?? false;
               const asIsCollapsed = collapsedPkgs.__hier_asis__ ?? true;
+
+              const setAllHierarchyNodesCollapsed = (collapsed: boolean) => {
+                const parentIds = new Set<string>();
+                for (const d of allDiagrams) {
+                  if (d.parent_diagram_id && project.diagrams[d.parent_diagram_id]) {
+                    parentIds.add(d.parent_diagram_id);
+                  }
+                }
+                setCollapsedPkgs((prev) => {
+                  const next = { ...prev };
+                  for (const pid of parentIds) {
+                    next[`__hier_node__:${pid}`] = collapsed;
+                  }
+                  return next;
+                });
+              };
+
               return (
                 <>
                   <div className="tree-group-label">
                     <span>L0 ➔ L1 ➔ L2 图层级树</span>
-                    <span>{allDiagrams.length} 图</span>
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      <button
+                        type="button"
+                        className="hier-batch-btn"
+                        onClick={() => setAllHierarchyNodesCollapsed(false)}
+                        title="展开所有含子图的层级节点"
+                      >
+                        展开
+                      </button>
+                      <button
+                        type="button"
+                        className="hier-batch-btn"
+                        onClick={() => setAllHierarchyNodesCollapsed(true)}
+                        title="收起所有含子图的层级节点"
+                      >
+                        收起
+                      </button>
+                      <span>{allDiagrams.length} 图</span>
+                    </span>
                   </div>
                   {allDiagrams.length === 0 ? (
                     <div
@@ -1873,6 +2048,30 @@ export function LeftSidebar({
                           </div>
                         )}
                       </div>
+
+                      {gapDiagrams.length > 0 && (
+                        <div className="pkg-node" style={{ marginTop: 4 }}>
+                          <div
+                            className="pkg-row"
+                            onClick={() => togglePkg("__hier_diff__", false)}
+                          >
+                            <Icon
+                              name={diffCollapsed ? "chevronRight" : "chevronDown"}
+                              size={12}
+                            />
+                            <Icon name="folder" size={12} />
+                            <span className="tree-item-name" style={{ flex: 1 }}>
+                              设计与代码差距图 (Diff)
+                            </span>
+                            <span className="ref-badge sub">{gapDiagrams.length}</span>
+                          </div>
+                          {!diffCollapsed && (
+                            <div className="tree-children">
+                              {renderDiagramHierarchy(null, 0, gapDiagrams)}
+                            </div>
+                          )}
+                        </div>
+                      )}
 
                       {reversedDiagrams.length > 0 && (
                         <div className="pkg-node" style={{ marginTop: 4 }}>
@@ -2150,9 +2349,23 @@ export function LeftSidebar({
         </div>
       </div>
 
+      {!navCollapsed && !toolboxCollapsed && (
+        <div
+          className={`sidebar-sash-h${isResizingToolbox ? " dragging" : ""}`}
+          onMouseDown={handleToolboxResizeStart}
+          onDoubleClick={() => updateToolboxHeight(DEFAULT_TOOLBOX_HEIGHT)}
+          title="上下拖拽调整图元工具栏高度（双击恢复默认）"
+        />
+      )}
+
       {/* 下区：可折叠 2 列图元工具栏 */}
       <div
         className={`toolbox-section${toolboxCollapsed ? " collapsed" : ""}`}
+        style={
+          !navCollapsed && !toolboxCollapsed
+            ? { height: toolboxHeight, maxHeight: "none", flex: "0 0 auto" }
+            : undefined
+        }
       >
         <div
           className="dock-section-header"

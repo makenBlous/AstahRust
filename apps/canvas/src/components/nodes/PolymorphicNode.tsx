@@ -329,6 +329,11 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
     element
       ? resolveSecondaryName(element.name, element.logical_name, namingMode)
       : "";
+  const hideAgentPill =
+    lensMode === "diff" ||
+    element?.origin === "reversed" ||
+    element?.tags?.gap_summary_node === "true";
+  const showAgentAdded = Boolean(element?.agent_added && !hideAgentPill);
   const tint = presentation.view.color_token || "default";
   const isOrphanWithLens =
     lensMode === "req" && element !== null && element.requirement_ids.length === 0;
@@ -781,17 +786,26 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
       if (diffGapStatus === "unimplemented" || diffGapStatus === "unimplemented_hub") {
         return (
           <span className="gap-pill unimplemented" title="设计尚未在代码侧实现">
-            待编码
+            待开发
           </span>
         );
       }
       if (diffGapStatus === "drift") {
+        const isPartialHub =
+          element.tags?.gap_role === "drift_or_partial" ||
+          (gapInfo.missingItems.length === 0 && gapInfo.extraItems.length === 0);
         return (
           <span
             className="gap-pill drift"
-            title={`契约差异：缺失 ${gapInfo.missingItems.length} / 新增 ${gapInfo.extraItems.length}`}
+            title={
+              isPartialHub
+                ? "部分已实现，仍含待开发或差异项"
+                : `契约差异：缺失 ${gapInfo.missingItems.length} / 新增 ${gapInfo.extraItems.length}`
+            }
           >
-            ≠ -{gapInfo.missingItems.length}/+{gapInfo.extraItems.length}
+            {isPartialHub
+              ? "含待开发"
+              : `≠ -${gapInfo.missingItems.length}/+${gapInfo.extraItems.length}`}
           </span>
         );
       }
@@ -2569,7 +2583,7 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
       className={`diagram-node ${extraClass}${selected ? " selected" : ""}${
         isLinkSource ? " link-source" : ""
       }${isOrphanWithLens ? " coverage-orphan" : ""}${diffGapClass}${
-        element?.agent_added ? " agent-added" : ""
+        showAgentAdded ? " agent-added" : ""
       }`}
       data-tint={tint}
       style={outerBoxStyle}
@@ -2658,10 +2672,10 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
       )}
 
       {renderHandles()}
-      {element?.agent_added && (
+      {showAgentAdded && (
         <span
           className="agent-added-pill"
-          title="由代码现状反向同步新增或标记（支持审查后决定保留或 Ctrl+Z 回滚）"
+          title="由正向结构同步新增（支持审查后决定保留或 Ctrl+Z 回滚）"
         >
           ⚡ Agent 新增
         </span>
