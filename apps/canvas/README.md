@@ -1,11 +1,22 @@
-# 桌面窗口
+# AstahRust Canvas — 桌面端与前端工作台
 
-产品窗口是 Tauri 2。机器路径都在仓库根目录的 `.env`。
+本目录为 AstahRust 的 **Tauri v2 + React 18** 桌面工作台子包（`apps/canvas`）。
 
-```powershell
-pwsh scripts/dev.ps1
+## 常用命令
+
+```bash
+# 安装前端依赖
+npm install
+
+# 运行前端单元测试与 TypeScript 类型检查
+npm test
+npm run build
+
+# 启动纯浏览器预览模式（http://127.0.0.1:1420）
+npm run dev
+
+# 启动 Tauri v2 桌面端开发窗口
+npm run tauri dev
 ```
 
-`scripts/dev.ps1` 读取 `.env`，把 `MINGW_BIN` 和 `NODE_BIN` 加进 `PATH`，再用 `RUSTUP_TOOLCHAIN` 在 `apps/canvas` 执行 `npm run tauri dev`。
-
-打开的项目路径是 `.env` 里的 `ASTAHRUST_PROJECT`。
+完整的项目架构、工具链配置、MCP 集成与构建指南请参见仓库根目录 [README.md](../../README.md)。

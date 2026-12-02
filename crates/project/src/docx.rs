@@ -945,11 +945,9 @@ fn is_structural_sublabel(text: &str) -> bool {
 fn is_cover_metadata_line(text: &str) -> bool {
     let t = text.trim();
     t.chars().count() <= 48
-        && (t == "安伴项目"
-            || t == "需求规格说明书"
-            || t == "安伴AI智能体产品需求文档"
-            || t.starts_with("4.3-10 ")
-            || t.starts_with("《安伴")
+        && (t == "需求规格说明书"
+            || t == "产品需求文档"
+            || t == "系统设计说明书"
             || t.starts_with("文档日期：")
             || t.starts_with("阅读方法："))
 }

@@ -4,8 +4,6 @@
 > **状态**：已拍板定稿（正式基线）  
 > **前端交互视觉原型**：[workbench-preview.html](../../prototypes/workbench-preview.html)  
 > **调研依据**：
-> - [StarUML 8.1.0 深度调研报告](../../research/staruml-8.1.0-analysis.md)
-> - [Astah Professional 12.0.0 提炼报告](../../research/astah-12.0.0-analysis.md)
 > - [Tauri v2 规范对标与存量代码清退审计报告](../../research/tauri2-and-legacy-audit.md)
 
 ---
@@ -56,7 +54,7 @@ AstahRust 旨在打造一款面向 **AI Agent 与人类工程师双向实时协�
 
 ### 决策 1：彻底清退 `.asta` 及逆向遗产代码
 - **决定**：从仓库中彻底删除 `crates/project/src/{archive.rs, inventory.rs, graph.rs, ser.rs}`、`crates/model/src/project_file.rs`、旧版逆向 `Model`/`Figure`/`Fact` 结构以及 `crates/cli` 中所有 `open|xml|diagrams|layout|elements|svg|graph|save|plugins|files` 逆向验证子命令，移除 `.env.example` 与 `scripts/dev.ps1` 中的 `JAVA_HOME`、`ASTAHRUST_UI`、`ASTAHRUST_PROJECT` 残留。
-- **理由**：`.asta` 逆向使命已完成（已提炼至 [astah-12.0.0-analysis.md](../../research/astah-12.0.0-analysis.md)）；继续保留 `ser.rs`（733 行）与相关实验代码只会污染依赖、增加维护面并诱发新旧模型割裂。
+- **理由**：`.asta` 逆向分析与产品交互对标使命已完成；继续保留 `ser.rs`（733 行）与相关实验代码只会污染依赖、增加维护面并诱发新旧模型割裂。
 
 ### 决策 2：全面采用 Tauri v2 + React 18 + TypeScript + `@xyflow/react` 规范底座
 - **决定**：

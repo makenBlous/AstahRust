@@ -1313,9 +1313,9 @@ mod tests {
             "src/main/java".into(),
             "--sql".into(),
             "sql".into(),
-            "--base-package=com.anban".into(),
+            "--base-package=com.acme.care".into(),
             "--name".into(),
-            "AnbanRev".into(),
+            "AcmeRev".into(),
             "--max-nodes".into(),
             "20".into(),
         ])
@@ -1323,8 +1323,8 @@ mod tests {
         assert_eq!(rp, "rev.json");
         assert_eq!(rsrc, "src/main/java");
         assert_eq!(ropts.sql_dir, Some(PathBuf::from("sql")));
-        assert_eq!(ropts.base_package.as_deref(), Some("com.anban"));
-        assert_eq!(ropts.project_name.as_deref(), Some("AnbanRev"));
+        assert_eq!(ropts.base_package.as_deref(), Some("com.acme.care"));
+        assert_eq!(ropts.project_name.as_deref(), Some("AcmeRev"));
         assert_eq!(ropts.max_nodes_per_diagram, Some(20));
         assert!(parse_reverse_code_args(&["rev.json".into()]).is_err());
         assert!(parse_reverse_code_args(&[

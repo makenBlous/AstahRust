@@ -503,7 +503,7 @@ fn classify_design_element_sector(
         }
     }
 
-    // 兜底 2（非安伴通用项目）：按正向设计所在包聚类，保证 100% 元素有板块归属
+    // 兜底 2（通用项目）：按正向设计所在包聚类，保证 100% 元素有板块归属
     if let Some(pkg) = el
         .package_id
         .as_deref()

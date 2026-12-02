@@ -173,7 +173,7 @@ impl AppState {
 
     /// 初始化工作台：自动挂载工作区 `examples/` 下的真实磁盘测试项目，并附加 3 套内置演示项目。
     ///
-    /// 若成功挂载了至少 1 个实战测试项目，默认优先激活第一个实战项目（如《安伴》），
+    /// 若成功挂载了至少 1 个实战测试项目，默认优先激活第一个实战项目（如本地示例工程），
     /// 让用户打开软件即可在顶栏下拉框首项直接查看与切换；否则回退至 `order-center`。
     pub fn with_demos_and_examples() -> Self {
         let mut state_inner = AppStateInner {

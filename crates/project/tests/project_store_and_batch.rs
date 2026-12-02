@@ -1057,15 +1057,15 @@ fn import_docx_emmx_and_clause_range_resolution_work_end_to_end() {
         w.start_file("page/page.xml", zip::write::SimpleFileOptions::default())
             .unwrap();
         w.write_all(
-            r#"<?xml version="1.0" encoding="UTF-8"?><Page><Shape ID="1"><TextBlock><Text><pp><tp>安伴APP</tp></pp><pp><tp>3.1 模块化堆叠架构设计</tp></pp></Text></TextBlock></Shape></Page>"#
+            r#"<?xml version="1.0" encoding="UTF-8"?><Page><Shape ID="1"><TextBlock><Text><pp><tp>智慧管家APP</tp></pp><pp><tp>3.1 模块化堆叠架构设计</tp></pp></Text></TextBlock></Shape></Page>"#
                 .as_bytes(),
         )
         .unwrap();
         w.finish().unwrap();
     }
 
-    let proj_path = dir.path().join("anban.json");
-    create_project(&proj_path, "Anban", "test").unwrap();
+    let proj_path = dir.path().join("smart_app.json");
+    create_project(&proj_path, "SmartApp", "test").unwrap();
     apply_batch(
         &proj_path,
         JournalActor::Agent,
@@ -1075,7 +1075,7 @@ fn import_docx_emmx_and_clause_range_resolution_work_end_to_end() {
                 ref_id: Some("$src_emmx".into()),
                 id: None,
                 docx_path: emmx.to_string_lossy().to_string(),
-                title: "安伴APP脑图".into(),
+                title: "智慧管家APP脑图".into(),
                 code_prefix: Some("EMMX".into()),
             },
             BatchOp::UpsertRequirement {

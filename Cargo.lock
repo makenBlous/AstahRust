@@ -115,6 +115,7 @@ dependencies = [
 name = "astahrust-project"
 version = "0.1.0"
 dependencies = [
+ "astahrust-diagram",
  "astahrust-model",
  "quick-xml",
  "serde",

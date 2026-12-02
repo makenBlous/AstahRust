@@ -10,3 +10,16 @@
 node_modules/
 apps/canvas/dist/
 apps/canvas/src-tauri/gen/
+
+# Local agent instructions & session memory
+/AGENTS.md
+/CLAUDE.md
+/.agents/
+
+# Private test fixtures & third-party reverse-analysis artifacts
+/docs/原始测试文件/
+/docs/research/astah-12.0.0-analysis.md
+/docs/research/staruml-8.1.0-analysis.md
+/docs/specs/astah-pro-metamodel-and-interaction-reference.md
+/examples/anban*
+**/*.json.lock
