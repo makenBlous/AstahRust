@@ -20,7 +20,7 @@ use astahrust_diagram::{auto_layout_diagram, export_mermaid, export_svg};
 use astahrust_model::ValidationSeverity;
 use astahrust_project::{
     compute_architecture_gap, compute_traceability, export_java_modules, extract_docx,
-    inspect_java_drift, load_project, reverse_java_sql_into_project,
+    inspect_java_drift, load_project, rebuild_gap_visual_diagrams, reverse_java_sql_into_project,
     reverse_java_sql_to_new_project, save_project_atomic, sync_java_to_model, validate_rules,
     JavaCodeOptions, ReverseCodeOptions,
 };
@@ -186,22 +186,24 @@ fn run_cli(args: &[String]) -> ExitCode {
                 ExitCode::from(2)
             }
         },
-        "gap-analysis" => {
-            if args.len() != 2 {
-                eprintln!("用法: astahrust gap-analysis <project.json>");
-                return ExitCode::from(2);
-            }
-            match execute_gap_analysis(Path::new(&args[1])) {
-                Ok(output) => {
-                    println!("{output}");
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("{err}");
-                    ExitCode::from(1)
+        "gap-analysis" => match parse_gap_analysis_args(&args[1..]) {
+            Ok((path, rebuild_views)) => {
+                match execute_gap_analysis(Path::new(&path), rebuild_views) {
+                    Ok(output) => {
+                        println!("{output}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        eprintln!("{err}");
+                        ExitCode::from(1)
+                    }
                 }
             }
-        }
+            Err(msg) => {
+                eprintln!("{msg}");
+                ExitCode::from(2)
+            }
+        },
         "context-pack" => match parse_context_pack_args(&args[1..]) {
             Ok((path, req, element, query)) => {
                 match execute_context_pack(
@@ -245,7 +247,7 @@ fn print_usage() {
           astahrust export-code <project.json> --out <dir> [--base-package <pkg>] [--package <ids>] [--include-er]\n  \
           astahrust sync-code <project.json> --src <dir> [--base-package <pkg>] [--package <ids>] [--target-diagram <id>] [--apply]\n  \
           astahrust reverse-code <project.json> --src <java_dir> [--sql <sql_dir>] [--base-package <pkg>] [--name <title>] [--max-nodes <n>]\n  \
-          astahrust gap-analysis <project.json>\n  \
+          astahrust gap-analysis <project.json> [--rebuild-views]\n  \
           astahrust context-pack <project.json> [--req <REQ_CODE_OR_ID>] [--element <EL_ID>] [--query <PKG_OR_KW>]"
     );
 }
@@ -750,7 +752,37 @@ fn execute_reverse_code(
     serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())
 }
 
-fn execute_gap_analysis(path: &Path) -> Result<String, String> {
+fn parse_gap_analysis_args(rest: &[String]) -> Result<(String, bool), String> {
+    if rest.is_empty() {
+        return Err("用法: astahrust gap-analysis <project.json> [--rebuild-views]".to_string());
+    }
+    let path = rest[0].clone();
+    let mut rebuild_views = false;
+    for arg in &rest[1..] {
+        if arg == "--rebuild-views" {
+            rebuild_views = true;
+        } else {
+            return Err(format!("`gap-analysis` 遇到未知参数 `{arg}`"));
+        }
+    }
+    Ok((path, rebuild_views))
+}
+
+fn execute_gap_analysis(path: &Path, rebuild_views: bool) -> Result<String, String> {
+    if rebuild_views {
+        let mut doc = load_project(path).map_err(|e| e.to_string())?;
+        let rebuilt_diagram_ids = rebuild_gap_visual_diagrams(&mut doc);
+        doc.validate_invariants()
+            .map_err(|errs| errs.join("; "))?;
+        save_project_atomic(path, &doc).map_err(|e| e.to_string())?;
+        let report = compute_architecture_gap(&doc);
+        let payload = json!({
+            "rebuilt_diagram_count": rebuilt_diagram_ids.len(),
+            "rebuilt_diagram_ids": rebuilt_diagram_ids,
+            "report": report,
+        });
+        return serde_json::to_string_pretty(&payload).map_err(|e| e.to_string());
+    }
     let doc = load_project(path).map_err(|e| e.to_string())?;
     let report = compute_architecture_gap(&doc);
     serde_json::to_string_pretty(&report).map_err(|e| e.to_string())
@@ -1346,7 +1378,7 @@ mod tests {
         assert_eq!(rev_val["gap_summary"]["has_reversed_layer"], true);
         assert!(rev_proj.exists());
 
-        let gap_out = execute_gap_analysis(&rev_proj).unwrap();
+        let gap_out = execute_gap_analysis(&rev_proj, false).unwrap();
         let gap_val: Value = serde_json::from_str(&gap_out).unwrap();
         assert_eq!(gap_val["summary"]["has_reversed_layer"], true);
     }

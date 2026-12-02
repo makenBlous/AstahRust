@@ -9,6 +9,7 @@ import {
   buildDiagramBreadcrumbs,
   buildMatrixRowLinksMap,
   buildMindMapBezierGeometry,
+  buildNodeGapVisualMap,
   buildProjectExistingElementToDiagramOps,
   buildProvisionOoadMemberOp,
   buildQuickEditAddMemberOp,
@@ -22,12 +23,15 @@ import {
   computeDiagramContentBounds,
   computeEdgeLabelPlacements,
   computeSequenceMessageNumbers,
+  findDefaultGapDiagramId,
   formatInlineBilingualName,
   getDiagramKindMeta,
   getToolboxGroups,
   getValidRelationsForConnection,
+  isGapViewDiagram,
   normalizeInspectorTab,
   resolveDisplayName,
+  resolveNodeGapVisualInfo,
   resolveEdgeMainLabel,
   resolveInspectorMode,
   resolveSecondaryName,
@@ -1997,5 +2001,321 @@ describe("workbenchHelpers", () => {
     assert.ok(md.includes("CouponService"));
     assert.ok(md.includes("FR-02"));
     assert.ok(md.includes("redeem()"));
+  });
+
+  it("buildNodeGapVisualMap 与 80_gap_views 辅助函数能精确识别 aligned/unimplemented/drift/shadow 与 hub 视觉态", () => {
+    const doc: ProjectDocument = {
+      schema_version: 2,
+      id: "proj-gap-visual",
+      name: "GapVisualDemo",
+      description: "",
+      next_seq: 1,
+      source_documents: {},
+      glossary: {},
+      requirements: {},
+      packages: [
+        { id: "pkg-des", name: "domain", layer: "design" },
+        { id: "pkg-gap", name: "80_gap_views", layer: "design" },
+        { id: "pkg-rev-root", name: "90_code_reality", layer: "reversed" },
+        {
+          id: "pkg-rev-order",
+          name: "order",
+          parent_id: "pkg-rev-root",
+          layer: "reversed",
+        },
+      ],
+      elements: {
+        "el-des-aligned": {
+          id: "el-des-aligned",
+          kind: "service",
+          name: "PayService",
+          package_id: "pkg-des",
+          stereotypes: [],
+          description: "",
+          attributes: [],
+          operations: [
+            { visibility: "public", name: "pay", params: [], return_type: "void" },
+          ],
+          columns: [],
+          enum_literals: [],
+          requirement_ids: [],
+          origin: "design",
+          realized_by_ids: ["el-rev-aligned"],
+          tags: {},
+          agent_added: false,
+        },
+        "el-rev-aligned": {
+          id: "el-rev-aligned",
+          kind: "service",
+          name: "PayServiceImpl",
+          package_id: "pkg-rev-order",
+          stereotypes: [],
+          description: "",
+          attributes: [],
+          operations: [
+            { visibility: "public", name: "pay", params: [], return_type: "void" },
+          ],
+          columns: [],
+          enum_literals: [],
+          requirement_ids: [],
+          origin: "reversed",
+          tags: { domain: "order" },
+          agent_added: false,
+        },
+        "el-des-unimpl": {
+          id: "el-des-unimpl",
+          kind: "class",
+          name: "CouponRule",
+          package_id: "pkg-des",
+          stereotypes: [],
+          description: "",
+          attributes: [],
+          operations: [],
+          columns: [],
+          enum_literals: [],
+          requirement_ids: [],
+          origin: "design",
+          tags: {},
+          agent_added: false,
+        },
+        "el-des-drift": {
+          id: "el-des-drift",
+          kind: "service",
+          name: "OrderService",
+          package_id: "pkg-des",
+          stereotypes: [],
+          description: "",
+          attributes: [],
+          operations: [
+            { visibility: "public", name: "create", params: [], return_type: "void" },
+            { visibility: "public", name: "cancel", params: [], return_type: "void" },
+          ],
+          columns: [],
+          enum_literals: [],
+          requirement_ids: [],
+          origin: "design",
+          realized_by_ids: ["el-rev-drift"],
+          tags: {},
+          agent_added: false,
+        },
+        "el-rev-drift": {
+          id: "el-rev-drift",
+          kind: "service",
+          name: "OrderServiceImpl",
+          package_id: "pkg-rev-order",
+          stereotypes: [],
+          description: "",
+          attributes: [],
+          operations: [
+            { visibility: "public", name: "create", params: [], return_type: "void" },
+            { visibility: "public", name: "archive", params: [], return_type: "void" },
+          ],
+          columns: [],
+          enum_literals: [],
+          requirement_ids: [],
+          origin: "reversed",
+          tags: { domain: "order" },
+          agent_added: false,
+        },
+        "el-rev-shadow": {
+          id: "el-rev-shadow",
+          kind: "class",
+          name: "OrderShadowHelper",
+          package_id: "pkg-rev-order",
+          stereotypes: [],
+          description: "",
+          attributes: [],
+          operations: [],
+          columns: [],
+          enum_literals: [],
+          requirement_ids: [],
+          origin: "reversed",
+          tags: { domain: "order" },
+          agent_added: false,
+        },
+        "el-hub-unimpl": {
+          id: "el-hub-unimpl",
+          kind: "note",
+          name: "待编码缺口",
+          package_id: "pkg-gap",
+          stereotypes: [],
+          description: "",
+          attributes: [],
+          operations: [],
+          columns: [],
+          enum_literals: [],
+          requirement_ids: [],
+          tags: { gap_role: "unimplemented_hub" },
+          agent_added: false,
+        },
+        "el-hub-shadow": {
+          id: "el-hub-shadow",
+          kind: "component",
+          name: "order 野生域",
+          package_id: "pkg-gap",
+          stereotypes: [],
+          description: "",
+          attributes: [],
+          operations: [],
+          columns: [],
+          enum_literals: [],
+          requirement_ids: [],
+          tags: { gap_role: "shadow_hub", subdomain: "order" },
+          agent_added: false,
+        },
+        "el-plain-note": {
+          id: "el-plain-note",
+          kind: "note",
+          name: "普通注释",
+          package_id: "pkg-des",
+          stereotypes: [],
+          description: "",
+          attributes: [],
+          operations: [],
+          columns: [],
+          enum_literals: [],
+          requirement_ids: [],
+          tags: {},
+          agent_added: false,
+        },
+      },
+      relations: {},
+      diagrams: {
+        "diag-des": {
+          ...makeDiagram("diag-des", "class", "正向类图", "L1"),
+          owner_package_id: "pkg-des",
+          nodes: [
+            {
+              id: "n-des-1",
+              element_id: "el-des-aligned",
+              node_type: "service",
+              x: 0,
+              y: 0,
+              w: 180,
+              h: 90,
+              pinned: false,
+              view: {
+                show_attributes: true,
+                show_operations: true,
+                hide_private: false,
+                color_token: "",
+                edge_style: "orthogonal",
+                collapsed: false,
+              },
+            },
+            {
+              id: "n-des-2",
+              element_id: "el-des-drift",
+              node_type: "service",
+              x: 220,
+              y: 0,
+              w: 180,
+              h: 90,
+              pinned: false,
+              view: {
+                show_attributes: true,
+                show_operations: true,
+                hide_private: false,
+                color_token: "",
+                edge_style: "orthogonal",
+                collapsed: false,
+              },
+            },
+          ],
+        },
+        "diag-rev-order": {
+          ...makeDiagram("diag-rev-order", "class", "order 现状图", "L1"),
+          owner_package_id: "pkg-rev-order",
+          nodes: [
+            {
+              id: "n-rev-1",
+              element_id: "el-rev-aligned",
+              node_type: "service",
+              x: 0,
+              y: 0,
+              w: 180,
+              h: 90,
+              pinned: false,
+              view: {
+                show_attributes: true,
+                show_operations: true,
+                hide_private: false,
+                color_token: "",
+                edge_style: "orthogonal",
+                collapsed: false,
+              },
+            },
+            {
+              id: "n-rev-2",
+              element_id: "el-rev-drift",
+              node_type: "service",
+              x: 220,
+              y: 0,
+              w: 180,
+              h: 90,
+              pinned: false,
+              view: {
+                show_attributes: true,
+                show_operations: true,
+                hide_private: false,
+                color_token: "",
+                edge_style: "orthogonal",
+                collapsed: false,
+              },
+            },
+          ],
+        },
+        "diag-gap-l0": {
+          ...makeDiagram("diag-gap-l0", "class", "L0_设计与代码全景对照图", "L0"),
+          owner_package_id: "pkg-gap",
+        },
+        "diag-gap-unimpl": {
+          ...makeDiagram("diag-gap-unimpl", "class", "L1_未编码缺口清单", "L1"),
+          owner_package_id: "pkg-gap",
+        },
+      },
+      open_diagram_ids: ["diag-des"],
+      journal: [],
+    };
+
+    assert.equal(isGapViewDiagram(doc, doc.diagrams["diag-gap-l0"]), true);
+    assert.equal(isGapViewDiagram(doc, doc.diagrams["diag-des"]), false);
+    assert.equal(findDefaultGapDiagramId(doc), "diag-gap-l0");
+
+    const gap = computeBrowserArchitectureGap(doc);
+    const map = buildNodeGapVisualMap(doc, gap);
+
+    assert.equal(map["el-des-aligned"]?.status, "aligned");
+    assert.equal(map["el-des-aligned"]?.counterpartDiagramId, "diag-rev-order");
+    assert.equal(map["el-des-aligned"]?.counterpartElementId, "el-rev-aligned");
+
+    assert.equal(map["el-rev-aligned"]?.status, "aligned");
+    assert.equal(map["el-rev-aligned"]?.counterpartDiagramId, "diag-des");
+    assert.equal(map["el-rev-aligned"]?.counterpartElementId, "el-des-aligned");
+
+    assert.equal(map["el-des-unimpl"]?.status, "unimplemented");
+
+    assert.equal(map["el-des-drift"]?.status, "drift");
+    assert.deepEqual(map["el-des-drift"]?.missingItems, ["method:cancel()"]);
+    assert.deepEqual(map["el-des-drift"]?.extraItems, ["method:archive()"]);
+    assert.equal(map["el-des-drift"]?.counterpartDiagramId, "diag-rev-order");
+
+    assert.equal(map["el-rev-drift"]?.status, "drift");
+    assert.equal(map["el-rev-drift"]?.counterpartDiagramId, "diag-des");
+
+    assert.equal(map["el-rev-shadow"]?.status, "shadow");
+    assert.equal(map["el-rev-shadow"]?.subdomain, "order");
+
+    assert.equal(map["el-hub-unimpl"]?.status, "unimplemented_hub");
+    assert.equal(map["el-hub-unimpl"]?.counterpartDiagramId, "diag-gap-unimpl");
+
+    assert.equal(map["el-hub-shadow"]?.status, "shadow_hub");
+    assert.equal(map["el-hub-shadow"]?.subdomain, "order");
+    assert.equal(map["el-hub-shadow"]?.counterpartDiagramId, "diag-rev-order");
+
+    assert.equal(
+      resolveNodeGapVisualInfo(doc, gap, doc.elements["el-plain-note"]).status,
+      "none"
+    );
   });
 });

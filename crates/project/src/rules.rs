@@ -13,7 +13,7 @@ use astahrust_model::{
     TraceabilityConclusion, ValidationIssue, ValidationSeverity,
 };
 
-use crate::gap_analysis::is_reversed_element;
+use crate::gap_analysis::{is_gap_summary_node, is_reversed_element};
 use crate::traceability::compute_traceability;
 
 /// 对 [`ProjectDocument`] 执行全量静态规则校验（需求追溯 + 工程语义 + 几何与反模式门禁）。
@@ -157,7 +157,7 @@ pub fn validate_rules(doc: &ProjectDocument) -> Vec<ValidationIssue> {
         });
     } else {
         for el in doc.elements.values() {
-            if is_reversed_element(doc, el) {
+            if is_reversed_element(doc, el) || is_gap_summary_node(el) {
                 continue;
             }
             if !is_pure_annotation_or_pseudo(el.kind) && el.requirement_ids.is_empty() {
@@ -288,7 +288,7 @@ fn check_dfd_balance(
             let Some(el) = doc.elements.get(eid) else {
                 continue;
             };
-            if is_reversed_element(doc, el) {
+            if is_reversed_element(doc, el) || is_gap_summary_node(el) {
                 continue;
             }
             if matches!(el.kind, SemanticKind::Process | SemanticKind::DataStore) {
@@ -320,7 +320,7 @@ fn check_dfd_balance(
         *sem_in.entry(rel.target_id.as_str()).or_insert(0) += 1;
     }
     for el in doc.elements.values() {
-        if is_reversed_element(doc, el) {
+        if is_reversed_element(doc, el) || is_gap_summary_node(el) {
             continue;
         }
         if matches!(el.kind, SemanticKind::Process | SemanticKind::DataStore)
@@ -361,7 +361,7 @@ fn check_uml_interface_and_projection(
         .collect();
 
     for el in doc.elements.values() {
-        if is_reversed_element(doc, el) {
+        if is_reversed_element(doc, el) || is_gap_summary_node(el) {
             continue;
         }
         let is_folded_noise = el.tags.get("folded_noise").is_some_and(|v| v == "true");

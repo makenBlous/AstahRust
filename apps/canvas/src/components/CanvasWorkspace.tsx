@@ -53,6 +53,7 @@ import {
   buildDeleteElementOp,
   buildDiagramBreadcrumbs,
   buildElementDiagramIndex,
+  buildNodeGapVisualMap,
   buildNodeViewUpdateOp,
   buildProjectExistingElementToDiagramOps,
   buildRemoveNodePresentationOp,
@@ -62,17 +63,22 @@ import {
   computeEdgeLabelPlacements,
   computeSequenceMessageNumbers,
   distanceToRectBorder,
+  findSubdomainDiagramId,
+  findUnimplementedDetailDiagramId,
   formatInlineBilingualName,
   getChildDiagramsOfElement,
+  isReversedElement,
   resolveDisplayName,
   resolveFallbackEdgeEndpoints,
   resolveHandlePoint,
+  type CanvasLensMode,
   type EdgeLabelCollisionInput,
   type NodeRect,
   type SequenceNumberingMode,
   type SimpleEdgeSide,
 } from "../store/workbenchHelpers";
 import type {
+  ArchitectureGapReport,
   BatchOp,
   DiagramDocument,
   DiagramKind,
@@ -84,6 +90,7 @@ import type {
   Point2D,
   ProjectDocument,
   RelationKind,
+  SemanticElement,
   SemanticRelation,
   TraceabilityReport,
   WorkbenchSelection,
@@ -117,10 +124,11 @@ const CONTAINER_NODE_TYPES = new Set([
 export interface CanvasWorkspaceProps {
   project: ProjectDocument;
   traceability: TraceabilityReport;
+  gapReport: ArchitectureGapReport;
   activeDiagram: DiagramDocument;
   selection: WorkbenchSelection;
   activeTool: ToolboxItem | null;
-  coverageLens: boolean;
+  lensMode: CanvasLensMode;
   namingMode: NamingMode;
   erModeExplicit?: boolean;
   busy: boolean;
@@ -129,7 +137,9 @@ export interface CanvasWorkspaceProps {
   onActivateDiagram: (diagramId: string, highlightElementId?: string | null) => void;
   onExplicitErDisplayMode?: (diagramId: string) => void;
   onCancelTool: () => void;
-  onToggleCoverageLens: () => void;
+  onChangeLensMode: (mode: CanvasLensMode) => void;
+  onPromoteShadow?: (reversedElementIds: string[], label?: string) => Promise<void>;
+  onCopyContract?: (elementId: string) => Promise<void>;
   onCommitBatch: (summary: string, ops: BatchOp[]) => Promise<void>;
   onMoveNodes: (diagramId: string, updates: NodeMoveUpdate[]) => Promise<void>;
   onRunLayout: (diagramId: string, preservePinned: boolean) => Promise<void>;
@@ -508,10 +518,11 @@ interface CanvasInnerProps extends CanvasWorkspaceProps {
 function CanvasInner({
   project,
   traceability,
+  gapReport,
   activeDiagram,
   selection,
   activeTool,
-  coverageLens,
+  lensMode,
   namingMode,
   erModeExplicit = false,
   busy,
@@ -520,7 +531,9 @@ function CanvasInner({
   onActivateDiagram,
   onExplicitErDisplayMode,
   onCancelTool,
-  onToggleCoverageLens,
+  onChangeLensMode,
+  onPromoteShadow,
+  onCopyContract,
   onCommitBatch,
   onMoveNodes,
   onRunLayout,
@@ -592,6 +605,11 @@ function CanvasInner({
     x: number;
     y: number;
   } | null>(null);
+
+  const gapVisualMap = useMemo(
+    () => buildNodeGapVisualMap(project, gapReport),
+    [project, gapReport]
+  );
 
   const traceRowMap = useMemo(
     () =>
@@ -989,7 +1007,8 @@ function CanvasInner({
             namingMode,
             isFrameOnly: isFrameOnlyContainer,
             childDiagrams,
-            coverageLens,
+            lensMode,
+            gapInfo: element ? gapVisualMap[element.id] : undefined,
             traceRowMap,
             isLinkSource: pendingLinkSourceNodeId === np.id,
             activations: isLifeline
@@ -1247,7 +1266,8 @@ function CanvasInner({
     activeDiagram,
     project,
     selection,
-    coverageLens,
+    lensMode,
+    gapVisualMap,
     namingMode,
     effectiveErDisplayMode,
     traceRowMap,
@@ -2168,6 +2188,131 @@ function CanvasInner({
     ? (project.elements[quickEditNode.element_id] ?? null)
     : null;
 
+  const resolveGapActionsForElement = useCallback(
+    (el: SemanticElement | null) => {
+      if (!el) return [];
+      const info = gapVisualMap[el.id];
+      if (!info || info.status === "none") return [];
+
+      const actions: Array<{
+        key: string;
+        label: string;
+        primary?: boolean;
+        title?: string;
+        onClick: () => void;
+      }> = [];
+
+      if (info.status === "unimplemented") {
+        if (onCopyContract) {
+          actions.push({
+            key: "copy_contract",
+            label: "复制契约",
+            primary: true,
+            title: "复制待开发契约 Markdown",
+            onClick: () => void onCopyContract(el.id),
+          });
+        }
+      } else if (info.status === "aligned" || info.status === "drift") {
+        const isRev = isReversedElement(project, el);
+        const targetDiagId = info.counterpartDiagramId;
+        const targetElId = info.counterpartElementId ?? null;
+        actions.push({
+          key: isRev ? "jump_design" : "jump_code",
+          label: isRev ? "⇄ 看设计图" : "⇄ 看代码图",
+          title: targetDiagId
+            ? isRev
+              ? "跳转到对侧正向设计图"
+              : "跳转到对侧逆向代码图"
+            : "对侧元素尚未投影至画布",
+          onClick: () => {
+            if (targetDiagId) {
+              onActivateDiagram(targetDiagId, targetElId);
+            } else {
+              onNotify(
+                isRev
+                  ? "对侧正向设计元素尚未投影至画布"
+                  : "对侧逆向元素尚未投影至画布"
+              );
+            }
+          },
+        });
+      } else if (info.status === "shadow") {
+        if (onPromoteShadow) {
+          actions.push({
+            key: "promote_shadow",
+            label: "＋ 纳管进设计",
+            primary: true,
+            title: "纳管进正向设计",
+            onClick: () => void onPromoteShadow([el.id], el.name),
+          });
+        }
+      } else if (info.status === "shadow_hub") {
+        const sub = info.subdomain ?? el.tags?.subdomain ?? "";
+        const domainIds = gapReport.shadow_code_items
+          .filter((it) => it.subdomain === sub)
+          .map((it) => it.reversed_element_id);
+        if (onPromoteShadow && domainIds.length > 0) {
+          actions.push({
+            key: "promote_domain",
+            label: "＋ 整域纳管",
+            primary: true,
+            title: `纳管 ${sub} 域 (${domainIds.length} 项)`,
+            onClick: () =>
+              void onPromoteShadow(domainIds, `${sub} 域 (${domainIds.length} 项)`),
+          });
+        }
+        const subDiagId =
+          info.counterpartDiagramId ?? findSubdomainDiagramId(project, el, sub);
+        if (subDiagId) {
+          actions.push({
+            key: "open_subdomain",
+            label: "↳ 看子域图",
+            title: "打开子域详图",
+            onClick: () => onActivateDiagram(subDiagId),
+          });
+        }
+      } else if (info.status === "unimplemented_hub") {
+        const detailDiagId =
+          info.counterpartDiagramId ??
+          findUnimplementedDetailDiagramId(project, el, activeDiagram.id);
+        if (detailDiagId) {
+          actions.push({
+            key: "expand_unimpl",
+            label: "↳ 展开全部缺口",
+            primary: true,
+            title: "打开未编码缺口详情图",
+            onClick: () => onActivateDiagram(detailDiagId),
+          });
+        }
+      }
+
+      return actions;
+    },
+    [
+      gapVisualMap,
+      onCopyContract,
+      project,
+      onActivateDiagram,
+      onNotify,
+      onPromoteShadow,
+      gapReport.shadow_code_items,
+      activeDiagram.id,
+    ]
+  );
+
+  const selectedSingleCount = flowNodes.filter((n) => n.selected).length;
+  const selectedCanvasElement =
+    selection.type === "node" && selectedSingleCount <= 1
+      ? (() => {
+          const nd = activeDiagram.nodes.find((n) => n.id === selection.nodeId);
+          return nd?.element_id ? (project.elements[nd.element_id] ?? null) : null;
+        })()
+      : null;
+  const selectedGapActions = useMemo(
+    () => resolveGapActionsForElement(selectedCanvasElement),
+    [resolveGapActionsForElement, selectedCanvasElement]
+  );
+
   const ctxNode = contextMenu
     ? (activeDiagram.nodes.find((n) => n.id === contextMenu.nodeId) ?? null)
     : null;
@@ -2177,6 +2322,10 @@ function CanvasInner({
   const ctxChildDiags = ctxNode?.element_id
     ? getChildDiagramsOfElement(project, ctxNode.element_id)
     : [];
+  const ctxGapActions = useMemo(
+    () => resolveGapActionsForElement(ctxElement),
+    [resolveGapActionsForElement, ctxElement]
+  );
 
   const ctxEdge = edgeContextMenu
     ? (activeDiagram.edges.find((e) => e.id === edgeContextMenu.edgeId) ?? null)
@@ -2429,10 +2578,11 @@ function CanvasInner({
         </defs>
       </svg>
 
-      {/* 顶部画布 HUD：左侧情境子图面包屑 + 右侧 ER / 时序图模式胶囊（绝不互相遮挡） */}
+      {/* 顶部画布 HUD：左侧情境子图面包屑 + 右侧快捷动作与模式胶囊（绝不互相遮挡） */}
       {(breadcrumbs.length > 1 ||
         activeDiagram.kind === "entity-relationship" ||
-        activeDiagram.kind === "sequence") && (
+        activeDiagram.kind === "sequence" ||
+        selectedGapActions.length > 0) && (
         <div className="canvas-top-hud">
           {breadcrumbs.length > 1 ? (
             <div className="hierarchy-breadcrumb">
@@ -2501,64 +2651,90 @@ function CanvasInner({
             <div />
           )}
 
-          {/* 顶部 ER 视图模式切换胶囊（概念 ER / 逻辑 ER / 物理 ER / 双名） */}
-          {activeDiagram.kind === "entity-relationship" && (
-            <div className="er-mode-capsule" title="切换 ER 图表示法与命名模式">
-              {(
-                [
-                  ["conceptual", "概念 ER (实体-属性-联系)"],
-                  ["logical", "逻辑 ER (IE)"],
-                  ["physical", "物理 ER"],
-                  ["both", "双名"],
-                ] as Array<[ErDisplayMode, string]>
-              ).map(([mode, label]) => (
-                <button
-                  key={mode}
-                  type="button"
-                  disabled={busy}
-                  className={`er-mode-btn${
-                    effectiveErDisplayMode === mode ? " active" : ""
-                  }`}
-                  onClick={() => {
-                    onExplicitErDisplayMode?.(activeDiagram.id);
-                    void onCommitBatch(`切换 ER 显示模式为 ${label}`, [
-                      {
-                        op: "update_diagram",
-                        id: activeDiagram.id,
-                        er_display_mode: mode,
-                      },
-                    ]);
-                  }}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-          )}
+          <div className="canvas-hud-right">
+            {selectedGapActions.length > 0 && selectedCanvasElement && (
+              <div className="canvas-gap-action-bar">
+                <span className="canvas-gap-action-title">
+                  {resolveDisplayName(
+                    selectedCanvasElement.name,
+                    selectedCanvasElement.logical_name,
+                    namingMode
+                  )}
+                </span>
+                {selectedGapActions.map((act) => (
+                  <button
+                    key={act.key}
+                    type="button"
+                    disabled={busy}
+                    className={`qe-btn${act.primary ? " primary" : ""}`}
+                    title={act.title}
+                    onClick={act.onClick}
+                  >
+                    {act.label}
+                  </button>
+                ))}
+              </div>
+            )}
 
-          {/* 顶部时序图消息序号模式切换胶囊 */}
-          {activeDiagram.kind === "sequence" && (
-            <div className="er-mode-capsule" title="切换时序图消息序号格式">
-              {(
-                [
-                  ["hierarchical", "层级序号 (1.1)"],
-                  ["flat", "顺序号 (1,2)"],
-                  ["none", "无序号"],
-                ] as Array<[SequenceNumberingMode, string]>
-              ).map(([mode, label]) => (
-                <button
-                  key={mode}
-                  type="button"
-                  className={`er-mode-btn${
-                    seqNumberingMode === mode ? " active" : ""
-                  }`}
-                  onClick={() => setSeqNumberingMode(mode)}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-          )}
+            {/* 顶部 ER 视图模式切换胶囊（概念 ER / 逻辑 ER / 物理 ER / 双名） */}
+            {activeDiagram.kind === "entity-relationship" && (
+              <div className="er-mode-capsule" title="切换 ER 图表示法与命名模式">
+                {(
+                  [
+                    ["conceptual", "概念 ER (实体-属性-联系)"],
+                    ["logical", "逻辑 ER (IE)"],
+                    ["physical", "物理 ER"],
+                    ["both", "双名"],
+                  ] as Array<[ErDisplayMode, string]>
+                ).map(([mode, label]) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    disabled={busy}
+                    className={`er-mode-btn${
+                      effectiveErDisplayMode === mode ? " active" : ""
+                    }`}
+                    onClick={() => {
+                      onExplicitErDisplayMode?.(activeDiagram.id);
+                      void onCommitBatch(`切换 ER 显示模式为 ${label}`, [
+                        {
+                          op: "update_diagram",
+                          id: activeDiagram.id,
+                          er_display_mode: mode,
+                        },
+                      ]);
+                    }}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {/* 顶部时序图消息序号模式切换胶囊 */}
+            {activeDiagram.kind === "sequence" && (
+              <div className="er-mode-capsule" title="切换时序图消息序号格式">
+                {(
+                  [
+                    ["hierarchical", "层级序号 (1.1)"],
+                    ["flat", "顺序号 (1,2)"],
+                    ["none", "无序号"],
+                  ] as Array<[SequenceNumberingMode, string]>
+                ).map(([mode, label]) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    className={`er-mode-btn${
+                      seqNumberingMode === mode ? " active" : ""
+                    }`}
+                    onClick={() => setSeqNumberingMode(mode)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -2726,25 +2902,29 @@ function CanvasInner({
         </div>
       )}
 
-      {/* 右下角浮动布局、Coverage Lens 与缩放控制条 */}
+      {/* 右下角浮动布局、三态透镜与缩放控制条 */}
       <div className="canvas-controls">
         <div className="float-pill">
-          <button
-            className={`float-pill-btn${coverageLens ? " active" : ""}`}
-            style={
-              coverageLens
-                ? {
-                    background: "var(--accent-soft)",
-                    color: "var(--accent-text)",
-                    fontWeight: 600,
-                  }
-                : undefined
-            }
-            onClick={onToggleCoverageLens}
-            title="开启/关闭需求覆盖透视镜 (Coverage Lens)"
-          >
-            <span>覆盖透视</span>
-          </button>
+          <div className="lens-seg" role="group" aria-label="画布视觉透镜">
+            {(
+              [
+                ["off", "标准"],
+                ["req", "需求"],
+                ...(gapReport.summary.has_reversed_layer
+                  ? ([["diff", "代码差距"]] as const)
+                  : []),
+              ] as Array<[CanvasLensMode, string]>
+            ).map(([mode, label]) => (
+              <button
+                key={mode}
+                type="button"
+                className={`lens-seg-btn${lensMode === mode ? " active" : ""}`}
+                onClick={() => onChangeLensMode(mode)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
           <div className="divider-v" style={{ margin: "0 2px" }} />
           <button
             className="float-pill-btn"
@@ -2803,6 +2983,20 @@ function CanvasInner({
           style={{ left: contextMenu.x, top: contextMenu.y }}
           onClick={(ev) => ev.stopPropagation()}
         >
+          {ctxGapActions.map((act) => (
+            <button
+              key={act.key}
+              className={`qe-btn canvas-menu-item${act.primary ? " primary" : ""}`}
+              disabled={busy}
+              onClick={() => {
+                setContextMenu(null);
+                act.onClick();
+              }}
+            >
+              {act.label}
+            </button>
+          ))}
+          {ctxGapActions.length > 0 && <div className="menu-sep" />}
           {ctxChildDiags.map((sd) => (
             <button
               key={sd.id}

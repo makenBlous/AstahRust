@@ -70,17 +70,8 @@ export function BottomDrawer({
               <div style={{ minWidth: 0 }}>
                 <div style={{ fontWeight: 600, fontSize: 12 }}>
                   {journals[0]
-                    ? `最近事务：${journals[0].summary}`
-                    : "当前会话尚无已提交的事务日志"}
-                </div>
-                <div
-                  style={{
-                    fontSize: 11,
-                    color: "var(--text-secondary)",
-                    marginTop: 2,
-                  }}
-                >
-                  所有人类编辑、AI MCP 批量写入与三阶脚手架均留存前置快照，支持整批原子回滚。
+                    ? `最近变更：${journals[0].summary}`
+                    : "暂无变更记录"}
                 </div>
               </div>
               <button
@@ -100,7 +91,7 @@ export function BottomDrawer({
                   padding: "8px 2px",
                 }}
               >
-                暂无变更记录。尝试编辑模型属性、拖拽节点或执行三阶脚手架。
+                暂无变更记录
               </div>
             ) : (
               <div className="log-list">
@@ -175,7 +166,7 @@ export function BottomDrawer({
               fontWeight: 600,
             }}
           >
-            ✓ 全量 10 类正反向需求追溯与模型工程规则校验全部通过！
+            ✓ 模型规则校验全部通过
           </div>
         ) : (
           issues.map((issue, idx) => (

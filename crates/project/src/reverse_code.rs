@@ -26,7 +26,11 @@ use astahrust_model::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::gap_analysis::{is_reversed_core_kind, is_reversed_element, is_reversed_package};
+use crate::gap_analysis::{
+    is_design_codable_kind, is_gap_summary_node, is_reversed_core_kind, is_reversed_element,
+    is_reversed_package,
+};
+use crate::gap_visual::{prune_gap_visual_diagrams, rebuild_gap_visual_diagrams};
 use crate::java_code::{
     collect_java_files_recursive, infer_multiplicity_from_type, is_builtin_scalar_or_jdk,
     normalize_java_type_str, semantic_kind_to_node_type, simplify_type_fqn, skip_ws,
@@ -209,6 +213,16 @@ pub fn reverse_java_sql_into_project(
                 doc.open_diagram_ids.push(l0_id.clone());
             }
         }
+    }
+
+    // 若存在正向设计元素，重建双空间可视化差距图（80_gap_views）
+    let has_design_elements = doc.elements.values().any(|el| {
+        !is_reversed_element(doc, el)
+            && !is_gap_summary_node(el)
+            && is_design_codable_kind(el.kind)
+    });
+    if has_design_elements {
+        rebuild_gap_visual_diagrams(doc);
     }
 
     doc.validate_invariants()
@@ -5121,6 +5135,7 @@ impl PreservedReverseCache {
 }
 
 fn extract_and_prune_reversed_layer(doc: &mut ProjectDocument) -> PreservedReverseCache {
+    prune_gap_visual_diagrams(doc);
     let mut cache = PreservedReverseCache::default();
 
     let old_rev_pkg_ids: HashSet<String> = doc
@@ -5502,6 +5517,7 @@ pub fn auto_bridge_design_and_reversed(doc: &mut ProjectDocument) -> usize {
         .values()
         .filter(|el| {
             !is_reversed_element(doc, el)
+                && !is_gap_summary_node(el)
                 && matches!(
                     el.kind,
                     SemanticKind::Class
@@ -5997,6 +6013,8 @@ pub fn promote_shadow_elements_to_design(
     if promoted_count == 0 {
         return Ok((0, None));
     }
+
+    rebuild_gap_visual_diagrams(&mut working);
 
     working
         .validate_invariants()

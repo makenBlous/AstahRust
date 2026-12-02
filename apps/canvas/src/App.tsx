@@ -55,8 +55,12 @@ import { TopBar } from "./components/TopBar";
 import {
   BUILTIN_REQ_VIEW_ID,
   buildDeleteElementOp,
+  buildDesignContractMarkdown,
   buildRemoveNodePresentationOp,
+  findDefaultGapDiagramId,
+  isGapViewDiagram,
   resolveDisplayName,
+  type CanvasLensMode,
   type PaletteActionDef,
   type PaletteItem,
   type ToolboxItem,
@@ -166,7 +170,7 @@ export function App() {
   const [bottomVisible, setBottomVisible] = useState(false);
   const [bottomTab, setBottomTab] = useState<DrawerTab>("agent");
   const [focusMode, setFocusMode] = useState(false);
-  const [coverageLens, setCoverageLens] = useState(false);
+  const [lensMode, setLensMode] = useState<CanvasLensMode>("off");
 
   const [reqSubTab, setReqSubTab] = useState<ReqSubTabKey>("split");
   const [glossaryOpen, setGlossaryOpen] = useState(false);
@@ -185,7 +189,7 @@ export function App() {
   const [scaffoldOpen, setScaffoldOpen] = useState(false);
   const [codeGovernanceOpen, setCodeGovernanceOpen] = useState(false);
   const [codeGovernanceTab, setCodeGovernanceTab] =
-    useState<CodeGovernanceTab>("gap");
+    useState<CodeGovernanceTab>("reverse");
   const [createDiagramModalRequest, setCreateDiagramModalRequest] = useState<{
     nonce: number;
     ownerPackageId?: string | null;
@@ -234,6 +238,7 @@ export function App() {
     });
     setSelection({ type: "none" });
     setActiveTool(null);
+    setLensMode("off");
   }, []);
 
   const applySessionUpdate = useCallback(
@@ -297,20 +302,23 @@ export function App() {
       setActiveTabBySession((prev) => ({ ...prev, [activeSessionId]: tabId }));
       setActiveTool(null);
 
-      if (tabId !== BUILTIN_REQ_VIEW_ID && highlightElementId) {
-        const diag = snapshot.project.diagrams[tabId];
-        const node = diag?.nodes.find((n) => n.element_id === highlightElementId);
-        if (node) {
-          setSelection({
-            type: "node",
-            nodeId: node.id,
-            elementId: highlightElementId,
-          });
-          setFocusNodeRequest({ nodeId: node.id, nonce: Date.now() });
-          return;
-        }
-      }
       if (tabId !== BUILTIN_REQ_VIEW_ID) {
+        const diag = snapshot.project.diagrams[tabId];
+        if (isGapViewDiagram(snapshot.project, diag)) {
+          setLensMode("diff");
+        }
+        if (highlightElementId) {
+          const node = diag?.nodes.find((n) => n.element_id === highlightElementId);
+          if (node) {
+            setSelection({
+              type: "node",
+              nodeId: node.id,
+              elementId: highlightElementId,
+            });
+            setFocusNodeRequest({ nodeId: node.id, nonce: Date.now() });
+            return;
+          }
+        }
         setSelection({ type: "none" });
       }
     },
@@ -811,6 +819,75 @@ export function App() {
     [snapshot, applySessionUpdate, showToast]
   );
 
+  const handleOpenGapDiagram = useCallback(() => {
+    if (!snapshot) return;
+    const gapDiagId = findDefaultGapDiagramId(snapshot.project);
+    if (gapDiagId) {
+      activateTab(gapDiagId);
+      setLensMode("diff");
+    } else {
+      setLensMode("diff");
+      showToast("已切换至代码差距透视视图");
+    }
+  }, [snapshot, activateTab, showToast]);
+
+  const handlePromoteShadowFromCanvas = useCallback(
+    async (reversedElementIds: string[], label?: string) => {
+      if (reversedElementIds.length === 0) return;
+      await handlePromoteShadowToDesign(reversedElementIds, null, true);
+      showToast(
+        label
+          ? `已纳管 ${label} 进正向设计`
+          : `已纳管 ${reversedElementIds.length} 项进正向设计`
+      );
+    },
+    [handlePromoteShadowToDesign, showToast]
+  );
+
+  const handleCopyContractFromCanvas = useCallback(
+    async (elementId: string) => {
+      if (!snapshot) return;
+      const el = snapshot.project.elements[elementId];
+      if (!el) return;
+      const existingGap = snapshot.gap_report.unimplemented_designs.find(
+        (g) => g.design_element_id === elementId
+      );
+      const pkg = el.package_id
+        ? snapshot.project.packages.find((p) => p.id === el.package_id)
+        : undefined;
+      const reqCodes = el.requirement_ids
+        .map((rid) => snapshot.project.requirements[rid]?.code)
+        .filter((c): c is string => Boolean(c));
+      const fallbackGap = {
+        design_element_id: el.id,
+        name: el.name,
+        logical_name: el.logical_name ?? null,
+        kind: el.kind,
+        package_name: pkg ? pkg.logical_name || pkg.name : "(未分包)",
+        requirement_ids: [...el.requirement_ids],
+        requirement_codes: reqCodes,
+        expected_operation_count: el.operations.length,
+        expected_column_count: el.columns.length,
+        diagram_ids: [],
+      };
+      const md = buildDesignContractMarkdown(
+        snapshot.project,
+        existingGap ?? fallbackGap
+      );
+      try {
+        if (navigator.clipboard) {
+          await navigator.clipboard.writeText(md);
+          showToast(`已复制「${el.name}」契约 Markdown`);
+        } else {
+          showToast("当前环境不支持剪贴板写入");
+        }
+      } catch (err) {
+        showToast(`复制失败: ${formatRpcError(err)}`);
+      }
+    },
+    [snapshot, showToast]
+  );
+
   // 订阅后端事件推送（外部 MCP 修改、校验刷新、原生桌面菜单）
   const menuHandlerRef = useRef<(actionId: string) => void>(() => {});
   menuHandlerRef.current = (actionId: string) => {
@@ -882,7 +959,7 @@ export function App() {
         setBottomVisible((v) => !v);
         break;
       case "view:toggle_coverage_lens":
-        setCoverageLens((v) => !v);
+        setLensMode((m) => (m === "req" ? "off" : "req"));
         break;
       case "view:toggle_theme":
         setTheme((t) => (t === "light" ? "dark" : "light"));
@@ -894,9 +971,7 @@ export function App() {
         if (activeDiagram) void handleRunLayout(activeDiagram.id, false);
         break;
       case "agent:sync_code":
-        setCodeGovernanceTab(
-          snapshot?.gap_report.summary.has_reversed_layer ? "gap" : "export"
-        );
+        setCodeGovernanceTab("sync");
         setCodeGovernanceOpen(true);
         break;
       case "agent:open_mcp_info":
@@ -1090,19 +1165,24 @@ export function App() {
         detail: "由后端生成自包含矢量 SVG",
       },
       {
-        id: "code_gap",
-        label: "设计与现状差距分析 (Design ↔ As-Is)...",
-        detail: "检查设计落地率、未编码缺口、野生代码与已映射契约偏离",
+        id: "open_gap_diagram",
+        label: "打开设计与代码全景差距图",
+        detail: "跳转 80_gap_views 差距图并开启代码差距透镜",
       },
       {
         id: "code_reverse",
-        label: "挂载/刷新代码现状逆向 (90_code_reality)...",
-        detail: "扫描本地 Java + SQL 仓幂等合入当前项目并自动桥接设计元素",
+        label: "代码与模型：代码逆向...",
+        detail: "扫描本地 Java + SQL 目录并合入 90_code_reality",
       },
       {
         id: "code_export",
-        label: "导出纯净 Java 代码模块与漂移同步...",
-        detail: "生成零构建配置污染的纯 Java 21 源码或检查局部结构漂移",
+        label: "代码与模型：Java 导出...",
+        detail: "从正向设计导出 .java 源码文件",
+      },
+      {
+        id: "code_sync",
+        label: "代码与模型：结构同步...",
+        detail: "检查源码与模型的结构差异并同步到类图",
       },
       {
         id: "rollback",
@@ -1137,7 +1217,7 @@ export function App() {
           if (activeDiagram) void handleRunLayout(activeDiagram.id, true);
           break;
         case "toggle_lens":
-          setCoverageLens((v) => !v);
+          setLensMode((m) => (m === "req" ? "off" : "req"));
           break;
         case "toggle_theme":
           setTheme((t) => (t === "light" ? "dark" : "light"));
@@ -1163,9 +1243,8 @@ export function App() {
         case "export_svg":
           void handleExportDiagram("svg");
           break;
-        case "code_gap":
-          setCodeGovernanceTab("gap");
-          setCodeGovernanceOpen(true);
+        case "open_gap_diagram":
+          handleOpenGapDiagram();
           break;
         case "code_reverse":
           setCodeGovernanceTab("reverse");
@@ -1173,6 +1252,10 @@ export function App() {
           break;
         case "code_export":
           setCodeGovernanceTab("export");
+          setCodeGovernanceOpen(true);
+          break;
+        case "code_sync":
+          setCodeGovernanceTab("sync");
           setCodeGovernanceOpen(true);
           break;
         case "rollback":
@@ -1250,9 +1333,18 @@ export function App() {
         focusMode={focusMode}
         theme={theme}
         namingMode={namingMode}
+        hasReversedLayer={snapshot.gap_report.summary.has_reversed_layer}
+        designRealizationRate={Math.round(
+          snapshot.gap_report.summary.design_realization_rate * 100
+        )}
         onChangeNamingMode={(mode) => {
           setExplicitErDiagrams({});
           setNamingMode(mode);
+        }}
+        onOpenGapDiagram={handleOpenGapDiagram}
+        onOpenCodeSettings={() => {
+          setCodeGovernanceTab("reverse");
+          setCodeGovernanceOpen(true);
         }}
         onSwitchSession={(sid) => void handleSwitchSession(sid)}
         onOpenProject={() => void handleOpenProject()}
@@ -1282,69 +1374,6 @@ export function App() {
           setTheme((t) => (t === "light" ? "dark" : "light"))
         }
       />
-
-      {!focusMode && (
-        <div className="workbench-gov-strip">
-          <div className="workbench-gov-strip-left">
-            <span className="workbench-gov-tag">反黑盒代码治理</span>
-            {snapshot.gap_report.summary.has_reversed_layer ? (
-              <span className="workbench-gov-live-pill">
-                设计落地{" "}
-                {Math.round(
-                  snapshot.gap_report.summary.design_realization_rate * 100
-                )}
-                % · 待编码{" "}
-                {snapshot.gap_report.summary.design_unimplemented_count} · 野生代码{" "}
-                {snapshot.gap_report.summary.reversed_shadow_count}
-              </span>
-            ) : (
-              <span className="workbench-gov-hint">
-                挂载代码现状 (90_code_reality) / 正逆向双空间差距分析 / 导出纯净 Java 21 模块（支持 Ctrl+Z 回滚）
-              </span>
-            )}
-          </div>
-          <div className="workbench-gov-strip-actions">
-            <button
-              type="button"
-              className={`workbench-gov-btn${
-                snapshot.gap_report.summary.has_reversed_layer ? " primary" : ""
-              }`}
-              onClick={() => {
-                setCodeGovernanceTab("gap");
-                setCodeGovernanceOpen(true);
-              }}
-              title="查看正向设计与代码现状的四维差距分析及野生代码纳管"
-            >
-              <Icon name="class" size={12} />
-              <span>设计与现状差距分析</span>
-            </button>
-            <button
-              type="button"
-              className={`workbench-gov-btn${
-                !snapshot.gap_report.summary.has_reversed_layer ? " primary" : ""
-              }`}
-              onClick={() => {
-                setCodeGovernanceTab("reverse");
-                setCodeGovernanceOpen(true);
-              }}
-              title="扫描 Java + SQL 源码并幂等刷新当前项目的 90_code_reality 空间"
-            >
-              <span>刷新代码现状逆向</span>
-            </button>
-            <button
-              type="button"
-              className="workbench-gov-btn"
-              onClick={() => {
-                setCodeGovernanceTab("export");
-                setCodeGovernanceOpen(true);
-              }}
-              title="导出零构建配置污染的纯净 Java 21 代码模块或局部同步"
-            >
-              <span>导出 Java 模块</span>
-            </button>
-          </div>
-        </div>
-      )}
 
       <main className="workspace-body">
         <LeftSidebar
@@ -1434,10 +1463,11 @@ export function App() {
             <CanvasWorkspace
               project={project}
               traceability={snapshot.traceability}
+              gapReport={snapshot.gap_report}
               activeDiagram={activeDiagram}
               selection={selection}
               activeTool={activeTool}
-              coverageLens={coverageLens}
+              lensMode={lensMode}
               namingMode={namingMode}
               erModeExplicit={Boolean(explicitErDiagrams[activeDiagram.id])}
               busy={busy}
@@ -1448,7 +1478,9 @@ export function App() {
                 setExplicitErDiagrams((prev) => ({ ...prev, [diagId]: true }))
               }
               onCancelTool={() => setActiveTool(null)}
-              onToggleCoverageLens={() => setCoverageLens((v) => !v)}
+              onChangeLensMode={setLensMode}
+              onPromoteShadow={handlePromoteShadowFromCanvas}
+              onCopyContract={handleCopyContractFromCanvas}
               onCommitBatch={handleCommitBatchVoid}
               onMoveNodes={handleMoveNodes}
               onRunLayout={handleRunLayout}
@@ -1483,13 +1515,14 @@ export function App() {
           hidden={focusMode || !rightVisible}
           project={project}
           traceability={snapshot.traceability}
+          gapReport={snapshot.gap_report}
           activeTabId={activeTabId}
           activeDiagram={activeDiagram}
           selection={selection}
-          coverageLens={coverageLens}
+          lensMode={lensMode}
           namingMode={namingMode}
           busy={busy}
-          onToggleCoverageLens={() => setCoverageLens((v) => !v)}
+          onChangeLensMode={setLensMode}
           onExplicitErDisplayMode={(diagId) =>
             setExplicitErDiagrams((prev) => ({ ...prev, [diagId]: true }))
           }
@@ -1516,7 +1549,7 @@ export function App() {
           onCommitBatch={handleCommitBatchVoid}
           onPromoteShadow={async (ids) => {
             await handlePromoteShadowToDesign(ids, null, true);
-            showToast("已将野生代码纳管进正向设计，支持 Ctrl+Z 回滚");
+            showToast(`已纳管 ${ids.length} 项进正向设计`);
           }}
           onNotify={showToast}
         />
@@ -1557,11 +1590,10 @@ export function App() {
         open={codeGovernanceOpen}
         initialTab={codeGovernanceTab}
         project={project}
-        gapReport={snapshot.gap_report}
         busy={busy}
         onClose={() => setCodeGovernanceOpen(false)}
         onReverseSessionCodebase={handleReverseSessionCodebase}
-        onPromoteShadow={handlePromoteShadowToDesign}
+        onOpenGapDiagram={handleOpenGapDiagram}
         onOpenDiagram={(diagramId, highlightElementId) =>
           activateTab(diagramId, highlightElementId)
         }

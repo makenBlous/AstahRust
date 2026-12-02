@@ -20,6 +20,8 @@ import {
   resolveDisplayName,
   resolveSecondaryName,
   stripLeadingCode,
+  type CanvasLensMode,
+  type NodeGapVisualInfo,
 } from "../../store/workbenchHelpers";
 import type {
   DiagramDocument,
@@ -47,7 +49,8 @@ export interface PolymorphicNodeData extends Record<string, unknown> {
   namingMode?: NamingMode;
   isFrameOnly?: boolean;
   childDiagrams: DiagramDocument[];
-  coverageLens: boolean;
+  lensMode: CanvasLensMode;
+  gapInfo?: NodeGapVisualInfo;
   traceRowMap: Record<string, TraceabilityRow>;
   isLinkSource: boolean;
   activations?: LifelineActivationSlice[];
@@ -288,7 +291,8 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
     namingMode: rawNamingMode,
     isFrameOnly,
     childDiagrams,
-    coverageLens,
+    lensMode,
+    gapInfo,
     traceRowMap,
     isLinkSource,
     activations,
@@ -327,7 +331,21 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
       : "";
   const tint = presentation.view.color_token || "default";
   const isOrphanWithLens =
-    coverageLens && element !== null && element.requirement_ids.length === 0;
+    lensMode === "req" && element !== null && element.requirement_ids.length === 0;
+  const diffGapStatus =
+    lensMode === "diff" && gapInfo && gapInfo.status !== "none"
+      ? gapInfo.status
+      : null;
+  const diffGapClass =
+    diffGapStatus === "aligned"
+      ? " gap-aligned"
+      : diffGapStatus === "unimplemented" || diffGapStatus === "unimplemented_hub"
+        ? " gap-unimplemented"
+        : diffGapStatus === "drift"
+          ? " gap-drift"
+          : diffGapStatus === "shadow" || diffGapStatus === "shadow_hub"
+            ? " gap-shadow"
+            : "";
 
   const nodeW = resizingSize?.w ?? presentation.w;
   const nodeH = resizingSize?.h ?? presentation.h;
@@ -751,7 +769,42 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
   };
 
   const renderCoverageBadge = () => {
-    if (!coverageLens || !element) return null;
+    if (!element) return null;
+    if (lensMode === "diff" && gapInfo && diffGapStatus) {
+      if (diffGapStatus === "aligned") {
+        return (
+          <span className="gap-pill aligned" title="设计与代码已关联">
+            ✓
+          </span>
+        );
+      }
+      if (diffGapStatus === "unimplemented" || diffGapStatus === "unimplemented_hub") {
+        return (
+          <span className="gap-pill unimplemented" title="设计尚未在代码侧实现">
+            待编码
+          </span>
+        );
+      }
+      if (diffGapStatus === "drift") {
+        return (
+          <span
+            className="gap-pill drift"
+            title={`契约差异：缺失 ${gapInfo.missingItems.length} / 新增 ${gapInfo.extraItems.length}`}
+          >
+            ≠ -{gapInfo.missingItems.length}/+{gapInfo.extraItems.length}
+          </span>
+        );
+      }
+      if (diffGapStatus === "shadow" || diffGapStatus === "shadow_hub") {
+        return (
+          <span className="gap-pill shadow" title="尚未纳管进正向设计">
+            未纳管
+          </span>
+        );
+      }
+      return null;
+    }
+    if (lensMode !== "req") return null;
     if (
       element.kind === "note" ||
       element.kind === "text" ||
@@ -2480,11 +2533,42 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
     );
   };
 
+  const renderDriftPopover = () => {
+    if (diffGapStatus !== "drift" || !gapInfo) return null;
+    const missPreview = gapInfo.missingItems.slice(0, 4);
+    const extraPreview = gapInfo.extraItems.slice(0, 4);
+    if (missPreview.length === 0 && extraPreview.length === 0) return null;
+    return (
+      <div className="gap-drift-popover" aria-hidden="true">
+        {missPreview.map((item, idx) => (
+          <div key={`m-${idx}`} className="gap-drift-line missing">
+            - {item}
+          </div>
+        ))}
+        {gapInfo.missingItems.length > 4 && (
+          <div className="gap-drift-more">
+            +{gapInfo.missingItems.length - 4} 项缺失
+          </div>
+        )}
+        {extraPreview.map((item, idx) => (
+          <div key={`e-${idx}`} className="gap-drift-line extra">
+            + {item}
+          </div>
+        ))}
+        {gapInfo.extraItems.length > 4 && (
+          <div className="gap-drift-more">
+            +{gapInfo.extraItems.length - 4} 项新增
+          </div>
+        )}
+      </div>
+    );
+  };
+
   return (
     <div
       className={`diagram-node ${extraClass}${selected ? " selected" : ""}${
         isLinkSource ? " link-source" : ""
-      }${isOrphanWithLens ? " coverage-orphan" : ""}${
+      }${isOrphanWithLens ? " coverage-orphan" : ""}${diffGapClass}${
         element?.agent_added ? " agent-added" : ""
       }`}
       data-tint={tint}
@@ -2583,6 +2667,7 @@ export function PolymorphicNode({ data, selected }: NodeProps<ModelingFlowNode>)
         </span>
       )}
       {renderCoverageBadge()}
+      {renderDriftPopover()}
 
       {childDiagrams.length > 0 && (
         <button

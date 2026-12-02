@@ -3545,3 +3545,318 @@ export function buildDesignContractMarkdown(
 
   return lines.join("\n");
 }
+
+/** 画布三态视觉透镜模式：标准 / 需求覆盖 / 代码差距 */
+export type CanvasLensMode = "off" | "req" | "diff";
+
+/** 画布节点差距视觉态 */
+export type NodeGapStatus =
+  | "none"
+  | "aligned"
+  | "unimplemented"
+  | "drift"
+  | "shadow"
+  | "unimplemented_hub"
+  | "shadow_hub";
+
+export interface NodeGapVisualInfo {
+  status: NodeGapStatus;
+  missingItems: string[];
+  extraItems: string[];
+  counterpartDiagramId?: string;
+  counterpartElementId?: string;
+  subdomain?: string;
+}
+
+const EMPTY_NODE_GAP_INFO: NodeGapVisualInfo = {
+  status: "none",
+  missingItems: [],
+  extraItems: [],
+};
+
+/** 判断包是否属于差距视图包（80_gap_views 或其子包） */
+export function isGapViewPackage(
+  doc: ProjectDocument,
+  pkg: PackageNode | null | undefined
+): boolean {
+  if (!pkg) return false;
+  if (pkg.name === "80_gap_views") return true;
+  const pkgMap = new Map<string, PackageNode>();
+  for (const p of doc.packages ?? []) {
+    pkgMap.set(p.id, p);
+  }
+  const visited = new Set<string>([pkg.id]);
+  let cur = pkg.parent_id ?? null;
+  while (cur) {
+    if (visited.has(cur)) break;
+    visited.add(cur);
+    const parent = pkgMap.get(cur);
+    if (!parent) break;
+    if (parent.name === "80_gap_views") return true;
+    cur = parent.parent_id ?? null;
+  }
+  return false;
+}
+
+/** 判断图表是否隶属于 80_gap_views 包 */
+export function isGapViewDiagram(
+  doc: ProjectDocument,
+  diag: DiagramDocument | null | undefined
+): boolean {
+  if (!diag?.owner_package_id) return false;
+  const pkg = (doc.packages ?? []).find((p) => p.id === diag.owner_package_id);
+  return isGapViewPackage(doc, pkg);
+}
+
+/** 查找 80_gap_views 下默认全景差距图（优先 L0_设计与代码全景对照图，否则取首张差距图） */
+export function findDefaultGapDiagramId(doc: ProjectDocument): string | null {
+  const gapDiags = Object.values(doc.diagrams ?? {}).filter((d) =>
+    isGapViewDiagram(doc, d)
+  );
+  if (gapDiags.length === 0) return null;
+  const exact =
+    gapDiags.find((d) => d.name === "L0_设计与代码全景对照图") ??
+    gapDiags.find((d) => d.name.includes("全景对照")) ??
+    gapDiags.find((d) => d.level === "L0") ??
+    gapDiags[0];
+  return exact?.id ?? null;
+}
+
+/** 为 L0 野生子域 Hub 节点查找对应的子域详情图 */
+export function findSubdomainDiagramId(
+  doc: ProjectDocument,
+  element: SemanticElement,
+  subdomain?: string
+): string | null {
+  const taggedTarget = element.tags?.target_diagram_id;
+  if (taggedTarget && doc.diagrams?.[taggedTarget]) {
+    return taggedTarget;
+  }
+  const child = getChildDiagramsOfElement(doc, element.id)[0];
+  if (child) return child.id;
+
+  const targetSub = (subdomain ?? element.tags?.subdomain ?? "").trim().toLowerCase();
+  if (!targetSub) return null;
+
+  const reversedDiags = Object.values(doc.diagrams ?? {}).filter((d) =>
+    isReversedDiagram(doc, d)
+  );
+  for (const diag of reversedDiags) {
+    const ownerPkg = diag.owner_package_id
+      ? (doc.packages ?? []).find((p) => p.id === diag.owner_package_id)
+      : undefined;
+    const pkgName = (ownerPkg?.name ?? "").toLowerCase();
+    const diagName = diag.name.toLowerCase();
+    if (
+      pkgName === targetSub ||
+      pkgName.includes(targetSub) ||
+      diagName.includes(targetSub)
+    ) {
+      return diag.id;
+    }
+  }
+  return null;
+}
+
+/** 为 L0 待编码 Hub 节点查找关联的缺口详情子图 */
+export function findUnimplementedDetailDiagramId(
+  doc: ProjectDocument,
+  element: SemanticElement,
+  currentDiagramId?: string
+): string | null {
+  const taggedTarget = element.tags?.target_diagram_id;
+  if (taggedTarget && doc.diagrams?.[taggedTarget]) {
+    return taggedTarget;
+  }
+  const child = getChildDiagramsOfElement(doc, element.id)[0];
+  if (child) return child.id;
+
+  const gapDiags = Object.values(doc.diagrams ?? {}).filter(
+    (d) => isGapViewDiagram(doc, d) && d.id !== currentDiagramId
+  );
+  const match =
+    gapDiags.find((d) => d.name.includes("未编码") || d.name.includes("缺口")) ??
+    gapDiags[0];
+  return match?.id ?? null;
+}
+
+/** 批量计算项目内所有语义元素的画布差距视觉态映射 */
+export function buildNodeGapVisualMap(
+  doc: ProjectDocument,
+  gapReport: ArchitectureGapReport
+): Record<string, NodeGapVisualInfo> {
+  const result: Record<string, NodeGapVisualInfo> = {};
+  const elemDiagIndex = buildElementDiagramIndex(doc);
+
+  const unimplementedSet = new Set(
+    gapReport.unimplemented_designs.map((u) => u.design_element_id)
+  );
+  const shadowByElId = new Map<string, ShadowCodeItem>();
+  for (const item of gapReport.shadow_code_items) {
+    shadowByElId.set(item.reversed_element_id, item);
+  }
+
+  const designDriftMap = new Map<string, MappedContractDrift>();
+  const reversedDriftMap = new Map<string, MappedContractDrift[]>();
+  for (const drift of gapReport.contract_drifts) {
+    designDriftMap.set(drift.design_element_id, drift);
+    for (const rid of drift.reversed_element_ids) {
+      const list = reversedDriftMap.get(rid) ?? [];
+      list.push(drift);
+      reversedDriftMap.set(rid, list);
+    }
+  }
+
+  // 建立逆向元素 -> 正向设计元素反向索引，便于从逆向图直跳设计图
+  const reversedToDesignIds = new Map<string, string[]>();
+  for (const el of Object.values(doc.elements ?? {})) {
+    if (isReversedElement(doc, el)) continue;
+    for (const rid of el.realized_by_ids ?? []) {
+      const list = reversedToDesignIds.get(rid) ?? [];
+      list.push(el.id);
+      reversedToDesignIds.set(rid, list);
+    }
+  }
+
+  const pickDiagramForElement = (
+    preferredIds: string[] | undefined,
+    elementId: string | undefined
+  ): string | undefined => {
+    const validPref = preferredIds?.find((id) => Boolean(doc.diagrams?.[id]));
+    if (validPref) return validPref;
+    if (!elementId) return undefined;
+    return elemDiagIndex[elementId]?.[0];
+  };
+
+  for (const el of Object.values(doc.elements ?? {})) {
+    const gapRole = el.tags?.gap_role;
+    if (gapRole === "unimplemented_hub") {
+      result[el.id] = {
+        status: "unimplemented_hub",
+        missingItems: [],
+        extraItems: [],
+        counterpartDiagramId: findUnimplementedDetailDiagramId(doc, el) ?? undefined,
+      };
+      continue;
+    }
+    if (gapRole === "shadow_hub") {
+      const subdomain = el.tags?.subdomain?.trim() || undefined;
+      result[el.id] = {
+        status: "shadow_hub",
+        missingItems: [],
+        extraItems: [],
+        subdomain,
+        counterpartDiagramId: findSubdomainDiagramId(doc, el, subdomain) ?? undefined,
+      };
+      continue;
+    }
+
+    if (isNonDesignAnnotationKind(el.kind)) {
+      continue;
+    }
+
+    if (unimplementedSet.has(el.id)) {
+      result[el.id] = {
+        status: "unimplemented",
+        missingItems: [],
+        extraItems: [],
+      };
+      continue;
+    }
+
+    const designDrift = designDriftMap.get(el.id);
+    if (designDrift) {
+      const counterpartId = designDrift.reversed_element_ids[0];
+      result[el.id] = {
+        status: "drift",
+        missingItems: [...designDrift.missing_in_code],
+        extraItems: [...designDrift.extra_in_code],
+        counterpartElementId: counterpartId,
+        counterpartDiagramId: pickDiagramForElement(
+          designDrift.reversed_diagram_ids,
+          counterpartId
+        ),
+      };
+      continue;
+    }
+
+    const revDrifts = reversedDriftMap.get(el.id);
+    if (revDrifts && revDrifts.length > 0) {
+      const primary = revDrifts[0];
+      const missingItems = Array.from(
+        new Set(revDrifts.flatMap((d) => d.missing_in_code))
+      );
+      const extraItems = Array.from(
+        new Set(revDrifts.flatMap((d) => d.extra_in_code))
+      );
+      result[el.id] = {
+        status: "drift",
+        missingItems,
+        extraItems,
+        counterpartElementId: primary.design_element_id,
+        counterpartDiagramId: pickDiagramForElement(
+          primary.design_diagram_ids,
+          primary.design_element_id
+        ),
+      };
+      continue;
+    }
+
+    const shadowItem = shadowByElId.get(el.id);
+    if (shadowItem) {
+      result[el.id] = {
+        status: "shadow",
+        missingItems: [],
+        extraItems: [],
+        subdomain: shadowItem.subdomain,
+      };
+      continue;
+    }
+
+    if (!isReversedElement(doc, el)) {
+      const validRevId = (el.realized_by_ids ?? []).find((rid) => {
+        const rev = doc.elements?.[rid];
+        return Boolean(rev && isReversedElement(doc, rev));
+      });
+      if (validRevId) {
+        result[el.id] = {
+          status: "aligned",
+          missingItems: [],
+          extraItems: [],
+          counterpartElementId: validRevId,
+          counterpartDiagramId: elemDiagIndex[validRevId]?.[0],
+        };
+      }
+    } else if (isReversedCoreKind(el.kind) && el.tags?.folded_noise !== "true") {
+      const designIds = reversedToDesignIds.get(el.id) ?? [];
+      const hasReqLink =
+        (el.requirement_ids?.length ?? 0) > 0 ||
+        (el.operations ?? []).some((op) => (op.requirement_ids?.length ?? 0) > 0);
+      if (designIds.length > 0 || hasReqLink) {
+        const primaryDesignId = designIds[0];
+        result[el.id] = {
+          status: "aligned",
+          missingItems: [],
+          extraItems: [],
+          counterpartElementId: primaryDesignId,
+          counterpartDiagramId: primaryDesignId
+            ? elemDiagIndex[primaryDesignId]?.[0]
+            : undefined,
+        };
+      }
+    }
+  }
+
+  return result;
+}
+
+/** 计算单个语义元素的画布差距视觉态 */
+export function resolveNodeGapVisualInfo(
+  doc: ProjectDocument,
+  gapReport: ArchitectureGapReport,
+  element: SemanticElement | null
+): NodeGapVisualInfo {
+  if (!element) return EMPTY_NODE_GAP_INFO;
+  const map = buildNodeGapVisualMap(doc, gapReport);
+  return map[element.id] ?? EMPTY_NODE_GAP_INFO;
+}

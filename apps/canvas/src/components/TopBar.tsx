@@ -21,7 +21,11 @@ export interface TopBarProps {
   focusMode: boolean;
   theme: "light" | "dark";
   namingMode: NamingMode;
+  hasReversedLayer: boolean;
+  designRealizationRate: number;
   onChangeNamingMode: (mode: NamingMode) => void;
+  onOpenGapDiagram: () => void;
+  onOpenCodeSettings: () => void;
   onSwitchSession: (sessionId: string) => void;
   onOpenProject: () => void;
   onCreateProject: () => void;
@@ -49,7 +53,11 @@ export function TopBar({
   focusMode,
   theme,
   namingMode,
+  hasReversedLayer,
+  designRealizationRate,
   onChangeNamingMode,
+  onOpenGapDiagram,
+  onOpenCodeSettings,
   onSwitchSession,
   onOpenProject,
   onCreateProject,
@@ -112,7 +120,7 @@ export function TopBar({
           ref={capsuleRef}
           className={`project-capsule${wsOpen ? " active" : ""}`}
           onClick={() => setWsOpen((v) => !v)}
-          title="点击下拉切换实战测试工程 / 内置演示项目，或打开/新建本地 .json 项目"
+          title="切换或打开项目"
         >
           <span className={`project-dot${activeDirty ? " dirty" : ""}`} />
           <span style={{ fontSize: 10.5, color: "var(--text-muted)", fontWeight: 500 }}>
@@ -161,6 +169,24 @@ export function TopBar({
       </div>
 
       <div className="topbar-right">
+        {hasReversedLayer && (
+          <button
+            type="button"
+            className="top-action-btn"
+            onClick={onOpenGapDiagram}
+            title="打开设计与代码全景差距图"
+          >
+            ⇄ 差距图 {designRealizationRate}%
+          </button>
+        )}
+        <button
+          type="button"
+          className="top-action-btn"
+          onClick={onOpenCodeSettings}
+          title="代码逆向、导出与同步"
+        >
+          代码与模型
+        </button>
         <div
           className="naming-seg"
           role="group"
@@ -243,17 +269,14 @@ export function TopBar({
             top: capsuleRect ? capsuleRect.bottom + 4 : 42,
           }}
         >
-          <div className="ws-pop-title">
-            项目切换下拉菜单（实战测试工程 & 内置演示）
-          </div>
           <div style={{ maxHeight: 320, overflowY: "auto" }}>
             {[
               {
-                groupTitle: "实战测试工程（本地磁盘 .json）",
+                groupTitle: "本地项目",
                 items: sessions.filter((s) => !s.is_demo),
               },
               {
-                groupTitle: "内置演示项目（内存示例）",
+                groupTitle: "内置示例",
                 items: sessions.filter((s) => s.is_demo),
               },
             ]
@@ -314,8 +337,7 @@ export function TopBar({
                               whiteSpace: "nowrap",
                             }}
                           >
-                            {s.file_path ??
-                              "内存会话（另存为后开启 MCP 外部文件同步）"}
+                            {s.file_path ?? "内存项目"}
                           </div>
                         </div>
                         <div

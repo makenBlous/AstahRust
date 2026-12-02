@@ -23,9 +23,11 @@ import {
   isReversedElement,
   normalizeInspectorTab,
   resolveInspectorMode,
+  type CanvasLensMode,
   type InspectorTabKey,
 } from "../store/workbenchHelpers";
 import type {
+  ArchitectureGapReport,
   BatchOp,
   DiagramDocument,
   EdgeRouteStyle,
@@ -50,13 +52,14 @@ export interface RightInspectorProps {
   hidden: boolean;
   project: ProjectDocument;
   traceability: TraceabilityReport;
+  gapReport: ArchitectureGapReport;
   activeTabId: string;
   activeDiagram: DiagramDocument | null;
   selection: WorkbenchSelection;
-  coverageLens: boolean;
+  lensMode: CanvasLensMode;
   namingMode: NamingMode;
   busy: boolean;
-  onToggleCoverageLens: () => void;
+  onChangeLensMode: (mode: CanvasLensMode) => void;
   onExplicitErDisplayMode?: (diagramId: string) => void;
   onSelectRequirement: (reqId: string) => void;
   onJumpToDiagram: (diagramId: string, elementId?: string | null) => void;
@@ -86,13 +89,14 @@ export function RightInspector({
   hidden,
   project,
   traceability,
+  gapReport,
   activeTabId,
   activeDiagram,
   selection,
-  coverageLens,
+  lensMode,
   namingMode,
   busy,
-  onToggleCoverageLens,
+  onChangeLensMode,
   onExplicitErDisplayMode,
   onSelectRequirement,
   onJumpToDiagram,
@@ -1984,19 +1988,39 @@ export function RightInspector({
         !selectedElement.operations.some(
           (op) => (op.requirement_ids?.length ?? 0) > 0
         );
+      const selectedDrift = gapReport.contract_drifts.find(
+        (d) =>
+          d.design_element_id === selectedElement.id ||
+          d.reversed_element_ids.includes(selectedElement.id)
+      );
 
       return (
         <>
+          {selectedDrift && (
+            <div className="inspector-drift-card">
+              <div className="inspector-drift-head">契约差异</div>
+              {selectedDrift.missing_in_code.map((item, idx) => (
+                <div key={`m-${idx}`} className="inspector-drift-line missing">
+                  - {item}
+                </div>
+              ))}
+              {selectedDrift.extra_in_code.map((item, idx) => (
+                <div key={`e-${idx}`} className="inspector-drift-line extra">
+                  + {item}
+                </div>
+              ))}
+            </div>
+          )}
           {isRevEl && (
             <div className="inspector-contract-card" style={{ marginBottom: 8 }}>
               <div
                 className="er-panel-banner"
                 style={{ marginBottom: 6, justifyContent: "space-between" }}
               >
-                <span className="asis-pill">As-Is 代码现状</span>
+                <span className="asis-pill">代码现状</span>
                 {selectedElement.source_path && (
                   <span
-                    className="code-gov-mono-muted"
+                    className="inspector-mono-muted"
                     title={selectedElement.source_path}
                     style={{
                       overflow: "hidden",
@@ -2011,7 +2035,7 @@ export function RightInspector({
               </div>
 
               <div className="field-label" style={{ marginBottom: 4 }}>
-                归属正向设计 ({bridgedDesignElements.length})
+                归属设计 ({bridgedDesignElements.length})
               </div>
               {bridgedDesignElements.length > 0 ? (
                 <div className="bridge-chip-list">
@@ -2024,14 +2048,14 @@ export function RightInspector({
                         className="trace-chip"
                         title={
                           desDiags[0]
-                            ? `跳回正向设计图「${project.diagrams[desDiags[0]]?.name ?? desDiags[0]}」`
-                            : "该正向设计元素尚未投影到画布"
+                            ? `跳转至「${project.diagrams[desDiags[0]]?.name ?? desDiags[0]}」`
+                            : "尚未投影到画布"
                         }
                         onClick={() => {
                           if (desDiags[0]) {
                             onJumpToDiagram(desDiags[0], desEl.id);
                           } else {
-                            onNotify("该正向设计元素尚未投影至画布");
+                            onNotify("该元素尚未投影至画布");
                           }
                         }}
                       >
@@ -2056,9 +2080,7 @@ export function RightInspector({
                     marginTop: 2,
                   }}
                 >
-                  <span className="status-pill warn">
-                    野生代码（尚未归属正向设计或需求）
-                  </span>
+                  <span className="status-pill warn">未纳管代码</span>
                   {onPromoteShadow && (
                     <button
                       type="button"
@@ -2066,13 +2088,13 @@ export function RightInspector({
                       disabled={busy}
                       onClick={() => void onPromoteShadow([selectedElement.id])}
                     >
-                      一键纳管进设计
+                      纳管进设计
                     </button>
                   )}
                 </div>
               ) : (
                 <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                  已关联 {selectedElement.requirement_ids.length} 条需求（未绑定正向元素）
+                  已关联 {selectedElement.requirement_ids.length} 条需求
                 </div>
               )}
             </div>
@@ -2292,7 +2314,7 @@ export function RightInspector({
           {!isRevEl && (hasReversed || realizedIds.length > 0) && (
             <div className="inspector-contract-card">
               <div className="er-panel-banner" style={{ marginBottom: 6 }}>
-                <span>代码现状实现桥接 (realized_by_ids)</span>
+                <span>关联代码实现</span>
                 <span className="ref-badge">{realizedIds.length}</span>
               </div>
 
@@ -2304,7 +2326,7 @@ export function RightInspector({
                     marginBottom: 6,
                   }}
                 >
-                  尚未桥接到代码现状实现元素
+                  未关联代码实现
                 </div>
               ) : (
                 <div className="bridge-chip-list" style={{ marginBottom: 6 }}>
@@ -2415,7 +2437,7 @@ export function RightInspector({
           {supportsGreyBoxContract && (
             <div className="inspector-contract-card">
               <div className="er-panel-banner" style={{ marginBottom: 6 }}>
-                <span>灰盒代码契约</span>
+                <span>代码映射</span>
                 {selectedElement.mapped_table_id && (
                   <span className="inspector-contract-badge">
                     表: {project.elements[selectedElement.mapped_table_id]?.name ?? selectedElement.mapped_table_id}
@@ -2423,13 +2445,13 @@ export function RightInspector({
                 )}
               </div>
               <div className="field-group" style={{ marginBottom: 6 }}>
-                <label className="field-label">源码路径 (source_path)</label>
+                <label className="field-label">源码路径</label>
                 <input
                   className="field-input"
                   style={{ fontFamily: "var(--font-mono)", fontSize: 10.5 }}
                   value={elSourcePath}
                   onChange={(e) => setElSourcePath(e.target.value)}
-                  placeholder="如 com/acme/order/OrderService.java"
+                  placeholder="com/acme/order/OrderService.java"
                   onBlur={() => {
                     const nextPath = elSourcePath.trim() || null;
                     if (nextPath !== (selectedElement.source_path ?? null)) {
@@ -2444,7 +2466,7 @@ export function RightInspector({
               </div>
               {!isTableOrErEntity && (
                 <div className="field-group" style={{ marginBottom: 0 }}>
-                  <label className="field-label">关联物理表 (mapped_table_id)</label>
+                  <label className="field-label">关联物理表</label>
                   <select
                     className="field-select"
                     value={selectedElement.mapped_table_id ?? ""}
@@ -3042,12 +3064,28 @@ export function RightInspector({
             </div>
           )}
 
-          <div className="toggle-row">
-            <span>需求覆盖透视镜 (Coverage Lens)</span>
-            <button
-              className={`switch-pill${coverageLens ? " on" : ""}`}
-              onClick={onToggleCoverageLens}
-            />
+          <div className="field-group" style={{ marginBottom: 6 }}>
+            <label className="field-label">画布透镜</label>
+            <div className="lens-seg inspector">
+              {(
+                [
+                  ["off", "标准"],
+                  ["req", "需求"],
+                  ...(gapReport.summary.has_reversed_layer
+                    ? ([["diff", "代码差距"]] as const)
+                    : []),
+                ] as Array<[CanvasLensMode, string]>
+              ).map(([mode, lbl]) => (
+                <button
+                  key={mode}
+                  type="button"
+                  className={`lens-seg-btn${lensMode === mode ? " active" : ""}`}
+                  onClick={() => onChangeLensMode(mode)}
+                >
+                  {lbl}
+                </button>
+              ))}
+            </div>
           </div>
 
           {activeDiagram?.kind === "entity-relationship" && (

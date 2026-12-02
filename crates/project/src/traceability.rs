@@ -14,7 +14,9 @@ use astahrust_model::{
     SemanticKind, TraceElementRef, TraceabilityConclusion, TraceabilityReport, TraceabilityRow,
 };
 
-use crate::gap_analysis::{has_reversed_layer, is_design_codable_kind, is_reversed_element};
+use crate::gap_analysis::{
+    has_reversed_layer, is_design_codable_kind, is_gap_summary_node, is_reversed_element,
+};
 
 /// 实时计算项目全链路需求追溯诊断报告。
 pub fn compute_traceability(doc: &ProjectDocument) -> TraceabilityReport {
@@ -63,10 +65,11 @@ pub fn compute_traceability(doc: &ProjectDocument) -> TraceabilityReport {
 
     // 3. 识别单项目双空间形态并逐条计算 TraceabilityRow
     let has_reversed = has_reversed_layer(doc);
-    let has_design = doc
-        .elements
-        .values()
-        .any(|el| !is_reversed_element(doc, el) && !is_non_design_annotation(el.kind));
+    let has_design = doc.elements.values().any(|el| {
+        !is_reversed_element(doc, el)
+            && !is_gap_summary_node(el)
+            && !is_non_design_annotation(el.kind)
+    });
     let dual_space = has_reversed && has_design;
 
     let mut rows = Vec::with_capacity(doc.requirements.len());
@@ -100,7 +103,7 @@ pub fn compute_traceability(doc: &ProjectDocument) -> TraceabilityReport {
                     .operations
                     .iter()
                     .any(|op| op.requirement_ids.contains(&req.id));
-            if !linked_to_req || is_non_design_annotation(el.kind) {
+            if !linked_to_req || is_gap_summary_node(el) || is_non_design_annotation(el.kind) {
                 continue;
             }
             let is_rev = is_reversed_element(doc, el);
@@ -286,6 +289,7 @@ fn compute_missing_ooad_members(
         .values()
         .filter(|el| {
             (!dual_space || !is_reversed_element(doc, el))
+                && !is_gap_summary_node(el)
                 && (el.requirement_ids.contains(&req.id)
                     || el
                         .operations

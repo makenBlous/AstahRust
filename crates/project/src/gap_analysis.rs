@@ -74,6 +74,13 @@ pub(crate) fn has_reversed_layer(doc: &ProjectDocument) -> bool {
         || doc.elements.values().any(|e| is_reversed_element(doc, e))
 }
 
+/// 判断元素是否为差距可视化视图生成的轻量汇总导航节点。
+pub(crate) fn is_gap_summary_node(el: &SemanticElement) -> bool {
+    el.tags
+        .get("gap_summary_node")
+        .is_some_and(|v| v == "true")
+}
+
 /// 判断语义元素类型是否属于正向可编码/可落地设计契约类型。
 pub(crate) fn is_design_codable_kind(kind: SemanticKind) -> bool {
     matches!(
@@ -130,7 +137,10 @@ pub fn compute_architecture_gap(doc: &ProjectDocument) -> ArchitectureGapReport 
     let mut mapped_reversed_ids: HashSet<String> = HashSet::new();
 
     for el in doc.elements.values() {
-        if is_reversed_element(doc, el) || !is_design_codable_kind(el.kind) {
+        if is_reversed_element(doc, el)
+            || is_gap_summary_node(el)
+            || !is_design_codable_kind(el.kind)
+        {
             continue;
         }
         design_codable_total += 1;
@@ -187,7 +197,10 @@ pub fn compute_architecture_gap(doc: &ProjectDocument) -> ArchitectureGapReport 
     let mut subdomain_stats: BTreeMap<String, SubdomainAccum> = BTreeMap::new();
 
     for el in doc.elements.values() {
-        if !is_reversed_element(doc, el) || !is_reversed_core_kind(el.kind) {
+        if !is_reversed_element(doc, el)
+            || is_gap_summary_node(el)
+            || !is_reversed_core_kind(el.kind)
+        {
             continue;
         }
         if el.tags.get("folded_noise").is_some_and(|v| v == "true") {

@@ -318,6 +318,7 @@ fn collect_exportable_elements<'a>(
 
     doc.elements
         .values()
+        .filter(|el| !crate::gap_analysis::is_gap_summary_node(el))
         .filter(|el| is_exportable_kind(el.kind, opts.include_er_entities))
         .filter(|el| {
             if !filter_pkg {
